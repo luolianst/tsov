@@ -24,7 +24,7 @@ if (track->testPattern)
 
 ## 修法
 
-1. `addMixSpecToEngine(..., bool testPattern, ...)`：`--mix-manifest` 离线烟测仍传 `true`（CTest 靠它验峰值）；**`--serve` 实时路径传 `false`**。
+1. `addMixSpecToEngine(..., bool testPattern, ...)`：`--mix-manifest` 离线烟测仍传 `true`（烟测靠它验峰值）；**`--serve` 实时路径传 `false`**——SF2 轨和 VST3 轨两处都改（后者同样硬编码过 true）。
 2. `MixEngine::setNotes()`：真实谱面到达即 `track.testPattern = false`（防任何后续设备重开再覆盖）。
 3. `Track::testPattern` 改 `std::atomic<bool>`（IPC 线程写 / 音频线程读）。
 

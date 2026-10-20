@@ -224,7 +224,7 @@ bool addMixSpecToEngine(tsov::MixEngine& engine,
     }
     if (engine.addTrack(std::move(instance), spec.name,
                         (float) spec.gain, (float) spec.pan,
-                        spec.note - 60, true) < 0)
+                        spec.note - 60, testPattern) < 0)
     {
         error = "addTrack failed";
         return false;
