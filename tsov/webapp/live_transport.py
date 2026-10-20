@@ -323,7 +323,7 @@ class LiveTransport:
         self._selected = selected
         return client
 
-    def _shutdown_client(self) -> None:
+    def _shutdown_client(self, *, send_stop: bool = True) -> None:
         old = self._client
         old_project = self._project
         self._client = None
@@ -337,10 +337,11 @@ class LiveTransport:
             self._thread.join(timeout=0.5)
         self._thread = None
         if old is not None:
-            try:
-                old.transport("stop")
-            except Exception:  # noqa: BLE001
-                pass
+            if send_stop:
+                try:
+                    old.transport("stop")
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 old.stop()
             except Exception:  # noqa: BLE001
@@ -409,6 +410,10 @@ class LiveTransport:
             th.join(timeout=1.0)
         if project_name:
             self.bus.publish(project_name, "playback_stop", {"mode": "live"})
+        # Stop must release the WASAPI/ASIO device, not just pause the transport.
+        # Keep the timed transport stop above for a hung host, then shut the
+        # sidecar down so the exclusive device is released for other apps.
+        self._shutdown_client(send_stop=False)
         return {"ok": True}
 
     def invalidate(self, project_name: str = "") -> dict:

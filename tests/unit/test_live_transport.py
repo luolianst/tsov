@@ -228,6 +228,30 @@ def test_stop_times_out_on_hung_host():
     assert time.monotonic() - t0 < 1.8
 
 
+def test_stop_releases_sidecar_and_device():
+    """A normal stop must shut the sidecar down, not leave the audio device open."""
+    class _Client:
+        def __init__(self):
+            self.transports = []
+            self.stopped = False
+
+        def transport(self, *args, **kwargs):
+            self.transports.append((args, kwargs))
+
+        def stop(self):
+            self.stopped = True
+
+    transport = LiveTransport(EventBus())
+    client = _Client()
+    transport._client = client
+    transport._project_name = "p"
+    r = transport.stop("p")
+    assert r["ok"] is True
+    assert client.stopped is True
+    assert transport._client is None
+    assert any(args and args[0] == "stop" for args, _kwargs in client.transports)
+
+
 def test_manifest_rejects_unknown_program_with_notes(tmp_path):
     transport = LiveTransport(EventBus())
     project = _Project(
