@@ -175,6 +175,7 @@ bool addMixSpecToEngine(tsov::MixEngine& engine,
                         const MixTrackSpec& spec,
                         double sampleRate,
                         int blockSize,
+                        bool testPattern,
                         juce::String& error)
 {
     if (spec.type == "audio")
@@ -198,7 +199,7 @@ bool addMixSpecToEngine(tsov::MixEngine& engine,
             return false;
         if (engine.addSf2Track(std::move(synth), spec.name,
                                (float) spec.gain, (float) spec.pan,
-                               spec.note - 60, true) < 0)
+                               spec.note - 60, testPattern) < 0)
         {
             error = "addSf2Track failed";
             return false;
@@ -670,7 +671,7 @@ int runMixEngine(bool nullDevice,
     for (size_t i = 0; i < specs.size(); ++i)
     {
         juce::String loadError;
-        if (! addMixSpecToEngine(engine, specs[i], sampleRate, blockSize, loadError))
+        if (! addMixSpecToEngine(engine, specs[i], sampleRate, blockSize, true, loadError))
         {
             std::cerr << "track " << i << " load failed: " << loadError << std::endl;
             return 4;
@@ -800,7 +801,7 @@ int runIpcServer(const juce::String& manifestPath,
     for (const auto& spec : specs)
     {
         juce::String loadError;
-        if (! addMixSpecToEngine(engine, spec, sampleRate, blockSize, loadError))
+        if (! addMixSpecToEngine(engine, spec, sampleRate, blockSize, false, loadError))
         {
             std::cerr << "track load failed: " << loadError << std::endl;
             return 4;

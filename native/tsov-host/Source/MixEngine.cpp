@@ -417,6 +417,9 @@ void MixEngine::setNotes(int index, std::vector<MixNote> notes)
     auto& track = *tracks[(size_t) index];
     const juce::SpinLock::ScopedLockType lock(track.eventsLock);
     track.notes = std::move(notes);
+    /* P86d：真实谱面到达后必须关掉 testPattern——否则设备重开（stop→release_device→play）
+       时 prepareTracks 会拿 32 个「每秒一声」的测试音把谱面覆盖掉，听感就是「一直在放测试音频」。 */
+    track.testPattern = false;
     track.events.clear();
     track.eventCursor = 0;
     for (const auto& note : track.notes)

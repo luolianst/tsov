@@ -1,0 +1,4 @@
+sidecar up: tracks=5 sampleRate=44100.0
+1) load_graph 后音符数: [25, 8, 8, 24, 3]  (谱面 [25, 8, 8, 24, 3])  OK
+2) stop→release→acquire→play 后音符数: [25, 8, 8, 24, 3]  (谱面 [25, 8, 8, 24, 3])  OK
+RESULT: PASS

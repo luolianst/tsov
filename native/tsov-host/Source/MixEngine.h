@@ -147,7 +147,7 @@ private:
         std::atomic<float> gain { 1.0f };
         std::atomic<float> pan { 0.0f };
         std::atomic<bool> mute { false };
-        bool testPattern = false;
+        std::atomic<bool> testPattern { false };
         int noteOffset = 0;
         mutable juce::SpinLock eventsLock;
     };
