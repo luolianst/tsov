@@ -1,0 +1,2 @@
+first play (cold): play 0.85s device=Exclusive frames=61 peak_max=0.5565 peak_mean=0.5006
+second play (warm acquire): play 0.11s device=Exclusive frames=62 peak_max=0.6461 peak_mean=0.6288

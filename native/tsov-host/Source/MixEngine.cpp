@@ -40,6 +40,105 @@ MixEngine::~MixEngine()
 bool MixEngine::open(const Config& config, juce::String& error)
 {
     cfg = config;
+    return openDevice(error);
+}
+
+bool MixEngine::openDevice(juce::String& error)
+{
+    if (running)
+        return true;
+
+    // Fast path for the live transport (explicit device type, output only):
+    // AudioDeviceManager::setCurrentAudioDeviceType() sleeps 1500 ms whenever a
+    // device is already open, so select the type *before* opening anything.
+    if (cfg.deviceTypeSubstring.isNotEmpty() && cfg.inputChannels == 0)
+    {
+        auto& types = deviceManager.getAvailableDeviceTypes();
+        juce::String matchedType;
+        for (auto* candidate : types)
+        {
+            if (candidate->getTypeName().containsIgnoreCase(cfg.deviceTypeSubstring))
+            {
+                matchedType = candidate->getTypeName();
+                break;
+            }
+        }
+        if (matchedType.isEmpty())
+        {
+            error = "audio device type not found: " + cfg.deviceTypeSubstring;
+            return false;
+        }
+
+        if (deviceManager.getCurrentAudioDevice() == nullptr)
+            deviceManager.setCurrentAudioDeviceType(matchedType, false);
+        else
+            deviceManager.setCurrentAudioDeviceType(matchedType, true);
+
+        auto* type = deviceManager.getCurrentDeviceTypeObject();
+        juce::String wanted;
+        if (type != nullptr && cfg.deviceSubstring.isNotEmpty())
+        {
+            type->scanForDevices();
+            for (const auto& name : type->getDeviceNames(false))
+            {
+                if (name.containsIgnoreCase(cfg.deviceSubstring))
+                {
+                    wanted = name;
+                    break;
+                }
+            }
+            if (wanted.isEmpty())
+            {
+                error = "output device not found: " + cfg.deviceSubstring;
+                deviceManager.closeAudioDevice();
+                return false;
+            }
+        }
+
+        auto* device = deviceManager.getCurrentAudioDevice();
+        auto targetRate = cfg.sampleRate;
+        auto targetBlock = cfg.blockSize;
+        if (device != nullptr)
+        {
+            targetRate = chooseSampleRate(device->getAvailableSampleRates(), cfg.sampleRate);
+            targetBlock = chooseBufferSize(device->getAvailableBufferSizes(), cfg.blockSize);
+        }
+
+        auto setup = deviceManager.getAudioDeviceSetup();
+        if (wanted.isNotEmpty())
+            setup.outputDeviceName = wanted;
+        setup.sampleRate = targetRate;
+        setup.bufferSize = targetBlock;
+
+        const auto alreadyMatches = device != nullptr
+            && (wanted.isEmpty() || device->getName() == wanted)
+            && std::abs(device->getCurrentSampleRate() - targetRate) < 0.5
+            && device->getCurrentBufferSizeSamples() == targetBlock;
+        if (! alreadyMatches)
+        {
+            const auto setupError = deviceManager.setAudioDeviceSetup(setup, true);
+            if (setupError.isNotEmpty())
+            {
+                error = "setAudioDeviceSetup: " + setupError;
+                deviceManager.closeAudioDevice();
+                return false;
+            }
+        }
+
+        device = deviceManager.getCurrentAudioDevice();
+        if (device == nullptr)
+        {
+            if (error.isEmpty())
+                error = "no audio device";
+            return false;
+        }
+
+        actualSampleRate = device->getCurrentSampleRate();
+        actualBlockSize = device->getCurrentBufferSizeSamples();
+        deviceManager.addAudioCallback(this);
+        running = true;
+        return true;
+    }
 
     auto initError = deviceManager.initialiseWithDefaultDevices(cfg.inputChannels, 2);
     if (initError.isNotEmpty() && cfg.inputChannels > 0)
@@ -150,16 +249,23 @@ bool MixEngine::open(const Config& config, juce::String& error)
     return true;
 }
 
+void MixEngine::releaseDevice()
+{
+    if (! running)
+        return;
+    deviceManager.removeAudioCallback(this);
+    stopRecording();
+    deviceManager.closeAudioDevice();
+    playing = false;
+    running = false;
+    // Tracks (plugins / SF2 banks / audio buffers) stay resident on purpose: the
+    // next Play re-opens the device without rebuilding the sidecar.
+}
+
 void MixEngine::close()
 {
-    if (running)
-    {
-        deviceManager.removeAudioCallback(this);
-        stopRecording();
-        releaseTracks();
-        deviceManager.closeAudioDevice();
-        running = false;
-    }
+    releaseDevice();
+    releaseTracks();
 }
 
 void MixEngine::releaseTracks()

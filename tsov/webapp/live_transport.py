@@ -74,6 +74,9 @@ def _audio_asset_for(project, track, index: int, samplerate: int) -> Path:
 
     P83 AU1 的 sidecar 音频源当前消费「一条整轨资产」；音频 clip 的伸缩/淡化语义
     仍由 Python 侧唯一实现保证，避免 C++ 再实现一套时间伸缩。
+
+    资产按内容寻址缓存：同一组 clip（路径/偏移/伸缩/淡化不变）且资产比源文件新，
+    直接复用——否则每次播放都要重写数百 MB（253s 歌 × 5 轨 ≈ 450MB）。
     """
     clips = track.audio_clips()
     if not clips:
@@ -88,16 +91,27 @@ def _audio_asset_for(project, track, index: int, samplerate: int) -> Path:
         if not abs_path.is_file():
             raise LiveUnsupported(f"音频文件不存在：{track.name} / {rel}")
         resolved.append({**cl, "path": abs_path})
-    source = AudioClipSource(clips=resolved, samplerate=samplerate)
-    duration = float(score_duration(project.score, project.root))
-    n_frames = max(1, int(round((duration + 1.0) * samplerate)))
-    audio = np.asarray(source.render([], samplerate, n_frames), dtype=np.float32)
     digest = hashlib.sha256(
         json.dumps(clips, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:12]
     out_dir = project.root.parent / ".tsov-live"
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{project.name}-audio-{index}-{digest}.wav"
+
+    fresh = path.is_file() and path.stat().st_size > 44
+    if fresh:
+        try:
+            target_mtime = path.stat().st_mtime_ns
+            fresh = all(src["path"].stat().st_mtime_ns <= target_mtime for src in resolved)
+        except OSError:
+            fresh = False
+    if fresh:
+        return path.resolve()
+
+    source = AudioClipSource(clips=resolved, samplerate=samplerate)
+    duration = float(score_duration(project.score, project.root))
+    n_frames = max(1, int(round((duration + 1.0) * samplerate)))
+    audio = np.asarray(source.render([], samplerate, n_frames), dtype=np.float32)
     sf.write(str(path), audio, int(samplerate), subtype="FLOAT", format="WAV")
     return path.resolve()
 
@@ -117,6 +131,8 @@ class LiveTransport:
         self._loop: tuple[float, float] | None = None
         self._last_error = ""
         self._device_type = ""
+        self._play_gen = 0        # stop() 只释放「本代」设备：新起播后到的 stop 不杀设备
+        self._idle_timer: threading.Timer | None = None   # 停播后的常驻回收计时器
 
     # ---------------- lifecycle ----------------
 
@@ -264,13 +280,43 @@ class LiveTransport:
                     reason = "资产缺失" if status.get("state") == "missing" else "资产已过期"
                     raise LiveUnsupported(f"冻结轨「{track.name}」{reason}：请重新冻结或解冻")
 
+    @staticmethod
+    def _prune_assets(project, tracks: list[dict[str, Any]]) -> int:
+        """清掉本工程在 `.tsov-live/` 里不再被 manifest 引用的旧音频资产。"""
+        keep = {
+            Path(str(item["path"])).resolve()
+            for item in tracks
+            if item.get("type") == "audio" and item.get("path")
+        }
+        out_dir = project.root.parent / ".tsov-live"
+        if not out_dir.is_dir():
+            return 0
+        prefix = f"{project.name}-audio-"
+        removed = 0
+        for candidate in out_dir.iterdir():
+            if not candidate.name.startswith(prefix) or candidate.suffix.lower() != ".wav":
+                continue
+            try:
+                if candidate.resolve() in keep:
+                    continue
+                candidate.unlink()
+                removed += 1
+            except OSError:
+                continue
+        return removed
+
     def _ensure_client(self, project) -> HostClient:
         if self._client is not None and self._project_name == project.name:
             self._validate_live_sources(project)
-            return self._client
+            tracks, _selected = self._manifest_for(project)
+            if tracks == self._manifest_tracks:
+                self._prune_assets(project, tracks)
+                return self._client
+            # manifest 级变化（音频 clip / 冻结资产）不进食活图 → 必须重建 sidecar。
         self._shutdown_client()
 
         tracks, selected = self._manifest_for(project)
+        self._prune_assets(project, tracks)
         out_dir = project.root.parent / ".tsov-live"
         out_dir.mkdir(parents=True, exist_ok=True)
         manifest = out_dir / f"{project.name}-{uuid.uuid4().hex[:8]}.json"
@@ -324,6 +370,7 @@ class LiveTransport:
         return client
 
     def _shutdown_client(self, *, send_stop: bool = True) -> None:
+        self._cancel_idle_shutdown()
         old = self._client
         old_project = self._project
         self._client = None
@@ -352,11 +399,81 @@ class LiveTransport:
             self._manifest.unlink(missing_ok=True)
             self._manifest = None
 
+    def _cancel_idle_shutdown(self) -> None:
+        timer = self._idle_timer
+        self._idle_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _schedule_idle_shutdown(self, client: HostClient, gen: int) -> None:
+        """停播后常驻 sidecar：保留内存，但空闲超时（默认 600s）自动回收。"""
+        self._cancel_idle_shutdown()
+        try:
+            timeout = float(os.environ.get("TSOV_LIVE_IDLE_SHUTDOWN", "600"))
+        except ValueError:
+            timeout = 600.0
+        if timeout <= 0:
+            return
+        timer = threading.Timer(timeout, self._idle_shutdown, args=(client, gen))
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _idle_shutdown(self, client: HostClient, gen: int) -> None:
+        with self._lock:
+            if self._client is client and self._play_gen == gen:
+                self._shutdown_client(send_stop=False)
+
+    # ---------------- device lifecycle（S6 perf：停播释放设备、保活 sidecar） ----------------
+
+    def _acquire_device(self, client: HostClient) -> None:
+        """把停播时释放的设备重新开起来（sidecar 与插件保持常驻）。"""
+        result = client.transport("acquire_device")
+        if not result.get("ok"):
+            raise RuntimeError(f"acquire_device: {result.get('error') or 'failed'}")
+        for key in ("sampleRate", "blockSize", "outputLatencySamples"):
+            if key in result:
+                client.info[key] = result[key]
+
+    def _release_device(self) -> None:
+        """停播：释放 WASAPI/ASIO 设备但保留 sidecar（下次 Play 只重开设备）。"""
+        client = self._client
+        if client is None:
+            return
+        outcome: dict[str, object] = {}
+
+        def _send() -> None:
+            try:
+                outcome["result"] = client.transport("release_device")
+            except Exception as exc:  # noqa: BLE001
+                outcome["error"] = exc
+
+        th = threading.Thread(target=_send, name="tsov-live-release", daemon=True)
+        th.start()
+        th.join(timeout=0.5)
+        if th.is_alive():
+            # 设备释放卡住时不能拖住 Web 请求；下次 Play 的 acquire 会显式报错。
+            self._last_error = "release_device timed out"
+            return
+        result = outcome.get("result")
+        if not isinstance(result, dict) or not result.get("ok"):
+            # 旧版 sidecar / IPC 已断 → 退回整进程关闭（下次播放重建）
+            self._shutdown_client(send_stop=False)
+
     # ---------------- transport ----------------
 
     def play(self, project, *, start: float = 0.0, loop: tuple[float, float] | None = None) -> dict:
         with self._lock:
+            self._play_gen += 1
+            self._cancel_idle_shutdown()
             client = self._ensure_client(project)
+            try:
+                self._acquire_device(client)
+            except Exception:  # noqa: BLE001
+                # sidecar 活着但设备开不回来（被别的独占程序占了等）→ 换新进程重试一次
+                self._shutdown_client()
+                client = self._ensure_client(project)
+                self._acquire_device(client)
             self._loop = loop
             self._stop.clear()
             sample_rate = float(client.info.get("sampleRate", 44100.0))
@@ -397,24 +514,28 @@ class LiveTransport:
             self._stop.set()
             client = self._client
             self._loop = None
-        if client is not None:
-            # S6：host 卡死时 stop 不能把 Web 请求一起拖住——发送线程限时 1s，超时丢弃。
-            def _send() -> None:
-                try:
-                    client.transport("stop")
-                except Exception:  # noqa: BLE001
-                    pass
+            gen = self._play_gen
+            if client is not None:
+                # S6：host 卡死时 stop 不能把 Web 请求一起拖住——发送线程限时 1s，超时丢弃。
+                def _send() -> None:
+                    try:
+                        client.transport("stop")
+                    except Exception:  # noqa: BLE001
+                        pass
 
-            th = threading.Thread(target=_send, name="tsov-live-stop", daemon=True)
-            th.start()
-            th.join(timeout=1.0)
-        if project_name:
-            self.bus.publish(project_name, "playback_stop", {"mode": "live"})
-        # Stop must release the WASAPI/ASIO device, not just pause the transport.
-        # Keep the timed transport stop above for a hung host, then shut the
-        # sidecar down so the exclusive device is released for other apps.
-        self._shutdown_client(send_stop=False)
-        return {"ok": True}
+                th = threading.Thread(target=_send, name="tsov-live-stop", daemon=True)
+                th.start()
+                th.join(timeout=1.0)
+            if project_name:
+                self.bus.publish(project_name, "playback_stop", {"mode": "live"})
+            # 设备必须释放（独占 WASAPI/ASIO 不能一直占着），但 sidecar 与插件保持
+            # 常驻：只关设备不杀进程，下次 Play 只花重开设备的时间。
+            # 若这次 stop 之后已经来了新 Play（gen 变了）→ 释放作废，继续播。
+            if self._client is client and self._play_gen == gen:
+                self._release_device()
+                if self._client is client:
+                    self._schedule_idle_shutdown(client, gen)
+            return {"ok": True}
 
     def invalidate(self, project_name: str = "") -> dict:
         """冻结/解冻后丢弃 sidecar：manifest 已变化，下一次 /play 重建。

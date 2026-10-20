@@ -1,0 +1,13 @@
+tab 60B19C6A3677B48C2DB54EE2F16BCB40
+boot ok
+project options: 62
+project night-passage-texture
+screenshot saved
+A busy-state: disabled=True label='启动中…' status='ℹ 正在启动音频引擎…' toast=True (+105ms)
+B click->playing: 0.7844223000574857
+C requests after M/S: ['http://127.0.0.1:8790/api/projects/night-passage-texture/batch']
+C render triggered: False
+D stop->idle: 0.0714953999267891
+E warm click->playing: 0.09541310009080917
+sidecar count check (shell step next)
+tab closed

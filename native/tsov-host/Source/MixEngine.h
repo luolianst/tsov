@@ -57,6 +57,11 @@ public:
     ~MixEngine() override;
 
     bool open(const Config& config, juce::String& error);
+    // Release the audio device but keep plugins/tracks resident: the next Play
+    // only re-opens the device instead of rebuilding the whole sidecar.
+    bool openDevice(juce::String& error);
+    void releaseDevice();
+    bool deviceRunning() const { return running; }
     void close();
 
     int addTrack(std::unique_ptr<juce::AudioPluginInstance> instance,

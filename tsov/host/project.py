@@ -125,16 +125,20 @@ class Project:
         except Exception as exc:  # noqa: BLE001 sidecar 不在线不能阻断编辑落盘
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
-    @_locked
-    def save(self) -> Path:
-        """落盘 score.json：P0 A1/A2——内容未变不写（保持 mtime 稳定）；写入 tmp→os.replace 原子替换。"""
+    def _write_score_dict(self, data: dict) -> Path:
+        """把已序列化好的谱面 dict 落盘（内容未变不写；tmp→os.replace 原子替换）。"""
         path = self.root / "score.json"
-        text = json.dumps(self.score.to_dict(), ensure_ascii=False, indent=2)
+        text = json.dumps(data, ensure_ascii=False, indent=2)
         if getattr(self, "_saved_text", None) == text and path.is_file():
             return path
         write_text_atomic(path, text)
         self._saved_text = text
         return path
+
+    @_locked
+    def save(self) -> Path:
+        """落盘 score.json：P0 A1/A2——内容未变不写（保持 mtime 稳定）；写入 tmp→os.replace 原子替换。"""
+        return self._write_score_dict(self.score.to_dict())
 
     # ------------------------------------------------------------------
     # 音频素材（M-V8 E2）
@@ -283,9 +287,10 @@ class Project:
 
         pre_dict = self.score.to_dict()
         # C4（P62b-6）：实质变更门——命令已执行（applied>0）但谱面 dict 无变化（副作用型 op，
-        # 如 open_instrument_editor）→ 不落盘 / 不记快照（与 agent 工具路径副作用对齐；
-        # web 路由同门槛：changed=False 不广播）。响应额外带 changed 标志。
-        if new_score.to_dict() == pre_dict:
+        # 如 open_instrument_editor）→ 不落盘 / 不记快照（与 agent 工具路径副作用对齐；web 路由同门槛：
+        # changed=False 不广播）。响应额外带 changed 标志。
+        post_dict = new_score.to_dict()
+        if post_dict == pre_dict:
             return {
                 "ok": result.ok,
                 "applied": result.applied,
@@ -302,7 +307,9 @@ class Project:
         self.score = new_score
         # M-V2.4（审计修复）：命令层编辑后重算调性标签——原 bug：/batch transpose 后 key_candidates 陈旧
         self.score.key_candidates = detect_key(self.score.tracks[0].notes if self.score.tracks else [])
-        self.save()
+        # P0 A2/D：整条编辑链只序列化一次谱面，落盘与快照共用同一份 dict。
+        post_dict = self.score.to_dict()
+        self._write_score_dict(post_dict)
 
         message = commit_message or batch.label or "编辑"
         seq = None
@@ -310,7 +317,7 @@ class Project:
             entry = self.journal.append(
                 source=source, label=message,
                 pre=self.journal.snapshot(pre_dict),
-                post=self.journal.snapshot(self.score.to_dict()),
+                post=self.journal.snapshot(post_dict),
                 summary=note_diff.summary(),
             )
             seq = entry["seq"]

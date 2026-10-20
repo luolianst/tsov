@@ -1024,6 +1024,8 @@ export const EN = {
   '宿主播放中（循环 ': 'Host playback (loop ',
   '实时播放中（sidecar；⏹ 停止）…': 'Live playback (sidecar; ⏹ stop)…',
   '实时播放中（sidecar；⏹ 停止）': 'Live playback (sidecar; ⏹ stop)',
+  '正在启动音频引擎…': 'Starting audio engine…',
+  '启动中…': 'Starting…',
   '独占模式不可用，已用共享模式播放（延迟可能略高）': 'Exclusive mode unavailable; playing in shared mode (latency may be higher)',
   's，⏹ 停止）…': 's, ⏹ to stop)…',
   '宿主播放中（阻塞到播完）…': 'Host playback (blocking until it ends)…',

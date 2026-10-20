@@ -1190,6 +1190,31 @@ int runIpcServer(const juce::String& manifestPath,
                             engine.clearLoop();
                         result->setProperty("ok", true);
                     }
+                    else if (action == "release_device")
+                    {
+                        // Stop releases the WASAPI/ASIO device but keeps the whole
+                        // graph resident, so the next play only re-opens the device.
+                        engine.stop();
+                        engine.releaseDevice();
+                        result->setProperty("ok", true);
+                        result->setProperty("device_released", true);
+                    }
+                    else if (action == "acquire_device")
+                    {
+                        juce::String openError;
+                        const auto opened = engine.openDevice(openError);
+                        result->setProperty("ok", opened);
+                        if (! opened)
+                        {
+                            result->setProperty("error", openError);
+                        }
+                        else
+                        {
+                            result->setProperty("sampleRate", engine.sampleRate());
+                            result->setProperty("blockSize", engine.blockSize());
+                            result->setProperty("outputLatencySamples", engine.outputLatencySamples());
+                        }
+                    }
                     else
                     {
                         response = makeError(id, -32602, "unsupported transport action");

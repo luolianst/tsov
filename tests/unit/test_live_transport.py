@@ -152,6 +152,53 @@ def test_manifest_audio_track_preassembles_asset(tmp_path):
     assert Path(tracks[0]["path"]).is_file()
 
 
+def test_audio_asset_is_cached_between_plays(tmp_path):
+    """B：同一组 clip 的音频资产只生成一次（不再每次 Play 重写数百 MB）。"""
+    import time
+
+    import numpy as np
+    import soundfile as sf
+
+    (tmp_path / "audio").mkdir()
+    source = tmp_path / "audio" / "guitar.wav"
+    sf.write(str(source), np.zeros((4410, 2), dtype=np.float32), 44100, subtype="FLOAT")
+    track = Track(name="guitar", kind="audio", audio={"clips": [{
+        "file": "audio/guitar.wav", "start": 0.0, "src_offset": 0.0,
+        "src_len": None, "stretch": 1.0, "fade_in": 0.0, "fade_out": 0.0,
+    }]})
+    project = _Project(Score(tracks=[track]), tmp_path)
+    transport = LiveTransport(EventBus())
+
+    first = Path(transport._manifest_for(project)[0][0]["path"])
+    mtime = first.stat().st_mtime_ns
+    second = Path(transport._manifest_for(project)[0][0]["path"])
+    assert second == first
+    assert second.stat().st_mtime_ns == mtime        # 命中缓存：没有重写
+
+    time.sleep(0.02)
+    source.touch()                                   # 源素材更新 → 缓存失效重建
+    transport._manifest_for(project)
+    assert first.stat().st_mtime_ns > mtime
+
+
+def test_prune_live_assets_keeps_current_only(tmp_path):
+    """F：只保留当前 manifest 引用的资产，旧代资产清掉（.tsov-live 不再无限膨胀）。"""
+    root = tmp_path / "proj"
+    root.mkdir()
+    out_dir = tmp_path / ".tsov-live"
+    out_dir.mkdir()
+    keep = out_dir / "proj-audio-0-aaaaaaaaaaaa.wav"
+    stale = out_dir / "proj-audio-1-bbbbbbbbbbbb.wav"
+    other = out_dir / "other-audio-0-cccccccccccc.wav"
+    for p in (keep, stale, other):
+        p.write_bytes(b"x" * 64)
+    project = _Project(Score(tracks=[]), root)
+    project.name = "proj"
+    removed = LiveTransport._prune_assets(project, [{"type": "audio", "path": str(keep)}])
+    assert removed == 1
+    assert keep.is_file() and not stale.is_file() and other.is_file()
+
+
 def test_existing_client_revalidates_frozen_asset(tmp_path):
     import numpy as np
 
@@ -228,15 +275,20 @@ def test_stop_times_out_on_hung_host():
     assert time.monotonic() - t0 < 1.8
 
 
-def test_stop_releases_sidecar_and_device():
-    """A normal stop must shut the sidecar down, not leave the audio device open."""
+def test_stop_releases_device_but_keeps_sidecar():
+    """S6 perf：Stop 释放设备但保留 sidecar（下次 Play 只重开设备，不重建进程）。"""
     class _Client:
+        info = {"sampleRate": 44100.0}
+
         def __init__(self):
             self.transports = []
             self.stopped = False
 
-        def transport(self, *args, **kwargs):
-            self.transports.append((args, kwargs))
+        def transport(self, action, **kwargs):
+            self.transports.append(action)
+            if action == "release_device":
+                return {"ok": True, "device_released": True}
+            return {"ok": True}
 
         def stop(self):
             self.stopped = True
@@ -247,9 +299,96 @@ def test_stop_releases_sidecar_and_device():
     transport._project_name = "p"
     r = transport.stop("p")
     assert r["ok"] is True
+    assert client.transports[0] == "stop"
+    assert "release_device" in client.transports
+    assert client.stopped is False           # 进程保活
+    assert transport._client is client       # 仍绑定，下次 Play 复用
+
+
+def test_stop_release_falls_back_to_shutdown_for_old_sidecar():
+    """旧 sidecar 不认识 release_device → 退回整进程关闭（设备必须释放）。"""
+    class _Client:
+        info = {}
+
+        def __init__(self):
+            self.stopped = False
+
+        def transport(self, action, **kwargs):
+            if action == "release_device":
+                raise RuntimeError("method not found")
+            return {"ok": True}
+
+        def stop(self):
+            self.stopped = True
+
+    transport = LiveTransport(EventBus())
+    client = _Client()
+    transport._client = client
+    transport._project_name = "p"
+    transport.stop("p")
     assert client.stopped is True
     assert transport._client is None
-    assert any(args and args[0] == "stop" for args, _kwargs in client.transports)
+
+
+def test_idle_shutdown_reclaims_warm_sidecar(monkeypatch):
+    """常驻 sidecar 空闲超时后回收（默认 600s，可配）——设备已释放，内存别一直占着。"""
+    import time
+
+    monkeypatch.setenv("TSOV_LIVE_IDLE_SHUTDOWN", "0.1")
+
+    class _Client:
+        info = {}
+
+        def __init__(self):
+            self.stopped = False
+
+        def transport(self, action, **kwargs):
+            return {"ok": True}
+
+        def stop(self):
+            self.stopped = True
+
+    transport = LiveTransport(EventBus())
+    client = _Client()
+    transport._client = client
+    transport._project_name = "p"
+    transport.stop("p")
+    time.sleep(0.5)
+    assert client.stopped is True
+    assert transport._client is None
+
+
+def test_play_acquires_device_after_release(tmp_path, monkeypatch):
+    """停播释放设备后，再 Play 先 acquire_device 再 loop/seek/play（不重建 sidecar）。"""
+    class _Client:
+        info = {"sampleRate": 44100.0, "outputLatencySamples": 132}
+        revision = 1
+
+        def __init__(self):
+            self.actions = []
+
+        def transport(self, action, **kwargs):
+            self.actions.append(action)
+            if action == "acquire_device":
+                return {"ok": True, "sampleRate": 44100.0, "blockSize": 132,
+                        "outputLatencySamples": 132}
+            return {"ok": True}
+
+        def state(self):
+            return {"playing": False, "playhead": 0}
+
+    project = _Project(
+        Score(tracks=[Track(name="piano", instrument=Instrument(program="piano"), notes=[_note()])]),
+        tmp_path,
+    )
+    transport = LiveTransport(EventBus())
+    client = _Client()
+    monkeypatch.setattr(transport, "_ensure_client", lambda _p: client)
+    transport.play(project)
+    assert client.actions[0] == "acquire_device"
+    assert "seek" in client.actions and "play" in client.actions
+    assert client.info["sampleRate"] == 44100.0
+    transport.stop("p")
 
 
 def test_manifest_rejects_unknown_program_with_notes(tmp_path):

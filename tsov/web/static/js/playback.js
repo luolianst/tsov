@@ -292,8 +292,19 @@ export async function stopAll() {
   }
 }
 
+/* S6 perf：播放请求在途标志——连点不重复起播；也让「松手即听」避开播放启动。 */
+let hostPending = false;
+
 export async function playHost() {
   if (!store.project) { setError(t('先打开一个工程')); return; }
+  if (hostPending) return;                  // 启动中：连点忽略
+  hostPending = true;
+  clearTimeout(freshTimer);                 // 起播优先，取消排队中的 wav 重渲
+  const btn = document.getElementById('btn-play-host');
+  const btnLabel = btn ? btn.querySelector('.btn-txt') : null;
+  const restoreLabel = btnLabel ? btnLabel.textContent : '';
+  if (btn) btn.disabled = true;
+  if (btnLabel) btnLabel.textContent = t('启动中…');
   const L = store.loop;
   const body = { start: Math.max(0, store.playhead || 0) };
   if (store.loopOn && L) {
@@ -301,7 +312,7 @@ export async function playHost() {
     body.start = L.start;
   }
   try {
-    toast(t('实时播放中（sidecar；⏹ 停止）…'));
+    toast(t('正在启动音频引擎…'));
     const r = await api.play(store.project, body);
     if (r && r.mode === 'live') {
       if (r.device_fallback) toast(t('独占模式不可用，已用共享模式播放（延迟可能略高）'));
@@ -311,6 +322,10 @@ export async function playHost() {
     }
   } catch (e) {
     setError(e.message);
+  } finally {
+    hostPending = false;
+    if (btn) btn.disabled = false;
+    if (btnLabel) btnLabel.textContent = restoreLabel;
   }
 }
 
@@ -334,6 +349,8 @@ let lastWavMtime = 0;   /* B4：最近一次已知 wav 内容代际（后端 mti
 
 export function scheduleFresh() {
   clearTimeout(freshTimer);
+  /* live 播放中/启动中：编辑已直接进活图，wav 重渲只会和播放抢 CPU（大工程可达 10s+）。 */
+  if (store.playing === 'host' || hostPending) return;
   freshTimer = setTimeout(ensureFresh, 400);
 }
 
