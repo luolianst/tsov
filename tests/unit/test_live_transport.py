@@ -358,6 +358,34 @@ def test_idle_shutdown_reclaims_warm_sidecar(monkeypatch):
     assert transport._client is None
 
 
+def test_project_switch_shuts_down_warm_client(tmp_path, monkeypatch):
+    """换工程必须丢掉旧 sidecar（漏关会让旧工程的活图/设备常驻，甚至串音）。"""
+    import tsov.webapp.live_transport as lt
+
+    transport = LiveTransport(EventBus())
+    transport._client = object()
+    transport._project_name = "old"
+    stopped = []
+    monkeypatch.setattr(transport, "_shutdown_client",
+                        lambda **kwargs: stopped.append(kwargs.get("send_stop", True)))
+    monkeypatch.setattr(transport, "_manifest_for",
+                        lambda _p: ([{"type": "sf2", "name": "p", "gain": 1.0, "pan": 0.0,
+                                      "note": 60, "soundfont": "x", "bank": 0, "program": 0}], [0]))
+
+    def _no_spawn(*args, **kwargs):
+        raise RuntimeError("no spawn in this test")
+
+    monkeypatch.setattr(lt, "HostClient", _no_spawn)
+    project = _Project(
+        Score(tracks=[Track(name="piano", instrument=Instrument(program="piano"), notes=[_note()])]),
+        tmp_path,
+    )
+    project.name = "new"
+    with pytest.raises(RuntimeError):
+        transport._ensure_client(project)
+    assert stopped, "切换到别的工程时没有关闭旧 sidecar"
+
+
 def test_play_acquires_device_after_release(tmp_path, monkeypatch):
     """停播释放设备后，再 Play 先 acquire_device 再 loop/seek/play（不重建 sidecar）。"""
     class _Client:

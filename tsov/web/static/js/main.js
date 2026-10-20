@@ -3,7 +3,7 @@
 import { t, initI18n, getLang, setLang } from './i18n.js';
 import { api } from './api.js';
 import { bus, connectEvents } from './events.js';
-import { store, setState, setError, toast, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, splitPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs } from './state.js';
+import { store, setState, setError, toast, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, splitPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs } from './state.js';
 import * as roll from './roll.js';
 import * as timeline from './timeline.js';
 import * as dock from './dock.js';
@@ -81,6 +81,15 @@ async function loadProjects(keep) {
 
 async function openProject(name) {
   if (!name) return;
+  /* 换工程必须先收掉上一工程的播放（live sidecar / 浏览器试听）——
+     否则旧工程的音乐会在新工程界面下继续响（P86 保活后尤其明显），
+     且播放轴/循环区间会带到新工程上（B 从 A 停下的位置起播的旧 bug）。 */
+  if (store.project && store.project !== name) {
+    try { await playback.stopAll(); } catch (e) { /* 停播失败不阻断切工程 */ }
+    setPlayhead(0);
+    setLoop(null);
+    setLoopOn(false);
+  }
   try {
     const s = await api.getState(name);
     setState(s, { preserveSelection: false });
@@ -572,10 +581,10 @@ function boot() {
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (!store.project) return;
     if (e.key === ' ') {
-      if (tag === 'BUTTON') return;
+      /* P86b：Space 永远只做「播放当前工程 / 停止并回到本次播放起始点」——
+         即使焦点在按钮上也不触发按钮的原生激活（否则会重放/双触发）。 */
       e.preventDefault();
-      if (store.playing) playback.stopAll();
-      else playback.playHost();
+      playback.togglePlay();
     } else if (e.key === 'Home') {
       e.preventDefault();
       playback.rewind();
@@ -644,7 +653,7 @@ function boot() {
   const dlgKeys = $('dlg-keys');
   const KEYMAP = [
     [t('播放 / 定位（全局）'), [
-      ['Space', t('播放 / 暂停')],
+      ['Space', t('播放 / 停止并回到本次起点')],
       ['Home', t('回到起点')],
       ['L', t('循环开 / 关（先划区间）')],
       ['M / Shift+M', t('建书签旗 / 项目记号')],

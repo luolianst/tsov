@@ -16,6 +16,7 @@ let liveBase = 0;        // S2.4：最近一帧 SSE 播放头（秒）
 let liveAt = 0;          // S2.4：该帧到达的 performance.now()
 let liveSeen = false;    // live 模式下是否已有基线，用于 30Hz 之间的平滑插值
 let playGen = 0;         // E1 修复：起播代际——停止作废在途起播（加载中点⏹不再事后冒播）
+let lastPlayStart = 0;   // 本次播放的起始点（Space 再按一下回到这里，不是 0/不是停下处）
 
 /* ---------------- E5 段2：电平表（试听通路；MediaElementSource 单次绑定） ---------------- */
 
@@ -245,6 +246,7 @@ export async function playWav() {
   const L = store.loop;
   /* E1：循环开启且播放轴在区间外 → 从区间头起播 */
   if (store.loopOn && L && (from < L.start || from >= L.end)) from = L.start;
+  lastPlayStart = from;             /* Space 再按一下 = 停在这里 */
   try {
     /* src 带时间戳：工程每次变化（渲染自动更新）后强制刷新流 */
     const load = (url) => new Promise((res, rej) => {
@@ -287,13 +289,29 @@ export function stopWav() {
 /** E1：停止（试听 + 宿主共用）；停在原地（Home 回零）。 */
 export async function stopAll() {
   stopWav();
-  if (store.playing === 'host' && store.project) {
+  /* 服务端停止无副作用（没在播也回 ok）——总是发一次，防「前端状态过期但 sidecar 还在响」。 */
+  if (store.project) {
     try { await api.playStop(store.project); } catch (e) { /* 忽略 */ }
   }
 }
 
 /* S6 perf：播放请求在途标志——连点不重复起播；也让「松手即听」避开播放启动。 */
 let hostPending = false;
+
+/** Space 默认动作：播放当前工程 ⇄ 停止并回到本次播放的起始点（DAW 手感）。 */
+export async function togglePlay() {
+  if (store.playing) {
+    const back = Math.max(0, Number(lastPlayStart) || 0);
+    await stopAll();
+    setPlayhead(back);
+    mNext = 0;
+    if (audio) {
+      try { audio.currentTime = back; } catch (e) { /* 忽略 */ }
+    }
+    return;
+  }
+  await playHost();
+}
 
 export async function playHost() {
   if (!store.project) { setError(t('先打开一个工程')); return; }
@@ -311,6 +329,7 @@ export async function playHost() {
     body.loop = [L.start, L.end];
     body.start = L.start;
   }
+  lastPlayStart = body.start;       /* Space 再按一下 = 回到这里 */
   try {
     toast(t('正在启动音频引擎…'));
     const r = await api.play(store.project, body);
@@ -399,6 +418,16 @@ export function init(opts) {
   bus.on('markers', () => {
     if (loopBtn) loopBtn.classList.toggle('on', store.loopOn);
     if (metroBtn) metroBtn.classList.toggle('on', store.metronome);
+  });
+
+  /* 关窗/刷新：先停播（否则旧工程的 sidecar 会继续响——重开页面就像“在放别的工程”）。 */
+  window.addEventListener('pagehide', () => {
+    if (!store.project) return;
+    const url = '/api/projects/' + encodeURIComponent(store.project) + '/play/stop';
+    try {
+      if (navigator.sendBeacon) navigator.sendBeacon(url, new Blob(['{}'], { type: 'application/json' }));
+      else fetch(url, { method: 'POST', keepalive: true });
+    } catch (e) { /* 忽略：页面已在卸载 */ }
   });
 
   window.__tsovMeterDebug = meterDebug;   // E5 段2：CDP 诊断口

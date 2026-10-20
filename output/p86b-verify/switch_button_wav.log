@@ -1,0 +1,7 @@
+== 按钮路径：播 A → 切 B → 点宿主 ==
+  playing A= host [('11136', 'night-passage-texture-505bea98.json')]
+  after switch: playing= None playhead= 0 [('11136', 'night-passage-texture-505bea98.json')]
+  after button: playing= host project= e4s3-demo [('56124', 'e4s3-demo-34cc5ecd.json')]
+== 试听路径：播 A 的 wav → 切 B → 音频元素应暂停 ==
+  wav playing= wav audio= {'paused': False, 'ct': 1.498, 'dur': 87.4, 'ready': 4, 'err': None, 'src': 'ture/wav?v=1792510701737'}
+  after switch: playing= None audio= {'paused': True, 'ct': 1.501, 'dur': 87.4, 'ready': 4, 'err': None, 'src': 'ture/wav?v=1792510701737'}

@@ -1,0 +1,6 @@
+project= night-passage-texture
+1) 标尺定位到 19.100s
+2) Space 起播: playing=host (0.49s) playhead=19.136 sidecars=[('43208', 'night-passage-texture-a1a43cc3.json')]
+   播放中 playhead=21.092
+3) Space 停止: playing=None playhead=19.100 (期望≈19.100, 差 0ms)
+4) 按钮焦点下 Space: 起播=host → 停止后 playing=None playhead=19.100 (期望≈19.100)

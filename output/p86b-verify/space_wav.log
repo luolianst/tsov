@@ -1,0 +1,4 @@
+定位 19.100s
+试听中: wav audio= {'paused': False, 'ct': 19.152, 'dur': 87.4, 'ready': 4, 'err': None, 'src': 'ture/wav?v=1792510715312'}
+播放中 playhead= 20.151
+Space 后: None playhead= 19.1 (期望≈19.100) audio= {'paused': True, 'ct': 19.1, 'dur': 87.4, 'ready': 4, 'err': None, 'src': 'ture/wav?v=1792510715312'}
