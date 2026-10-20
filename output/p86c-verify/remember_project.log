@@ -1,0 +1,4 @@
+最近修改工程 = sea-aria-demo (来自 /api/projects)
+1) 记住 night-passage → 刷新后打开: night-passage  OK
+2) 记住不存在的工程 → 回退: sea-aria-demo  OK
+3) 当前 localStorage.tsov.lastProject = sea-aria-demo

@@ -71,8 +71,12 @@ async function loadProjects(keep) {
     store.projects = r.projects || [];
     const names = store.projects.map((p) => p.name);
     if (!keep && store.projects.length && !names.includes(store.project)) {
-      /* M-V6 批1：后端按 mtime 倒序 → [0] = 最近修改工程（不再无脑开列表第一个） */
-      await openProject(store.projects[0].name);
+      /* M-V6 批1：后端按 mtime 倒序 → [0] = 最近修改工程（不再无脑开列表第一个）
+         P86c：优先恢复【上次打开的工程】——按 mtime 自动开会被别处的编辑（agent/草图）
+         抢走默认位：刷新后突然停在别人的/测试的工程上，按空格就放那首。 */
+      const remembered = localStorage.getItem('tsov.lastProject');
+      const target = names.includes(remembered) ? remembered : store.projects[0].name;
+      await openProject(target);
     } else {
       refreshToolbar();
     }
@@ -95,6 +99,8 @@ async function openProject(name) {
     setState(s, { preserveSelection: false });
     clearDiff();   // 审计修 M-V2.3：清掉上一个工程的 diff 徽章（切工程残留实测）
     store.project = name;
+    /* P86c：记住上次打开的工程，刷新/重开页面时恢复（而不是谁 mtime 新就开谁） */
+    try { localStorage.setItem('tsov.lastProject', name); } catch (e) { /* 隐私模式忽略 */ }
     connectEvents(name);
     chat.switchProject(name);
     /* 修正轮2：切工程 → 回到总谱视图（单轨态不带过去） */
