@@ -178,3 +178,32 @@ def test_part_flat_notes_drive_midi_export(tmp_path):
     assert notes[0].pitch == 67
     assert abs(notes[0].start - 2.0) < 1e-6
     assert abs(notes[0].end - 2.5) < 1e-6
+
+
+def test_resize_part_trim_in_keeps_notes_near_right_edge():
+    """P86i：左缘右拖（trim-in）不能吃掉右端音符。
+
+    旧实现先按 new_length 裁、再按 delta 平移：左缘右移 delta 时 new_length 短了 delta，
+    右端 delta 内的音符先被裁掉，随后才平移 → 画面上「最右侧音符整片消失」。
+    """
+    score = _score(_track(parts=[], notes=[]))
+    new, res = _batch(score, "add_part", value={
+        "part": {"id": "pA", "start": 0.0, "length": 10.0,
+                 "notes": [{"start": 0.0, "end": 0.5, "pitch_midi": 60},
+                           {"start": 9.4, "end": 9.9, "pitch_midi": 62},
+                           {"start": 9.6, "end": 10.0, "pitch_midi": 64}]},
+    })
+    assert res.ok, res.errors
+
+    trimmed, res2 = _batch(new, "resize_part", value={
+        "part": "pA", "start": 2.0, "length": 8.0, "mode": "crop"})
+    assert res2.ok, res2.errors
+    part = trimmed.tracks[0].parts[0]
+    assert part.start == 2.0 and part.length == 8.0
+    got = [(round(n.start, 3), round(n.end, 3), n.pitch_midi) for n in part.notes]
+    assert (7.4, 7.9, 62) in got, f"右端音符被误删：{got}"
+    assert (7.6, 8.0, 64) in got, f"末尾贴边音符被误删：{got}"
+    assert all(p != 60 for _, _, p in got), f"落在新起点之前的音符应被裁掉：{got}"
+    # 展开视图（绝对时间）跟着走
+    flat = [(round(n.start, 3), n.pitch_midi) for n in trimmed.tracks[0].notes]
+    assert (9.4, 62) in flat and (9.6, 64) in flat

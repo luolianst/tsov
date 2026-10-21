@@ -1750,12 +1750,9 @@ def _apply_part_op(score: Score, track, c: EditCommand) -> str | None:
         if mode not in ("loop", "crop"):
             return f"resize_part mode 非法：{mode!r}（loop/crop）"
         notes = list(part.notes)
-        if new_length > part.length and mode == "loop":
-            notes, err = _loop_notes(notes, new_length)
-            if err:
-                return err
-        else:
-            notes = _crop_notes(notes, new_length)
+        # P86i：**先平移、后按长度裁**。以前先 `_crop_notes(new_length)` 再平移——
+        # 左缘往右拖（trim-in）时 new_length 比旧长度短了 delta，右端 delta 内的音符
+        # 会被「裁到新长度」这一步误删（画面：最右侧音符整片消失）。
         if new_start is not None and new_start != part.start:
             delta = new_start - part.start
             shifted: list[Note] = []
@@ -1766,7 +1763,12 @@ def _apply_part_op(score: Score, track, c: EditCommand) -> str | None:
                 shifted.append(replace(note, start=max(0.0, ns), end=ne))
             notes = shifted
             part.start = round(new_start, 6)
-        notes = _crop_notes(notes, new_length)
+        if new_length > part.length and mode == "loop":
+            notes, err = _loop_notes(notes, new_length)
+            if err:
+                return err
+        else:
+            notes = _crop_notes(notes, new_length)
         part.notes = notes
         part.length = round(new_length, 6)
         _sync_parts(track)
