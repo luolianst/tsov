@@ -9,10 +9,11 @@ import hashlib
 import json
 import os
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 
 from ...host.cache import StemStore, score_keys   # M-V7 D1（ADR-0018）：轨道级 freeze / stem 库
 from ...host.diagnostics import scan_silent_instruments   # P62a（10-14）：插件静音体检
@@ -81,7 +82,19 @@ def register(app: FastAPI) -> None:
                                       cache=store, stats=stats, on_progress=on_progress)
             finally:
                 session.close()
-            os.replace(tmp, out_path)
+            # Windows：目标 wav 可能正被浏览器试听（FileResponse 流）/杀软扫描占用 →
+            # os.replace 抛 WinError 5。重试几次；仍失败给出可读原因，不留半截文件。
+            last_error: OSError | None = None
+            for attempt in range(6):
+                try:
+                    os.replace(tmp, out_path)
+                    last_error = None
+                    break
+                except PermissionError as exc:
+                    last_error = exc
+                    time.sleep(0.15 * (attempt + 1))
+            if last_error is not None:
+                raise HTTPException(409, "渲染结果写入被占用（试听中的 wav 正被读取）——先停止试听再重渲") from last_error
         finally:
             tmp.unlink(missing_ok=True)   # 成功=已是空操作；失败=清半截临时件
         info = {
@@ -148,6 +161,18 @@ def register(app: FastAPI) -> None:
         """
         from fastapi.responses import FileResponse
 
+        def _serve(path: Path, filename: str):
+            """小文件读进内存再发。FileResponse 流式读期间 Windows 会一直锁着这个 wav，
+            之后 os.replace 重渲就撞 WinError 5（试听中改谱 → 重渲失败 → 409 死循环）。"""
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            if 0 < size <= 128 * 1024 * 1024:
+                return Response(content=path.read_bytes(), media_type="audio/wav",
+                                headers={"Content-Disposition": f'inline; filename="{filename}"'})
+            return FileResponse(str(path), media_type="audio/wav", filename=filename)
+
         proj = st().get_project(name)
         if rev:
             mix_dir = proj.root / ".mix-cache"
@@ -155,7 +180,7 @@ def register(app: FastAPI) -> None:
             if not wav_path.is_file():
                 raise HTTPException(404, {"error": f"该版本尚未渲染：{rev[:8]}（先 POST /render 带 rev）",
                                           "rev": rev[:8], "stale": True})
-            return FileResponse(str(wav_path), media_type="audio/wav", filename=f"{name}-{rev[:8]}.wav")
+            return _serve(wav_path, f"{name}-{rev[:8]}.wav")
 
         wav_path = proj.root / config.RENDER_WAV_NAME
         score_path = proj.root / "score.json"
@@ -163,7 +188,7 @@ def register(app: FastAPI) -> None:
             raise HTTPException(404, {"error": "尚未渲染——先 POST /api/projects/<name>/render", "stale": True})
         if score_path.stat().st_mtime_ns > wav_path.stat().st_mtime_ns:
             raise HTTPException(409, {"error": "wav 已过期（谱面有改动）——先 POST /render 重渲", "stale": True})
-        return FileResponse(str(wav_path), media_type="audio/wav", filename=f"{name}.wav")
+        return _serve(wav_path, f"{name}.wav")
 
     # ---------------- stem 缓存 GC（M-V7 D1 / ADR-0018） ----------------
 
