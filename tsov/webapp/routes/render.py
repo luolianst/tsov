@@ -13,7 +13,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 
 from ...host.cache import StemStore, score_keys   # M-V7 D1（ADR-0018）：轨道级 freeze / stem 库
 from ...host.diagnostics import scan_silent_instruments   # P62a（10-14）：插件静音体检
@@ -153,7 +153,7 @@ def register(app: FastAPI) -> None:
         return payload
 
     @app.get("/api/projects/{name}/wav")
-    def wav(name: str, rev: str | None = None):
+    def wav(name: str, request: Request, rev: str | None = None):
         """浏览器试听 wav（只读；P0 A1：不再在 GET 里隐式重渲）。
 
         ?rev=<版本>：取该版本已拼装的 wav（404 = 尚未渲染，需先 POST /render 带 rev）。
@@ -162,16 +162,34 @@ def register(app: FastAPI) -> None:
         from fastapi.responses import FileResponse
 
         def _serve(path: Path, filename: str):
-            """小文件读进内存再发。FileResponse 流式读期间 Windows 会一直锁着这个 wav，
-            之后 os.replace 重渲就撞 WinError 5（试听中改谱 → 重渲失败 → 409 死循环）。"""
+            """≤128MB 读进内存再发（避免 FileResponse 流式期间锁住 wav，重渲 os.replace 撞 WinError 5）。
+
+            但**必须自己实现 Range**：不声明 Accept-Ranges/不返 206 时，Chrome 会把音频当作
+            不可 seek 的流——点标尺 seek 被丢掉、播放头弹回 0，表现就是「只能从头播」。
+            """
             try:
-                size = path.stat().st_size
+                total = path.stat().st_size
             except OSError:
-                size = 0
-            if 0 < size <= 128 * 1024 * 1024:
-                return Response(content=path.read_bytes(), media_type="audio/wav",
-                                headers={"Content-Disposition": f'inline; filename="{filename}"'})
-            return FileResponse(str(path), media_type="audio/wav", filename=filename)
+                total = 0
+            if total <= 0 or total > 128 * 1024 * 1024:
+                return FileResponse(str(path), media_type="audio/wav", filename=filename)
+            data = path.read_bytes()
+            headers = {"Accept-Ranges": "bytes", "Content-Disposition": f'inline; filename="{filename}"'}
+            rng = request.headers.get("range") or ""
+            if rng.startswith("bytes="):
+                spec = rng.split("=", 1)[1].split(",")[0].strip()
+                start_s, _, end_s = spec.partition("-")
+                try:
+                    start = int(start_s) if start_s.strip() else 0
+                    end = int(end_s) if end_s.strip() else len(data) - 1
+                except ValueError:
+                    start, end = 0, len(data) - 1
+                start = max(0, min(start, len(data) - 1))
+                end = max(start, min(end, len(data) - 1))
+                headers["Content-Range"] = f"bytes {start}-{end}/{len(data)}"
+                return Response(content=data[start:end + 1], status_code=206,
+                                media_type="audio/wav", headers=headers)
+            return Response(content=data, media_type="audio/wav", headers=headers)
 
         proj = st().get_project(name)
         if rev:
