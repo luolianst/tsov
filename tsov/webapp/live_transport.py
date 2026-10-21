@@ -129,6 +129,7 @@ class LiveTransport:
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._stop.set()          # 初始=未播放（prewarm 用它判断能不能动设备）
+        self._release_timer: threading.Timer | None = None   # 延迟释放设备（P86k）
         self._loop: tuple[float, float] | None = None
         self._last_error = ""
         self._device_type = ""
@@ -371,6 +372,9 @@ class LiveTransport:
         return client
 
     def _shutdown_client(self, *, send_stop: bool = True) -> None:
+        if self._release_timer is not None:
+            self._release_timer.cancel()
+            self._release_timer = None
         self._cancel_idle_shutdown()
         old = self._client
         old_project = self._project
@@ -436,6 +440,37 @@ class LiveTransport:
             if key in result:
                 client.info[key] = result[key]
 
+    def _release_delay(self) -> float:
+        try:
+            return max(0.0, float(os.environ.get("TSOV_LIVE_RELEASE_DELAY", "10")))
+        except ValueError:
+            return 10.0
+
+    def _schedule_release(self) -> None:
+        """停播/预热后**延迟**释放设备（P86k）：短时间内的重播不必重开设备。
+
+        GP-50 独占设备重开一次实测 ~700ms；留住时 Play 只要 2ms。
+        超时后 `_release_if_idle` 才真正 release（独占设备不长期占着）。
+        """
+        if self._release_timer is not None:
+            self._release_timer.cancel()
+            self._release_timer = None
+        delay = self._release_delay()
+        if delay <= 0:
+            self._release_device()
+            return
+        timer = threading.Timer(delay, self._release_if_idle)
+        timer.daemon = True
+        self._release_timer = timer
+        timer.start()
+
+    def _release_if_idle(self) -> None:
+        with self._lock:
+            self._release_timer = None
+            if self._client is None or not self._stop.is_set():
+                return
+            self._release_device()
+
     def _release_device(self) -> None:
         """停播：释放 WASAPI/ASIO 设备但保留 sidecar（下次 Play 只重开设备）。"""
         client = self._client
@@ -465,9 +500,15 @@ class LiveTransport:
 
     def play(self, project, *, start: float = 0.0, loop: tuple[float, float] | None = None) -> dict:
         with self._lock:
+            t0 = time.perf_counter()
+            had_client = self._client is not None and self._project_name == project.name
+            if self._release_timer is not None:
+                self._release_timer.cancel()
+                self._release_timer = None
             self._play_gen += 1
             self._cancel_idle_shutdown()
             client = self._ensure_client(project)
+            t_ensure = time.perf_counter() - t0
             try:
                 self._acquire_device(client)
             except Exception:  # noqa: BLE001
@@ -475,6 +516,7 @@ class LiveTransport:
                 self._shutdown_client()
                 client = self._ensure_client(project)
                 self._acquire_device(client)
+            t_acquire = time.perf_counter() - t0 - t_ensure
             self._loop = loop
             self._stop.clear()
             sample_rate = float(client.info.get("sampleRate", 44100.0))
@@ -494,6 +536,10 @@ class LiveTransport:
                 self._thread.start()
             duration = score_duration(project.score, project.root)
             latency_samples = int(client.info.get("outputLatencySamples", 0) or 0)
+            # 诊断：起播耗时分解（冷/温 + ensure/acquire），排查「卡启动引擎」
+            print(f"[live] play {project.name}: total={(time.perf_counter() - t0) * 1000:.0f}ms "
+                  f"client={'warm' if had_client else 'cold'} "
+                  f"ensure={t_ensure * 1000:.0f}ms acquire={t_acquire * 1000:.0f}ms", flush=True)
             payload = {
                 "ok": True,
                 "mode": "live",
@@ -522,8 +568,11 @@ class LiveTransport:
             if not self._stop.is_set():
                 return {"ok": False, "reason": "playing"}
             try:
+                t0 = time.perf_counter()
                 self._ensure_client(project)
-                self._release_device()      # 设备立刻还回去；进程/插件/活图常驻
+                # P86k：设备**先留着**（留住时 Play 只要 2ms）；没人用再按延迟释放
+                self._schedule_release()
+                print(f"[live] prewarm {project.name}: {(time.perf_counter() - t0) * 1000:.0f}ms", flush=True)
                 return {"ok": True, "warmed": True}
             except Exception as exc:  # noqa: BLE001 —— 预热失败不影响正常播放路径
                 self._last_error = f"{type(exc).__name__}: {exc}"
@@ -548,11 +597,11 @@ class LiveTransport:
                 th.join(timeout=1.0)
             if project_name:
                 self.bus.publish(project_name, "playback_stop", {"mode": "live"})
-            # 设备必须释放（独占 WASAPI/ASIO 不能一直占着），但 sidecar 与插件保持
-            # 常驻：只关设备不杀进程，下次 Play 只花重开设备的时间。
-            # 若这次 stop 之后已经来了新 Play（gen 变了）→ 释放作废，继续播。
+            # 设备延迟释放（P86k）：GP-50 重开一次 ~700ms，停播后马上重播/连续 A/B
+            # 都撞这个成本。先留 TSOV_LIVE_RELEASE_DELAY 秒（默认 10s，0=立刻释放），
+            # 期间有 Play 就撤销；超时没人用再真正 closeAudioDevice（独占设备不长期占着）。
             if self._client is client and self._play_gen == gen:
-                self._release_device()
+                self._schedule_release()
                 if self._client is client:
                     self._schedule_idle_shutdown(client, gen)
             return {"ok": True}

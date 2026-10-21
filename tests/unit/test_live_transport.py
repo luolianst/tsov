@@ -275,8 +275,12 @@ def test_stop_times_out_on_hung_host():
     assert time.monotonic() - t0 < 1.8
 
 
-def test_stop_releases_device_but_keeps_sidecar():
-    """S6 perf：Stop 释放设备但保留 sidecar（下次 Play 只重开设备，不重建进程）。"""
+def test_stop_releases_device_but_keeps_sidecar(monkeypatch):
+    """S6 perf：Stop 释放设备但保留 sidecar（下次 Play 只重开设备，不重建进程）。
+
+    P86k 之后 stop 是**延迟**释放（默认 10s，留住设备让重播 2ms）——这里设 0 验立刻释放。
+    """
+    monkeypatch.setenv("TSOV_LIVE_RELEASE_DELAY", "0")
     class _Client:
         info = {"sampleRate": 44100.0}
 
@@ -305,8 +309,9 @@ def test_stop_releases_device_but_keeps_sidecar():
     assert transport._client is client       # 仍绑定，下次 Play 复用
 
 
-def test_stop_release_falls_back_to_shutdown_for_old_sidecar():
+def test_stop_release_falls_back_to_shutdown_for_old_sidecar(monkeypatch):
     """旧 sidecar 不认识 release_device → 退回整进程关闭（设备必须释放）。"""
+    monkeypatch.setenv("TSOV_LIVE_RELEASE_DELAY", "0")
     class _Client:
         info = {}
 
