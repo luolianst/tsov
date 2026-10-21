@@ -30,6 +30,8 @@ GM_PROGRAMS = {
     "bass": 33,      # Electric Bass (finger)
     "synth_bass": 38,  # Synth Bass 1
     "strings": 48,   # String Ensemble 1
+    "choir": 52,     # Choir Aahs（2026-10-21 增补：咏叹试听人声占位）
+    "voice_oohs": 53,  # Voice Oohs（2026-10-21 增补）
     # 管弦乐单件（2026-09-21 增补 · geyun 接口测试预置；纯新增、不改旧名）
     "violin": 40,       # GM#41 Violin
     "viola": 41,        # GM#42 Viola
