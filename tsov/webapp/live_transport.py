@@ -128,6 +128,7 @@ class LiveTransport:
         self._selected: list[int] = []
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self._stop.set()          # 初始=未播放（prewarm 用它判断能不能动设备）
         self._loop: tuple[float, float] | None = None
         self._last_error = ""
         self._device_type = ""
@@ -508,6 +509,25 @@ class LiveTransport:
                 "loop": list(loop) if loop else None, "mode": "live",
             })
             return payload
+
+    def prewarm(self, project) -> dict:
+        """P86j：预热——后台起 sidecar + 载入活图，随后立刻释放设备（不发声）。
+
+        第一次 Play 的冷启动（起进程 + 开独占设备 + 装载 N 个 SF2 + 推图，实测 1–7s）
+        挪到「打开工程」之后；用户点宿主时只剩 acquire_device（~0.1s）。
+        """
+        with self._lock:
+            if self._client is not None and self._project_name == project.name:
+                return {"ok": True, "warmed": True, "reason": "already"}
+            if not self._stop.is_set():
+                return {"ok": False, "reason": "playing"}
+            try:
+                self._ensure_client(project)
+                self._release_device()      # 设备立刻还回去；进程/插件/活图常驻
+                return {"ok": True, "warmed": True}
+            except Exception as exc:  # noqa: BLE001 —— 预热失败不影响正常播放路径
+                self._last_error = f"{type(exc).__name__}: {exc}"
+                return {"ok": False, "error": self._last_error}
 
     def stop(self, project_name: str = "") -> dict:
         with self._lock:

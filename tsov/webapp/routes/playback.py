@@ -43,6 +43,15 @@ def register(app: FastAPI) -> None:
         st().get_project(name)
         return st().live.seek(name, float(body.position))
 
+    @app.post("/api/projects/{name}/live/prewarm")
+    def prewarm(name: str) -> dict:
+        """P86j：预热实时宿主（起 sidecar + 载图后立刻释放设备，不发声）。
+
+        打开工程后前端 fire-and-forget 调一次——第一次点宿主从冷启 1–7s 降到 ~0.1s。
+        """
+        proj = st().get_project(name)
+        return st().live.prewarm(proj)
+
     @app.post("/api/projects/{name}/live/reload-state")
     def reload_state(name: str, body: ReloadStateIn) -> dict:
         """G1：插件编辑器关窗保存的 state → 更新 manifest 并重启 sidecar。"""

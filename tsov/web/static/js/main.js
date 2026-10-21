@@ -103,6 +103,8 @@ async function openProject(name) {
     try { localStorage.setItem('tsov.lastProject', name); } catch (e) { /* 隐私模式忽略 */ }
     connectEvents(name);
     chat.switchProject(name);
+    /* P86j：后台预热实时宿主（失败静默——不影响离线试听） */
+    api.prewarmLive(name).catch(() => {});
     /* 修正轮2：切工程 → 回到总谱视图（单轨态不带过去） */
     setViewMode('lanes');
     $('stage-head').hidden = true;

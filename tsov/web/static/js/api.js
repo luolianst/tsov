@@ -93,6 +93,8 @@ export const api = {
     { plugin, state_path: statePath }),
   play: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/play', body || {}),
   seek: (name, position) => post('/api/projects/' + encodeURIComponent(name) + '/seek', { position: Number(position) || 0 }),
+  /* P86j：预热实时宿主（打开工程后后台跑，第一次点宿主播不用等冷启动） */
+  prewarmLive: (name) => post('/api/projects/' + encodeURIComponent(name) + '/live/prewarm', {}),
   /* M-V8 E1：停止宿主播放（打断 sounddevice；试听/宿主共用停止按钮） */
   playStop: (name) => post('/api/projects/' + encodeURIComponent(name) + '/play/stop', {}),
   chat: (project, message, baseRev, annotations, selection, userActions, refs) => post('/api/chat', { project, message, base_rev: baseRev || 'HEAD', annotations: annotations || null, selection: selection || null, user_actions: userActions || null, refs: refs || null }),
