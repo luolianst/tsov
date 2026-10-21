@@ -439,6 +439,26 @@ def _sfz_value(v: str):
 _OPCODE_RE = re.compile(r'(\w+)\s*=\s*("[^"]*"|[^\s"]+)')  # 一行可含多个 opcode（SFZ 常见写法）
 
 
+def _opcodes(text: str) -> list[tuple[str, object]]:
+    """把一行拆成 [(key, value), ...]。
+
+    值取「到下一个 `key=` 之前」的整段（不是到第一个空白）——SFZ 允许值里带空格，
+    VPO 的 `sample=..\\libs\\VSCO2-CE\\Strings\\Viola Section\\susvib\\x.wav` 就是
+    这样写的；旧的 `[^\\s"]+` 会在 "Viola" 后截断，解析出根本不存在的路径。
+    """
+    key_re = re.compile(r"(\w+)\s*=\s*")
+    out: list[tuple[str, object]] = []
+    for m in key_re.finditer(text):
+        start = m.end()
+        nxt = key_re.search(text, start)
+        end = nxt.start() if nxt else len(text)
+        raw = text[start:end].strip()
+        if not raw:
+            continue
+        out.append((m.group(1).lower(), _sfz_value(raw)))
+    return out
+
+
 def _parse_sfz(path: Path) -> list[dict]:
     """解析 <global>/<group>/<region> 子集；region 合并 global+group 默认值。
 
@@ -470,8 +490,7 @@ def _parse_sfz(path: Path) -> list[dict]:
                 continue
         elif scope is None:
             continue
-        for m in _OPCODE_RE.finditer(line):
-            k, v = m.group(1).lower(), _sfz_value(m.group(2))
+        for k, v in _opcodes(line):
             if scope == "global":
                 glob[k] = v
             elif scope == "group":

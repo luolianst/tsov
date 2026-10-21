@@ -104,6 +104,33 @@ def test_sfz_parse_subset_and_key_alias():
         rmtree_force(d)   # 清理：.git/objects 只读属性 → chmod 强删（见 _cleanup.py）
 
 
+def test_sfz_sample_path_with_spaces():
+    """`sample=` 里带空格（VPO 的 'Viola Section'）：值要取到下一个 key= 为止，不能截断在空格。
+
+    以前 `[^\\s\"]+` 只取到 "Viola" → 解析出 ...\\Strings\\Viola（不存在）→
+    挂上 VPO 音源后「试听」直接报 SFZ 采样文件缺失/全部缺失。
+    """
+    d = Path("output") / f"sfztest-{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        (d / "x.sfz").write_text(
+            "<region> sample=..\\libs\\VSCO2-CE\\Strings\\Viola Section\\susvib\\a3.wav lokey=c3 hikey=c#3\n"
+            "<region>\n"
+            "sample=..\\libs\\Two Words\\b4.wav\n"
+            "lovel=1 hivel=127\n",
+            encoding="utf-8",
+        )
+        regions = _parse_sfz(d / "x.sfz")
+        assert [r["sample"] for r in regions] == [
+            "..\\libs\\VSCO2-CE\\Strings\\Viola Section\\susvib\\a3.wav",
+            "..\\libs\\Two Words\\b4.wav",
+        ]
+        assert regions[0]["lokey"] == "c3" and regions[0]["hikey"] == "c#3"
+        assert regions[1]["lovel"] == 1 and regions[1]["hivel"] == 127
+    finally:
+        rmtree_force(d)
+
+
 def test_sfz_note_name_keys_and_bad_region_skipped():
     """SFZ 音名键（VPO 用 `lokey=c2`）、八度换算与坏 region 跳过（试听不整单失败）。"""
     assert _sfz_key("c4") == 60

@@ -13,7 +13,13 @@ async function req(path, opts) {
   }
   const body = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const err = new Error(body.error || ('HTTP ' + res.status));
+    /* FastAPI 的 HTTPException 把原因放在 detail（字符串或 {message}），业务错误用 error。
+       以前只看 error → 409/400 一律只剩「HTTP 4xx」，用户看不到真正原因。 */
+    const detail = body.detail;
+    const detailText = typeof detail === 'string'
+      ? detail
+      : (detail && typeof detail === 'object' ? (detail.message || JSON.stringify(detail)) : '');
+    const err = new Error(body.error || detailText || ('HTTP ' + res.status));
     if (Array.isArray(body.warnings)) err.warnings = body.warnings;   /* P62a：结构化警告（如静音拦截） */
     throw err;
   }

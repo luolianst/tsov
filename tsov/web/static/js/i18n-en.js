@@ -1025,6 +1025,7 @@ export const EN = {
   '实时播放中（sidecar；⏹ 停止）…': 'Live playback (sidecar; ⏹ stop)…',
   '实时播放中（sidecar；⏹ 停止）': 'Live playback (sidecar; ⏹ stop)',
   '正在启动音频引擎…': 'Starting audio engine…',
+  '实时宿主不支持该工程，已切到离线试听': 'Realtime host cannot play this project; switched to offline preview',
   '启动中…': 'Starting…',
   '独占模式不可用，已用共享模式播放（延迟可能略高）': 'Exclusive mode unavailable; playing in shared mode (latency may be higher)',
   's，⏹ 停止）…': 's, ⏹ to stop)…',

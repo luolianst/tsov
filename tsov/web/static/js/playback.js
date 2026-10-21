@@ -340,7 +340,14 @@ export async function playHost() {
       toast(t('宿主播放完毕（') + r.duration + 's）');
     }
   } catch (e) {
-    setError(e.message);
+    const msg = String(e && e.message ? e.message : e);
+    setError(msg);
+    /* P86e：SFZ/VST 轨缺插件状态时实时宿主会明确拒绝——直接切到离线试听，
+       别让「挂上音源后点播放只看到一条红字」。试听走的是同一条 render/wav 通路。 */
+    if (msg.includes('实时引擎不支持')) {
+      toast(t('实时宿主不支持该工程，已切到离线试听'));
+      await playWav();
+    }
   } finally {
     hostPending = false;
     if (btn) btn.disabled = false;
