@@ -147,4 +147,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Issues and small PRs are welcome; for bi
 
 <sub>Built on the shoulders of: [FluidSynth](https://www.fluidsynth.org/) · [pedalboard](https://github.com/spotify/pedalboard) · [librosa](https://librosa.org/) · [pretty_midi](https://github.com/craffel/pretty-midi) · [FastAPI](https://fastapi.tiangolo.com/) · [MCP](https://modelcontextprotocol.io) · [RMVPE](https://github.com/Dream-High/RMVPE) · [GAME](https://github.com/openvpi/GAME) · [demucs](https://github.com/facebookresearch/demucs) · [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) · [ADTOF](https://github.com/xavriley/ADTOF-pytorch) · [YourMT3](https://github.com/mimbres/YourMT3) — and an agent that never sleeps.</sub>
 
-> **2026-10-21 收档**：夜航（Night Passage）停写，词曲与工程证据归档到桌面 `tsov-全时期留档-2026-09-20/05-夜航收档-2026-10-21/`（仓库内不留归档点），说明见 `docs/tasks/收档-2026-10-21-夜航.md`。tsov 工具链保留（本日闭合实时宿主 P86b–P86k 七个根因）。
+> **2026-10-21 收档**：夜航（Night Passage）停写，词曲与工程证据归档到桌面 `tsov-全时期留档-2026-09-20/05-夜航收档-2026-10-21/`（仓库内不留归档点），说明见 `docs/tasks/收档-2026-10-21-夜航.md`。tsov 工具链保留（本日闭合实时宿主 P86b–P86k 七个根因）。工程列表已清理：18GB→4.2GB，只留 5 个对照工程。
