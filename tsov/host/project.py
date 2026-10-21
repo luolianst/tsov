@@ -66,6 +66,7 @@ class Project:
         self._live_client = None                     # S2.2：可选 sidecar IPC 客户端
         self._live_bridge = None                     # S2.5：增量活图桥（E1 ops）
         self._lock = threading.RLock()               # P0 A2：写路径互斥
+        self._disk_mtime = 0                         # 磁盘 score.json 的 mtime（供 Web 缓存失效判定）
         ensure_parts(self.score)                       # S3.1：统一默认 Part（幂等）
         self.root.mkdir(parents=True, exist_ok=True)
         self._ensure_git()
@@ -98,6 +99,10 @@ class Project:
         project = cls(score=score, root=root, name=root.name)
         if migrated:
             project.save()
+        try:
+            project._disk_mtime = path.stat().st_mtime_ns
+        except OSError:
+            project._disk_mtime = 0
         return project
 
     def attach_live(self, client) -> "Project":
@@ -133,6 +138,10 @@ class Project:
             return path
         write_text_atomic(path, text)
         self._saved_text = text
+        try:
+            self._disk_mtime = path.stat().st_mtime_ns
+        except OSError:
+            self._disk_mtime = 0
         return path
 
     @_locked

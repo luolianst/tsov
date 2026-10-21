@@ -141,16 +141,37 @@ class WebState:
         return str(dest)
 
     def get_project(self, name: str) -> Project:
-        """懒加载 Project 单例（Project.open 自动补 git init / 基线提交）。"""
+        """懒加载 Project 单例（Project.open 自动补 git init / 基线提交）。
+
+        P86h：**外部写入检测**——agent 脚本（dsh）或另一个进程用命令层直写 score.json 时，
+        本进程的 Project 缓存是旧的；不失效的话，下一次 UI 编辑会把旧谱面整份写回，
+        把对方的改动（比如挂音源）冲掉 → 表现就是「让 dsh 挂音源不生效」。
+        """
         root = self.project_root(name)
-        if not (root / "score.json").is_file():
+        score_path = root / "score.json"
+        if not score_path.is_file():
             raise HTTPException(404, f"工程不存在：{name!r}")
+        try:
+            disk_mtime = score_path.stat().st_mtime_ns
+        except OSError:
+            disk_mtime = 0
+        reloaded = False
         with self.projects_lock:
             proj = self.projects.get(name)
+            if proj is not None and disk_mtime and int(getattr(proj, "_disk_mtime", 0) or 0) != disk_mtime:
+                self.projects.pop(name, None)
+                proj = None
+                reloaded = True
             if proj is None:
                 proj = Project.open(root)
                 self.projects[name] = proj
-            return proj
+        if reloaded:
+            # 谱面已换 → sidecar 活图（和 manifest）都旧了，丢弃；下次 /play 重建
+            try:
+                self.live.invalidate(name)
+            except Exception:  # noqa: BLE001 —— 播放层拒收不影响读盘
+                pass
+        return proj
 
     def list_projects(self) -> list[dict]:
         """工程列表（M-V6 批1：带信息版）——name/title/tracks/notes/mtime，按 mtime 倒序（最近修改在前）。
