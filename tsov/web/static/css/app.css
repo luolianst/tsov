@@ -724,6 +724,23 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .src-lib-act button { font-size: var(--fs-xs); }
 .src-lib-empty { color: var(--faint); font-size: var(--fs-xs); padding: 4px 0; }
 
+/* P91 音源库分组（库 → 乐器族 → 演奏法，默认收起） */
+.src-group { display: flex; flex-direction: column; gap: 1px; }
+.src-group-head, .src-fam-head { display: flex; align-items: center; gap: 5px; width: 100%; text-align: left; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; padding: 2px 4px; border-radius: 3px; }
+.src-group-head { font-weight: 600; font-size: var(--fs-sm); }
+.src-fam-head { padding-left: 16px; font-size: var(--fs-sm); color: var(--muted); }
+.src-group-head:hover, .src-fam-head:hover { background: var(--hover); }
+.src-caret { flex: none; width: 10px; color: var(--faint); font-size: 10px; }
+.src-cnt { flex: none; color: var(--faint); font-size: var(--fs-xs); }
+.src-group-body { display: flex; flex-direction: column; gap: 2px; padding-left: 8px; }
+.src-fam-body { display: flex; flex-direction: column; gap: 3px; }
+.src-group-body > .src-lib-item { padding-left: 22px; }
+.src-fam-body .src-lib-item { padding-left: 34px; }
+/* P91：音源页签需要纵向空间（三级分组）；其它页签保持原高 */
+#dock:not(.folded)[data-pane="src"] { height: 348px; }
+#dock:not(.folded)[data-pane="src"] .src-lib { min-height: 0; }
+#dock:not(.folded)[data-pane="src"] .src-lib-list { max-height: none; flex: 1; min-height: 0; }
+
 /* 混音台（推子） */
 .mix-strip { display: flex; gap: 14px; align-items: stretch; flex: 1; overflow-x: auto; }
 .fader { width: 56px; display: flex; flex-direction: column; align-items: center; gap: 5px; }

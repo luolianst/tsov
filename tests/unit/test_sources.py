@@ -207,3 +207,74 @@ def test_mount_sf2_preserves_valid_gm_program(tmp_path, monkeypatch):
     inst = project.score.tracks[0].instrument
     assert inst.program == "drums"
     assert inst.soundfont == sf2.path
+
+
+def _vst3_file(root: Path, name: str = "Single.vst3",
+               payload: bytes = b"fake-vst3-binary") -> Path:
+    """Windows 单文件 VST3（非目录 bundle）夹具。"""
+    root.mkdir(parents=True, exist_ok=True)
+    p = root / name
+    p.write_bytes(payload)
+    return p
+
+
+def test_single_file_vst3_is_scanned_with_file_id(tmp_path):
+    """单文件 .vst3 也要入册；身份 = 文件名+大小指纹（无 moduleinfo 可取 CID）。"""
+    root = tmp_path / "sources"
+    root.mkdir()
+    _vst3_file(root / "vst3")
+    lib = SourceLibrary(tmp_path / "sources.json", roots=[str(root)])
+    summary = lib.scan()
+    assert summary["added"] == 1 and summary["total"] == 1
+    src = next(iter(lib.sources.values()))
+    assert src.kind == "vst3" and src.name == "Single"
+    assert src.id.startswith("vst3:file-") and src.class_id == ""
+
+
+def test_single_file_vst3_id_stable_across_directory_move(tmp_path):
+    root = tmp_path / "sources"
+    root.mkdir()
+    f = _vst3_file(root / "a")
+    lib = SourceLibrary(tmp_path / "sources.json", roots=[str(root)])
+    lib.scan()
+    sid = next(iter(lib.sources.values())).id
+    moved = root / "b" / "Single.vst3"
+    moved.parent.mkdir()
+    f.rename(moved)
+    summary = lib.scan()
+    assert summary["added"] == 0 and summary["missing"] == 0
+    got = lib.get(sid)
+    assert Path(got.path) == moved.resolve() and got.missing is False
+
+
+def test_bundle_inner_binary_not_double_counted(tmp_path):
+    """bundle 内层 Contents/... 的 .vst3 不算独立条目。"""
+    root = tmp_path / "sources"
+    root.mkdir()
+    bundle = _vst3(root)
+    inner = bundle / "Contents" / "x86_64-win"
+    inner.mkdir(parents=True)
+    (inner / "Fake.vst3").write_bytes(b"inner")
+    lib = SourceLibrary(tmp_path / "sources.json", roots=[str(root)])
+    lib.scan()
+    assert len(lib.sources) == 1
+    assert next(iter(lib.sources.values())).class_id == "ABCDEF0123456789"
+
+
+def test_single_file_vst3_relink_after_removal(tmp_path):
+    root = tmp_path / "sources"
+    root.mkdir()
+    f = _vst3_file(root / "a")
+    lib = SourceLibrary(tmp_path / "sources.json", roots=[str(root)])
+    lib.scan()
+    sid = next(iter(lib.sources.values())).id
+    f.unlink()
+    assert lib.scan()["missing"] == 1
+    other = _vst3_file(root / "b", name="Single-renamed.vst3",
+                       payload=b"different-len-payload")
+    out = lib.relink(sid, other)
+    assert out.missing is False and Path(out.path) == other.resolve()
+    txt = root / "not-a-plugin.txt"
+    txt.write_text("x", encoding="utf-8")
+    with pytest.raises(SourceError):
+        lib.relink(sid, txt)

@@ -42,6 +42,7 @@ export const api = {
     if (params && params.q) qs.set('q', params.q);
     if (params && params.kind) qs.set('kind', params.kind);
     if (params && params.favorites) qs.set('favorites', '1');
+    if (params && params.limit) qs.set('limit', String(params.limit));
     return req('/api/sources' + (qs.toString() ? '?' + qs.toString() : ''));
   },
   scanSources: (roots) => post('/api/sources/scan', { roots: roots || null, force: false }),

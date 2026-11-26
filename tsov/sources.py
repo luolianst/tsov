@@ -4,8 +4,10 @@
 - **全局库**：本机 ``sources.json``（默认仓库根；``TSOV_SOURCES_PATH`` 可覆盖），
   不写入工程目录；路径/收藏/最近是**本机**状态。
 - **稳定 id**：
-  - VST3：优先读取 bundle ``Contents/Resources/moduleinfo.json`` 的 ``CID`` →
-    ``vst3:<CID>``（移动 bundle 不变）；无 moduleinfo 时退回路径指纹（可扫描，但 relink 能力受限）。
+  - VST3：外层条目含**目录 bundle** 与 **单文件 .vst3**（Windows 常见形态）两种。
+    优先读取 ``Contents/Resources/moduleinfo.json`` 的 ``CID`` → ``vst3:<CID>``（移动不变）；
+    无 moduleinfo 时：单文件用「文件名+大小」指纹 ``vst3:file:<hash16>``（跨目录移动仍可认亲），
+    目录 bundle 退回路径指纹 ``vst3:path:<hash16>``（移动后无法自动认亲，需 relink）。
   - SFZ/SF2：文件内容 sha256 前 16 位 → ``sfz:<hash>`` / ``sf2:<hash>``（移动文件不变）。
 - **增量扫描**：按 size+mtime 复用旧记录；内容变化/强制扫描才重算哈希。
 - **缺失**：旧记录在扫描根下找不到 → ``missing=True`` 保留（供 relink），不静默删除。
@@ -121,9 +123,14 @@ def _vst3_meta(bundle: Path) -> tuple[str, str]:
     return "", ""
 
 
-def _is_vst3_bundle(path: Path) -> bool:
-    """只要外层 *.vst3；跳过 Contents/... 里的内层二进制。"""
-    if not path.is_dir():
+def _is_vst3_plugin(path: Path) -> bool:
+    """外层 *.vst3 条目：目录 bundle 或单文件（Windows 单文件形态常见）。
+
+    跳过 ``Contents/...`` 里的内层二进制——那是 bundle 内部实现，不是独立条目。
+    """
+    if path.suffix.lower() != ".vst3":
+        return False
+    if not (path.is_dir() or path.is_file()):
         return False
     return not any(part.lower() == "contents" for part in path.parts)
 
@@ -268,7 +275,7 @@ class SourceLibrary:
                 suffix = path.suffix.lower()
                 kind = _KIND_BY_SUFFIX.get(suffix)
                 if kind == "vst3":
-                    if _is_vst3_bundle(path):
+                    if _is_vst3_plugin(path):
                         found.append(("vst3", path))
                 elif kind in ("sfz", "sf2") and path.is_file():
                     found.append((kind, path))
@@ -290,7 +297,12 @@ class SourceLibrary:
             name = title or path.stem
             if cid:
                 return f"vst3:{cid.lower()}", cid, "", size, mtime
-            # 无 moduleinfo：路径指纹兜底（同一路径稳定；移动后无法自动认亲）
+            if path.is_file():
+                # 单文件 VST3 无 moduleinfo：用「文件名+大小」指纹（跨目录移动仍可认亲）
+                digest = hashlib.sha1(
+                    f"{path.name.lower()}:{size}".encode("utf-8")).hexdigest()[:16]
+                return f"vst3:file-{digest}", "", "", size, mtime
+            # 目录 bundle 无 moduleinfo：路径指纹兜底（同一路径稳定；移动后无法自动认亲）
             digest = hashlib.sha1(_norm_path(path).lower().encode("utf-8")).hexdigest()[:16]
             return f"vst3:path-{digest}", "", "", size, mtime
         digest = _file_hash(path)
@@ -383,8 +395,8 @@ class SourceLibrary:
             raise SourceError(f"relink 路径不存在：{p}")
         kind = src.kind
         if kind == "vst3":
-            if not _is_vst3_bundle(p):
-                raise SourceError(f"relink 目标不是 VST3 bundle：{p}")
+            if not _is_vst3_plugin(p):
+                raise SourceError(f"relink 目标不是 VST3 插件（bundle 或单文件）：{p}")
             cid, title = _vst3_meta(p)
             if src.class_id and cid and cid.upper() != src.class_id.upper():
                 raise SourceError(f"relink 身份不符：class id {cid} ≠ {src.class_id}")

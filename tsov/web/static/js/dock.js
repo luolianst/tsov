@@ -273,7 +273,8 @@ async function loadSourceLibrary() {
   if (srcLibLoading) return;
   srcLibLoading = true;
   try {
-    srcLib = await api.sources();
+    /* P91：分组视图要全量（后端默认 limit=200 会截断，469 件里只回 200） */
+    srcLib = await api.sources({ limit: 5000 });
   } catch (e) {
     srcLib = { sources: [], summary: null, error: e.message };
     setError(t('音源库：') + e.message);
@@ -382,8 +383,105 @@ function _sourceRows() {
   return rows.filter((s) => (s.name + ' ' + s.path + ' ' + (s.class_id || '')).toLowerCase().includes(q));
 }
 
+/* P91：音源列表分组（库 → 乐器族 → 演奏法）。纯前端分组，sources.json / API 不动。 */
+const SRC_ART_TOKENS = new Set(['SOLO', 'SEC', 'PERF', 'KS', 'DXF']);
+const SRC_LIB_ORDER = ['lib:vst3', 'lib:vpo', 'lib:sfz', 'lib:sf2'];
+let srcOpen = new Set();          // 折叠态：key 在集合里 = 展开（默认全体收起）
+
+function _libOf(s) {
+  const p = (s.path || '').replace(/\\/g, '/').toLowerCase();
+  if (s.kind === 'vst3') return { key: 'lib:vst3', label: t('VST3 插件') };
+  if (s.kind === 'sf2') return { key: 'lib:sf2', label: t('SoundFont') };
+  if (p.includes('virtual-playing-orchestra') || p.includes('/vpo/')) {
+    return { key: 'lib:vpo', label: t('VPO 管弦') };
+  }
+  return { key: 'lib:sfz', label: t('SFZ 采样') };
+}
+
+/* 乐器族 = 文件名里演奏法标记（SOLO/SEC/PERF/KS/DXF）之前的部分，如 cello-SOLO-staccato → cello */
+function _familyOf(s) {
+  if (s.kind !== 'sfz') return '';
+  const fam = [];
+  for (const p of String(s.name || '').split('-')) {
+    if (SRC_ART_TOKENS.has(p.toUpperCase())) break;
+    fam.push(p);
+  }
+  return fam.join('-') || t('其它');
+}
+
+function _srcCaret(open) {
+  const c = document.createElement('span');
+  c.className = 'src-caret';
+  c.textContent = open ? '▾' : '▸';
+  return c;
+}
+
+function _srcCount(n) {
+  const c = document.createElement('span');
+  c.className = 'src-cnt';
+  c.textContent = '(' + n + ')';
+  return c;
+}
+
+function _groupEl(g, listEl) {
+  const wrap = document.createElement('div');
+  wrap.className = 'src-group';
+  const open = srcOpen.has(g.key);
+  const total = (g.items ? g.items.length : 0)
+    + [...(g.fams || new Map()).values()].reduce((a, b) => a + b.length, 0);
+  const head = document.createElement('button');
+  head.type = 'button';
+  head.className = 'src-group-head' + (open ? ' open' : '');
+  const label = document.createElement('span');
+  label.textContent = g.label;
+  head.appendChild(_srcCaret(open));
+  head.appendChild(label);
+  head.appendChild(_srcCount(total));
+  head.onclick = () => {
+    if (open) srcOpen.delete(g.key); else srcOpen.add(g.key);
+    fillSourceRows(listEl);
+  };
+  wrap.appendChild(head);
+  if (!open) return wrap;
+
+  const body = document.createElement('div');
+  body.className = 'src-group-body';
+  const byName = (a, b) => (a.name || '').localeCompare(b.name || '', 'en');
+  for (const s of (g.items || []).slice().sort(byName)) {
+    body.appendChild(_sourceRowEl(s, listEl));
+  }
+  const fams = [...(g.fams || new Map()).entries()].sort((a, b) => a[0].localeCompare(b[0], 'en'));
+  for (const [fam, items] of fams) {
+    const fkey = g.key + '|' + fam;
+    const fOpen = srcOpen.has(fkey);
+    const fh = document.createElement('button');
+    fh.type = 'button';
+    fh.className = 'src-fam-head' + (fOpen ? ' open' : '');
+    const fl = document.createElement('span');
+    fl.textContent = fam;
+    fh.appendChild(_srcCaret(fOpen));
+    fh.appendChild(fl);
+    fh.appendChild(_srcCount(items.length));
+    fh.onclick = () => {
+      if (fOpen) srcOpen.delete(fkey); else srcOpen.add(fkey);
+      fillSourceRows(listEl);
+    };
+    body.appendChild(fh);
+    if (!fOpen) continue;
+    const fb = document.createElement('div');
+    fb.className = 'src-fam-body';
+    for (const s of items.slice().sort(byName)) {
+      fb.appendChild(_sourceRowEl(s, listEl));
+    }
+    body.appendChild(fb);
+  }
+  wrap.appendChild(body);
+  return wrap;
+}
+
 function fillSourceRows(listEl) {
   if (!listEl) return;
+  const keepScroll = listEl.scrollTop;
   listEl.innerHTML = '';
   const rows = _sourceRows();
   if (!rows.length) {
@@ -395,8 +493,35 @@ function fillSourceRows(listEl) {
     listEl.appendChild(none);
     return;
   }
-  const cur = selectedTrack();
+  if (srcLibQuery.trim()) {
+    // 搜索态：扁平列表，命中项直接可见
+    for (const s of rows) listEl.appendChild(_sourceRowEl(s, listEl));
+    listEl.scrollTop = keepScroll;
+    return;
+  }
+  const groups = new Map();
   for (const s of rows) {
+    const lib = _libOf(s);
+    if (!groups.has(lib.key)) groups.set(lib.key, { ...lib, fams: new Map(), items: [] });
+    const g = groups.get(lib.key);
+    const fam = _familyOf(s);
+    if (!fam) { g.items.push(s); continue; }
+    if (!g.fams.has(fam)) g.fams.set(fam, []);
+    g.fams.get(fam).push(s);
+  }
+  for (const key of SRC_LIB_ORDER) {
+    const g = groups.get(key);
+    if (!g) continue;
+    listEl.appendChild(_groupEl(g, listEl));
+    groups.delete(key);
+  }
+  for (const g of groups.values()) listEl.appendChild(_groupEl(g, listEl));
+  listEl.scrollTop = keepScroll;
+}
+
+function _sourceRowEl(s, listEl) {
+  const cur = selectedTrack();
+  {
     const row = document.createElement('div');
     row.className = 'src-lib-item' + (s.missing ? ' missing' : '');
     /* S4.2：音源条目可拖到轨道行（替换）或轨道列表空白（新建轨） */
@@ -470,7 +595,7 @@ function fillSourceRows(listEl) {
     row.appendChild(kind);
     row.appendChild(body);
     row.appendChild(act);
-    listEl.appendChild(row);
+    return row;
   }
 }
 
@@ -961,9 +1086,12 @@ export function init(el) {
   const activateTab = (name) => {
     for (const x of tabs) x.classList.toggle('active', x.dataset.pane === name);
     for (const k of Object.keys(panes)) panes[k].classList.toggle('active', k === name);
+    dockEl.dataset.pane = name;   // P91：音源页签要更高（三级分组需要纵向空间）
     if (name === 'rec') renderRec();   // E2 段 3：录音面板懒渲染
     if (name === 'chain') enterChain();   // E3 段 2：处理链面板懒渲染
   };
+  /* P91：初始页签同步 dataset（HTML 默认 chan） */
+  dockEl.dataset.pane = (dockEl.querySelector('.dock-tab.active') || { dataset: { pane: 'chan' } }).dataset.pane;
   for (const t of tabs) t.addEventListener('click', () => activateTab(t.dataset.pane));
   bus.on('focus-chain', () => activateTab('chain'));   // D 件：chips「＋跑处理链」聚焦链页签
   /* E3 段2：「转乐谱」入口（录音面板按钮 / 音频轨右键）→ 切处理链 tab（#3 验收；链 = 预设默认挂载） */
