@@ -33,6 +33,7 @@ TOOL_LABELS: dict[str, str] = {
     "write_notes": "写音符",
     "duplicate_bars": "复制小节",
     "set_track_mix": "调音量/声像",
+    "list_sources": "查音源库",
     "mount_source": "挂载音源",
     "freeze_track": "冻结轨",
     "unfreeze_track": "解冻轨",
@@ -52,7 +53,7 @@ TOOL_LABELS: dict[str, str] = {
 
 READ_TOOLS: frozenset[str] = frozenset({
     "load_score", "list_dir", "detect_key", "read_text", "use_skill", "understand",
-    "list_instrument_params",
+    "list_instrument_params", "list_sources",
 })
 
 # 会写 score（产生新 JSON 落盘）的工具——动作级撤销的适用范围
@@ -151,6 +152,11 @@ def summarize_args(tool: str, args: dict | None) -> str:
             return _base(a.get("path"))
         if tool == "list_dir":
             return _base(a.get("path")) or "output/"
+        if tool == "list_sources":
+            bits = [str(a["kind"])] if a.get("kind") else []
+            if a.get("query"):
+                bits.append(_short(a.get("query"), 24))
+            return " · ".join(bits) or "全部音源"
         if tool == "use_skill":
             return _short(a.get("name"), 30)
         if tool == "play_score":

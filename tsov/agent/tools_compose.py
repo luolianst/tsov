@@ -271,6 +271,59 @@ def tool_set_track_mix(args: dict) -> str:
     return f"track[{ti}] {tr.name}：{'、'.join(parts)} ｜ 写回：{out}"
 
 
+def tool_list_sources(args: dict) -> str:
+    """检索本机全局音源库（VST3 / SFZ / SF2），返回稳定 source_id 与汇总。"""
+    from ..sources import load_library
+
+    query = str(args.get("query") or "").strip()
+    kind = str(args.get("kind") or "").strip().lower()
+    if kind and kind not in ("vst3", "sfz", "sf2"):
+        raise ValueError(f"kind 非法：{kind!r}（仅支持 vst3 / sfz / sf2）")
+    favorites_only = bool(args.get("favorites_only", False))
+    include_missing = bool(args.get("include_missing", False))
+    try:
+        limit = int(args.get("limit", 50))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"limit 非法：{args.get('limit')!r}") from exc
+    limit = max(1, min(limit, 200))
+
+    lib = load_library()
+    all_hits = lib.search(
+        query=query,
+        kind=kind or None,
+        favorites_only=favorites_only,
+        limit=max(len(lib.sources), 1),
+    )
+    if not include_missing:
+        all_hits = [s for s in all_hits if not s.missing]
+    shown = all_hits[:limit]
+    summary = lib.summary()
+    payload = {
+        "summary": {
+            "total": summary["total"],
+            "counts": summary["counts"],
+            "missing": summary["missing"],
+        },
+        "query": query,
+        "kind": kind or None,
+        "matched": len(all_hits),
+        "returned": len(shown),
+        "items": [
+            {
+                "id": s.id,
+                "name": s.name,
+                "kind": s.kind,
+                "favorite": s.favorite,
+                "missing": s.missing,
+                "tags": list(s.tags),
+                "path": s.path,
+            }
+            for s in shown
+        ],
+    }
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def tool_mount_source(args: dict) -> str:
     """把全局音源库条目挂到指定轨（S4.2；命令层 mount_source）。
 
@@ -890,6 +943,19 @@ def register_compose_tools(registry: ToolRegistry) -> None:
             "solo": {"type": "boolean"},
         }, "required": ["score_path"]},
         handler=tool_set_track_mix))
+
+    registry.register(ToolSpec(
+        name="list_sources",
+        description=("检索本机全局音源库（VST3 / SFZ / SF2）：按关键字/类型/收藏过滤并返回稳定 source_id 与库汇总，"
+                     "配合 mount_source 挂载真实音色（默认跳过缺失项，limit 缺省 50 封顶 200）"),
+        parameters={"type": "object", "properties": {
+            "query": {"type": "string", "description": "关键字（匹配名称/路径/标签/CID，如 cello、Vital、drum）"},
+            "kind": {"type": "string", "enum": ["vst3", "sfz", "sf2"], "description": "可选：按音源类型过滤"},
+            "favorites_only": {"type": "boolean", "description": "可选：仅返回收藏项"},
+            "include_missing": {"type": "boolean", "description": "可选：是否包含已缺失条目（默认 false）"},
+            "limit": {"type": "integer", "description": "可选：最大返回条数（默认 50，范围 1..200）"},
+        }},
+        handler=tool_list_sources))
 
     registry.register(ToolSpec(
         name="mount_source",

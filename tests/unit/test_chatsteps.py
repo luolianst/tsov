@@ -135,17 +135,21 @@ def test_rounds_skips_task_entries():
 
 def test_journal_single_instance_and_apply_no_lost_update():
     """agent 会话与工程采用共享同一 journal：先写条目不被采用覆盖（修复前会丢）。"""
-    import shutil
-
-    from tsov.core.score import Score
+    from tsov.core.notes import Note
+    from tsov.core.score import Score, Track
     from tsov.host.project import Project
 
-    ws = Path("output") / f"steps-{uuid.uuid4().hex[:10]}"
+    name = f"steps-{uuid.uuid4().hex[:10]}"
+    ws = Path("output") / name
     if ws.exists():
         rmtree_force(ws)
     try:
-        shutil.copytree("output/e4s2-demo", ws,
-                        ignore=shutil.ignore_patterns(".agent-actions"))
+        seed = Score(
+            title="seed",
+            tempo=120.0,
+            tracks=[Track(name="melody", notes=[Note(start=0.0, end=0.5, pitch_midi=60, pitch_hz=261.63)])],
+        )
+        Project.create(name, seed, parent="output")
         proj = Project.open(ws)
         j = proj.journal
         assert proj.journal is j   # 同工程单例

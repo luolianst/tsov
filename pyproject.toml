@@ -19,6 +19,7 @@ dependencies = [
     "httpx>=0.28",
     "pedalboard>=0.9",
     "python-multipart>=0.0.9",
+    "mcp>=2.3.0",
 ]
 
 [project.scripts]
