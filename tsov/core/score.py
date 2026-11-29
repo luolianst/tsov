@@ -195,9 +195,14 @@ class Track:
     freeze: dict | None = None
 
     def __post_init__(self) -> None:
-        # 直接构造 Track(parts=...)、未给 notes 时，旧读侧从 Part 展开
+        # 直接构造 Track(parts=...)、未给 notes 时，旧读侧从 Part 展开；
+        # 单默认 Part（start==0）保持共享同一列表引用（否则空轨时 not self.notes 为真
+        # 会新建空列表切断别名，导致原地写 track.notes 全部静默丢失 —— P93）。
         if self.parts is not None and not self.notes:
-            self.notes = self.flat_notes()
+            if len(self.parts) == 1 and float(self.parts[0].start) == 0.0:
+                self.notes = self.parts[0].notes
+            else:
+                self.notes = self.flat_notes()
 
     def to_dict(self) -> dict:
         data = asdict(self)
@@ -227,6 +232,15 @@ class Track:
         if self.parts is not None and len(self.parts) == 1 and float(self.parts[0].start) == 0.0:
             self.parts[0].notes = notes
             self.parts[0].length = max((float(n.end) for n in notes), default=0.0)
+
+    def sync_default_part_length(self) -> None:
+        """原地修改 notes 后同步单默认 Part 引用与 length（只增不缩，保留用户显式加长）。"""
+        if self.parts is not None and len(self.parts) == 1 and float(self.parts[0].start) == 0.0:
+            if self.parts[0].notes is not self.notes:
+                self.parts[0].notes = self.notes
+            max_end = max((float(n.end) for n in self.notes), default=0.0)
+            if max_end > float(self.parts[0].length):
+                self.parts[0].length = round(max_end, 6)
 
     @classmethod
     def from_dict(cls, data: dict) -> "Track":

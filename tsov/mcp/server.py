@@ -52,15 +52,17 @@ SESSION_TOOL_DEFS = [
     ),
     (
         "create_project", "B",
-        "从仓库内 score JSON 新建工程（output/<name>/；git init + 基线；与 Web 壳导入口径同源）。",
+        "新建工程（output/<name>/；git init + 基线；可从已有 score JSON 复制，省略 source 则建空白工程含 1 条空 piano 轨）。",
         {
             "type": "object",
             "properties": {
                 "project": _PROJECT_PROP,
-                "source": {"type": "string", "description": "源 score JSON 路径（相对 output/ 或仓库内路径）"},
-                "title": {"type": "string", "description": "可选：改写谱面标题"},
+                "source": {"type": "string", "description": "可选：源 score JSON 路径（相对仓库根）；省略则建空白工程"},
+                "title": {"type": "string", "description": "可选：谱面标题"},
+                "tempo": {"type": "number", "description": "可选：速度 BPM（空白工程默认 120）"},
+                "time_signature": {"type": "string", "description": "可选：拍号如 4/4、6/8（空白工程默认 4/4）"},
             },
-            "required": ["project", "source"],
+            "required": ["project"],
         },
     ),
     (
@@ -211,6 +213,8 @@ def build_server(store: ProjectStore) -> Server:
                     nm,
                     str((args or {}).get("source") or ""),
                     title=(args or {}).get("title"),
+                    tempo=(args or {}).get("tempo"),
+                    time_signature=(args or {}).get("time_signature"),
                 )
             )
 

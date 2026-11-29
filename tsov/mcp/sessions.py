@@ -116,7 +116,15 @@ class ProjectStore:
 
     # ---- 建工程（F2；与 Web 壳导入口径同源：source 须在仓库内、Score 校验） ----
 
-    def create_project(self, name: str, source: str, title: str | None = None) -> dict:
+    def create_project(
+        self,
+        name: str,
+        source: str = "",
+        title: str | None = None,
+        *,
+        tempo: float | None = None,
+        time_signature: str | None = None,
+    ) -> dict:
         nm = str(name or "").strip()
         if not nm or nm in (".", "..") or ("/" in nm) or ("\\" in nm):
             raise McpError(f"非法工程名：{name!r}")
@@ -126,32 +134,69 @@ class ProjectStore:
         if (root / "score.json").is_file():
             raise McpError(f"工程已存在：{nm}")
         rel = str(source or "").strip()
+        rel_out: str | None = None
         if not rel:
-            raise McpError("create_project 需要 source（score JSON 路径）")
-        p = Path(rel)
-        src = (p if p.is_absolute() else (self.repo_root / p)).resolve()
-        if src != self.repo_root and self.repo_root not in src.parents:
-            raise McpError(f"source 越出仓库范围：{rel!r}")
-        if not src.is_file():
-            raise McpError(f"source 不存在：{rel!r}")
-        try:
-            from ..core.score import Score
+            from ..core.score import Instrument, Score, Track, parse_time_signature
 
-            data = json.loads(src.read_text(encoding="utf-8"))
-            score = Score.from_dict(data)
-        except Exception as e:  # noqa: BLE001 载入失败 → 可读错误
-            raise McpError(f"source 不是合法 Score JSON：{type(e).__name__}: {e}") from e
-        if title:
-            score.title = str(title)
+            bpm = float(tempo if tempo is not None else 120.0)
+            if not (20.0 <= bpm <= 400.0):
+                raise McpError(f"tempo 越界：{bpm}（允许 20~400）")
+            sig = str(time_signature or "4/4").strip() or "4/4"
+            try:
+                parse_time_signature(sig)
+            except ValueError as e:
+                raise McpError(f"time_signature 非法：{e}") from e
+            score = Score(
+                title=str(title or nm),
+                tempo=bpm,
+                time_signature=sig,
+                tracks=[
+                    Track(
+                        name="melody",
+                        instrument=Instrument(backend="fluidsynth", program="piano", volume=0.8),
+                        notes=[],
+                    )
+                ],
+            )
+        else:
+            p = Path(rel)
+            src = (p if p.is_absolute() else (self.repo_root / p)).resolve()
+            if src != self.repo_root and self.repo_root not in src.parents:
+                raise McpError(f"source 越出仓库范围：{rel!r}")
+            if not src.is_file():
+                raise McpError(f"source 不存在：{rel!r}")
+            try:
+                from ..core.score import Score
+
+                data = json.loads(src.read_text(encoding="utf-8"))
+                score = Score.from_dict(data)
+            except Exception as e:  # noqa: BLE001 载入失败 → 可读错误
+                raise McpError(f"source 不是合法 Score JSON：{type(e).__name__}: {e}") from e
+            if title:
+                score.title = str(title)
+            if tempo is not None:
+                bpm = float(tempo)
+                if not (20.0 <= bpm <= 400.0):
+                    raise McpError(f"tempo 越界：{bpm}（允许 20~400）")
+                score.tempo = bpm
+            if time_signature:
+                from ..core.score import parse_time_signature
+
+                sig = str(time_signature).strip()
+                try:
+                    parse_time_signature(sig)
+                except ValueError as e:
+                    raise McpError(f"time_signature 非法：{e}") from e
+                score.time_signature = sig
+            try:
+                rel_out = src.resolve().relative_to(self.repo_root.resolve()).as_posix()
+            except ValueError:
+                rel_out = str(src)
         proj = Project.create(nm, score, parent=self.output_dir)
         st = (proj.root / "score.json").stat()
         with self._lock:
             self._projects[nm] = proj
             self._sig[nm] = (st.st_mtime_ns, st.st_size)
-        try:
-            rel_out = src.resolve().relative_to(self.repo_root.resolve()).as_posix()
-        except ValueError:
-            rel_out = str(src)
         return {
             "ok": True,
             "name": nm,

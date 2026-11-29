@@ -34,6 +34,13 @@ def _parse_note_indices(raw: Any, count: int) -> tuple[list[int] | None, str | N
 
 def _apply_note_op(score: Score, track: Track, c: EditCommand) -> str | None:
     """单音符与轨级批量音符编辑命令（add/remove/set_*/split/merge/transpose/quantize/snap/shift）。"""
+    err = _apply_note_op_impl(score, track, c)
+    if err is None:
+        track.sync_default_part_length()
+    return err
+
+
+def _apply_note_op_impl(score: Score, track: Track, c: EditCommand) -> str | None:
     notes = track.notes
     if c.op == "add":
         v = c.value

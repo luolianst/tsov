@@ -86,10 +86,16 @@ def note_name_to_midi(name: str) -> int | None:
 def _pitch_of(spec: dict) -> int:
     if "pitch_midi" in spec:
         pm = int(spec["pitch_midi"])
-    elif "note" in spec:
-        pm = note_name_to_midi(spec["note"])
-        if pm is None:
-            raise ValueError(f"无法解析音名：{spec.get('note')!r}（形如 E4 / f#3 / Bb2）")
+    elif "note" in spec or "pitch" in spec:
+        raw = spec["note"] if "note" in spec else spec["pitch"]
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            pm = raw
+        elif isinstance(raw, str) and raw.strip().lstrip("+-").isdigit():
+            pm = int(raw.strip())
+        else:
+            pm = note_name_to_midi(raw)
+            if pm is None:
+                raise ValueError(f"无法解析音名：{raw!r}（形如 E4 / f#3 / Bb2）")
     else:
         raise ValueError("音符需要 pitch_midi 或 note 之一")
     if not (0 <= pm <= 127):
@@ -205,6 +211,7 @@ def tool_write_notes(args: dict) -> str:
         tr.notes.append(_make_note(pm, start, start + ln * grid_sec, spec.get("velocity", 0.8)))
         added += 1
     tr.notes.sort(key=lambda n: (n.start, n.pitch_midi))
+    tr.sync_default_part_length()
     out = _save(score, _out_path(args, args["score_path"]))
     if mode == "replace":
         return (f"已重写 {added} 音 → track[{ti}] {tr.name}（覆盖小节 {bar_lo}-{bar_hi}，替换原 {removed} 音；"
@@ -233,6 +240,7 @@ def tool_duplicate_bars(args: dict) -> str:
                                  confidence=n.confidence, deviation_cents=n.deviation_cents))
             copied += 1
         tr.notes.sort(key=lambda n: (n.start, n.pitch_midi))
+        tr.sync_default_part_length()
     out = _save(score, _out_path(args, args["score_path"]))
     if args.get("track") is None:
         return (f"已全轨复制 小节 {src0}-{src1} → {dest}（追加 {copied} 音；目标区原有音符保留）"
@@ -508,6 +516,7 @@ def tool_apply_pattern(args: dict) -> str:
             tr.notes.append(_make_note(pitch, start, start + ln * grid_sec, vel))
             n += 1
     tr.notes.sort(key=lambda x: (x.start, x.pitch_midi))
+    tr.sync_default_part_length()
     out = _save(score, _out_path(args, args["score_path"]))
     return f"已按 {pattern} 落 小节 {start_bar}-{start_bar + bars - 1}（{n} 击）→ track[{ti}] {tr.name} ｜ 写回：{out}"
 
