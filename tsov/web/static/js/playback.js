@@ -23,14 +23,18 @@ let lastPlayStart = 0;   // 本次播放的起始点（Space 再按一下回到�
 let meterCtx = null, meterSrc = null, meterSplit = null;
 let meterAn = [null, null], meterBuf = [null, null];
 let meterHold = [0, 0], meterClipT = 0, meterLastPush = 0, meterErr = null;
+let meterBoundAudio = null, meterBypassed = false;
 
 function ensureMeter() {
+  if (meterBypassed) return null;
   if (meterCtx) return meterCtx;
   const AC = window.AudioContext || window.webkitAudioContext;
   if (!AC) return null;
   try {
+    const targetAudio = ensureAudio();
     meterCtx = new AC();
-    meterSrc = meterCtx.createMediaElementSource(ensureAudio());   // 单次绑定（audio 为单例）
+    meterSrc = meterCtx.createMediaElementSource(targetAudio);   // 单次绑定（audio 为单例）
+    meterBoundAudio = targetAudio;
     meterSrc.connect(meterCtx.destination);                        // 监听原样出声
     meterSplit = meterCtx.createChannelSplitter(2);
     meterSrc.connect(meterSplit);
@@ -44,6 +48,7 @@ function ensureMeter() {
     meterErr = String((e && e.message) || e);
     try { console.error('[meter]', e); } catch (_) { /* 忽略 */ }
     meterCtx = null;   // 绑定失败（旧内核）→ 弃表，不影响播放
+    meterBypassed = true;
   }
   return meterCtx;
 }
@@ -51,7 +56,8 @@ function ensureMeter() {
 /* CDP 诊断口：表初始化状态/错误 + 音频元素状态（不影响播放） */
 export function meterDebug() {
   return {
-    ok: !!meterCtx, err: meterErr, state: meterCtx ? meterCtx.state : null, an: !!meterAn[0],
+    ok: !!meterCtx && !meterBypassed, bypassed: meterBypassed, err: meterErr,
+    state: meterCtx ? meterCtx.state : null, an: !!meterAn[0],
     audio: audio ? {
       paused: audio.paused, ct: Math.round((audio.currentTime || 0) * 1000) / 1000,
       dur: Math.round((audio.duration || 0) * 1000) / 1000, ready: audio.readyState,
@@ -74,14 +80,10 @@ function setHoldMark(sel, v) {
 
 function meterTick() {
   const on = store.playing === 'wav';
-  if (on) {
-    const ctx = ensureMeter();
-    if (ctx && ctx.state !== 'running') ctx.resume().catch(() => {});
-  }
-  if (!meterCtx || !meterAn[0]) return;
+  if (meterBypassed || !meterCtx || !meterAn[0]) return;
   const now = performance.now();
   const lv = [0, 0];
-  if (on) {
+  if (on && meterCtx.state === 'running') {
     for (let i = 0; i < 2; i++) {
       meterAn[i].getFloatTimeDomainData(meterBuf[i]);
       let m = 0;
@@ -105,14 +107,71 @@ function meterTick() {
   }
 }
 
+function onAudioEnded() { setPlaying(null); }
+function onAudioPause() { if (store.playing === 'wav') setPlaying(null); }
+
+function disposeAudio() {
+  if (!audio) return;
+  audio.removeEventListener('ended', onAudioEnded);
+  audio.removeEventListener('pause', onAudioPause);
+  try { audio.pause(); } catch (e) { /* 忽略 */ }
+  try { audio.removeAttribute('src'); audio.load(); } catch (e) { /* 忽略 */ }
+  audio = null;
+}
+
 function ensureAudio() {
   if (audio) return audio;
   audio = new Audio();
   audio.preload = 'auto';
   /* E1：播完停在原地（不再自动回零；Home 回零点） */
-  audio.addEventListener('ended', () => { setPlaying(null); });
-  audio.addEventListener('pause', () => { if (store.playing === 'wav') setPlaying(null); });
+  audio.addEventListener('ended', onAudioEnded);
+  audio.addEventListener('pause', onAudioPause);
   return audio;
+}
+
+/** 确认 AudioContext 可正常推进；若被浏览器挂起或设备曾被锁死导致卡在非 running，
+ *  改用未绑定 MediaElementSource 的原生 <audio> 直接播放，防止整页试听永久静音。 */
+async function ensurePlayableAudio(resumePromise) {
+  if (!meterBypassed && meterCtx) {
+    const waitResume = (p) => Promise.race([
+      Promise.resolve(p).catch(() => {}),
+      new Promise((res) => setTimeout(res, 150)),
+    ]);
+    await waitResume(resumePromise);
+    if (meterCtx.state !== 'running') {
+      await waitResume(meterCtx.resume().catch(() => {}));
+    }
+    if (meterCtx.state !== 'running') {
+      meterErr = 'AudioContext ' + meterCtx.state + ' (fallback direct audio)';
+      meterBypassed = true;
+      try { console.warn('[meter] bypass dead AudioContext:', meterCtx.state); } catch (_) { /* 忽略 */ }
+    }
+  }
+  if (meterBypassed && audio && audio === meterBoundAudio) {
+    disposeAudio();
+  }
+  return ensureAudio();
+}
+
+/** 等 <audio> 真正完成 seek 再开始播放与推播放头，避免 0 ↔ from 弹跳。 */
+function seekAudio(a, targetSec) {
+  if (!(targetSec > 0)) return Promise.resolve();
+  return new Promise((res) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      a.removeEventListener('seeked', finish);
+      a.removeEventListener('error', finish);
+      clearTimeout(tid);
+      res();
+    };
+    const tid = setTimeout(finish, 1500);
+    a.addEventListener('seeked', finish, { once: true });
+    a.addEventListener('error', finish, { once: true });
+    a.currentTime = targetSec;
+    if (!a.seeking && Math.abs((a.currentTime || 0) - targetSec) < 0.02) finish();
+  });
 }
 
 /* ---------------- E1：节拍器（WebAudio 合成） ---------------- */
@@ -239,19 +298,33 @@ export async function playWav() {
     showWarnings(store.warnings);
     toast(t('试听可能无声：存在未处理的插件静音警告（见卡片）'));
   }
-  ensureMeter();                    // E5：在用户手势内建 AudioContext（autoplay 政策友好）
-  const a = ensureAudio();
+  if (!meterBypassed) ensureMeter(); // E5：在用户手势内建 AudioContext 并立即激活
+  const resumePromise = (meterCtx && meterCtx.state !== 'running')
+    ? meterCtx.resume().catch(() => {})
+    : Promise.resolve();
   const gen = ++playGen;            // E1：本次起播代际（stop/新起播会作废）
+  if (audio && !audio.paused) { try { audio.pause(); } catch (e) { /* 忽略 */ } }
+  if (store.playing === 'wav') setPlaying(null);
   let from = Math.max(0, store.playhead || 0);
   const L = store.loop;
   /* E1：循环开启且播放轴在区间外 → 从区间头起播 */
   if (store.loopOn && L && (from < L.start || from >= L.end)) from = L.start;
   lastPlayStart = from;             /* Space 再按一下 = 停在这里 */
   try {
+    /* 起播前先停掉宿主并立刻释放 GP-50 独占设备，避免声卡被抢占 */
+    await api.playStop(store.project, { release: true }).catch(() => {});
+    if (store.playing === 'host') setPlaying(null);
+    if (gen !== playGen) return;
+    const a = await ensurePlayableAudio(resumePromise);
+    if (gen !== playGen) return;
     /* src 带时间戳：工程每次变化（渲染自动更新）后强制刷新流 */
     const load = (url) => new Promise((res, rej) => {
-      const ok = () => { a.removeEventListener('loadedmetadata', ok); a.removeEventListener('error', bad); res(); };
-      const bad = () => { a.removeEventListener('loadedmetadata', ok); a.removeEventListener('error', bad); rej(new Error(t('wav 加载失败（先「渲染」生成试听 wav）'))); };
+      const cleanup = () => {
+        a.removeEventListener('loadedmetadata', ok);
+        a.removeEventListener('error', bad);
+      };
+      const ok = () => { cleanup(); res(); };
+      const bad = () => { cleanup(); rej(new Error(t('wav 加载失败（先「渲染」生成试听 wav）'))); };
       a.addEventListener('loadedmetadata', ok);
       a.addEventListener('error', bad);
       a.src = url;
@@ -268,7 +341,9 @@ export async function playWav() {
     if (gen !== playGen) return;      // 加载期间已按停止/改播 → 不冒播
     if (from > 0) {
       const dur = a.duration;
-      a.currentTime = (Number.isFinite(dur) && dur > 0) ? Math.min(from, Math.max(0, dur - 0.05)) : from;
+      const target = (Number.isFinite(dur) && dur > 0) ? Math.min(from, Math.max(0, dur - 0.05)) : from;
+      await seekAudio(a, target);
+      if (gen !== playGen) return;
     }
     await a.play();
     if (gen !== playGen) { try { a.pause(); } catch (e) { /* 忽略 */ } return; }
@@ -316,6 +391,7 @@ export async function togglePlay() {
 export async function playHost() {
   if (!store.project) { setError(t('先打开一个工程')); return; }
   if (hostPending) return;                  // 启动中：连点忽略
+  stopWav();                                // 切到宿主播放前停掉浏览器试听
   hostPending = true;
   clearTimeout(freshTimer);                 // 起播优先，取消排队中的 wav 重渲
   const btn = document.getElementById('btn-play-host');
