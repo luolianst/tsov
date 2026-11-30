@@ -488,3 +488,73 @@ def test_reload_editor_state_updates_manifest_and_restarts(tmp_path):
     assert client.restarted is True
     assert client.loaded is not None
     assert json.loads(manifest.read_text(encoding="utf-8"))[0]["state"] == str(state.resolve())
+
+
+def test_prewarm_releases_device_immediately(tmp_path, monkeypatch):
+    """prewarm 只做进程与活图预热，必须立刻释放独占设备，避免打开页面后锁死 GP-50 抢占浏览器试听。"""
+    monkeypatch.setenv("TSOV_LIVE_RELEASE_DELAY", "10")
+
+    class _Client:
+        info = {"sampleRate": 44100.0}
+
+        def __init__(self):
+            self.actions = []
+
+        def transport(self, action, **kwargs):
+            self.actions.append(action)
+            if action == "release_device":
+                return {"ok": True, "device_released": True}
+            return {"ok": True}
+
+        def stop(self):
+            pass
+
+    project = _Project(
+        Score(tracks=[Track(name="piano", instrument=Instrument(program="piano"), notes=[_note()])]),
+        tmp_path,
+    )
+    transport = LiveTransport(EventBus())
+    client = _Client()
+
+    def _fake_ensure(_proj):
+        transport._client = client
+        transport._project = project
+        transport._project_name = project.name
+        return client
+
+    monkeypatch.setattr(transport, "_ensure_client", _fake_ensure)
+    res = transport.prewarm(project)
+    assert res["ok"] is True and res["warmed"] is True
+    assert "release_device" in client.actions
+    assert transport._release_timer is None
+    transport._cancel_idle_shutdown()
+
+
+def test_stop_release_now_bypasses_delay(monkeypatch):
+    """stop(release_now=True) 绕过 10s 延迟，立刻释放设备（供浏览器试听切入）。"""
+    monkeypatch.setenv("TSOV_LIVE_RELEASE_DELAY", "10")
+
+    class _Client:
+        info = {"sampleRate": 44100.0}
+
+        def __init__(self):
+            self.actions = []
+
+        def transport(self, action, **kwargs):
+            self.actions.append(action)
+            if action == "release_device":
+                return {"ok": True, "device_released": True}
+            return {"ok": True}
+
+        def stop(self):
+            pass
+
+    transport = LiveTransport(EventBus())
+    client = _Client()
+    transport._client = client
+    transport._project_name = "p"
+    res = transport.stop("p", release_now=True)
+    assert res["ok"] is True
+    assert client.actions == ["stop", "release_device"]
+    assert transport._release_timer is None
+    transport._cancel_idle_shutdown()

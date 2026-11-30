@@ -1103,6 +1103,23 @@ def test_play_stop_idle(env):
     assert r.status_code == 200 and r.json()["ok"] is True
     assert env["client"].post("/api/projects/no_such/play/stop").status_code == 404
 
+
+def test_play_stop_release_query(env, monkeypatch):
+    """/play/stop?release=1 透传 release_now=True，立刻释放独占设备。"""
+    name = _make_project(env)
+    calls = []
+    live = env["app"].state.tsov.live
+    orig_stop = live.stop
+
+    def _spy(project_name="", *, release_now=False):
+        calls.append((project_name, release_now))
+        return orig_stop(project_name, release_now=release_now)
+
+    monkeypatch.setattr(live, "stop", _spy)
+    r = env["client"].post(f"/api/projects/{name}/play/stop?release=1")
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert calls == [(name, True)]
+
 # ---------------------------------------------------------------------------
 # 批B P20/P23：流式治理（心跳 / 断流重试 / 终止落痕 / 时延日志）
 # ---------------------------------------------------------------------------

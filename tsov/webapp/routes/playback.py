@@ -59,11 +59,11 @@ def register(app: FastAPI) -> None:
         return st().live.reload_editor_state(name, body.plugin, body.state_path)
 
     @app.post("/api/projects/{name}/play/stop")
-    def play_stop(name: str) -> dict:
+    def play_stop(name: str, release: bool = False) -> dict:
         """停止播放：先停 live sidecar，再兜底旧 sounddevice 路径。"""
         st().get_project(name)  # 工程存在性校验
         try:
-            st().live.stop(name)
+            st().live.stop(name, release_now=bool(release))
         except Exception:  # noqa: BLE001
             pass
         ev = st().play_stop

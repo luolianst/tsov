@@ -569,16 +569,21 @@ class LiveTransport:
                 return {"ok": False, "reason": "playing"}
             try:
                 t0 = time.perf_counter()
-                self._ensure_client(project)
-                # P86k：设备**先留着**（留住时 Play 只要 2ms）；没人用再按延迟释放
-                self._schedule_release()
+                client = self._ensure_client(project)
+                # 预热只留 sidecar 进程与活图在内存，立刻释放独占设备，避免打开/刷新工程后锁死 GP-50 抢占浏览器试听
+                if self._release_timer is not None:
+                    self._release_timer.cancel()
+                    self._release_timer = None
+                self._release_device()
+                if self._client is client:
+                    self._schedule_idle_shutdown(client, self._play_gen)
                 print(f"[live] prewarm {project.name}: {(time.perf_counter() - t0) * 1000:.0f}ms", flush=True)
                 return {"ok": True, "warmed": True}
             except Exception as exc:  # noqa: BLE001 —— 预热失败不影响正常播放路径
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 return {"ok": False, "error": self._last_error}
 
-    def stop(self, project_name: str = "") -> dict:
+    def stop(self, project_name: str = "", *, release_now: bool = False) -> dict:
         with self._lock:
             self._stop.set()
             client = self._client
@@ -597,11 +602,15 @@ class LiveTransport:
                 th.join(timeout=1.0)
             if project_name:
                 self.bus.publish(project_name, "playback_stop", {"mode": "live"})
-            # 设备延迟释放（P86k）：GP-50 重开一次 ~700ms，停播后马上重播/连续 A/B
-            # 都撞这个成本。先留 TSOV_LIVE_RELEASE_DELAY 秒（默认 10s，0=立刻释放），
-            # 期间有 Play 就撤销；超时没人用再真正 closeAudioDevice（独占设备不长期占着）。
+            # 设备释放：试听切入或显式要求时立刻释放；常规停播沿用延迟释放（P86k）保重播手感。
             if self._client is client and self._play_gen == gen:
-                self._schedule_release()
+                if release_now:
+                    if self._release_timer is not None:
+                        self._release_timer.cancel()
+                        self._release_timer = None
+                    self._release_device()
+                else:
+                    self._schedule_release()
                 if self._client is client:
                     self._schedule_idle_shutdown(client, gen)
             return {"ok": True}
