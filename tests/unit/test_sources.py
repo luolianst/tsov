@@ -74,6 +74,35 @@ def test_duplicate_sfz_prefers_complete_sample_copy(tmp_path):
     assert any("采样更完整" in e for e in lib.errors)
 
 
+def test_duplicate_sfz_handles_spaces_in_sample_path_and_ascii_tiebreak(tmp_path):
+    """P94 回归：sample= 路径含空格（如 1st Violins）不能截断误判 0/N；同完整度优先 ASCII 路径。"""
+    root = tmp_path / "sources"
+    broken = root / "a-broken"
+    full = root / "z-full"
+    broken.mkdir(parents=True)
+    (full / "1st Violins").mkdir(parents=True)
+    text = "<region> sample=1st Violins/sus g3.wav lokey=g3 hikey=g#3\n"
+    (broken / "violin.sfz").write_text(text, encoding="utf-8")
+    (full / "violin.sfz").write_text(text, encoding="utf-8")
+    (full / "1st Violins" / "sus g3.wav").write_bytes(b"RIFF-fake")
+
+    cjk_dir = root / "a-中文包"
+    ascii_dir = root / "z-ascii"
+    cjk_dir.mkdir(parents=True)
+    ascii_dir.mkdir(parents=True)
+    tie_text = "<region> sample=ok.wav key=60\n"
+    (cjk_dir / "tie.sfz").write_text(tie_text, encoding="utf-8")
+    (cjk_dir / "ok.wav").write_bytes(b"RIFF-fake")
+    (ascii_dir / "tie.sfz").write_text(tie_text, encoding="utf-8")
+    (ascii_dir / "ok.wav").write_bytes(b"RIFF-fake")
+
+    lib = SourceLibrary(tmp_path / "sources.json", roots=[str(root)])
+    lib.scan()
+    by_name = {s.name: Path(s.path) for s in lib.sources.values() if s.kind == "sfz"}
+    assert by_name["violin"] == (full / "violin.sfz").resolve()
+    assert by_name["tie"] == (ascii_dir / "tie.sfz").resolve()
+
+
 def test_rescan_after_move_keeps_content_id(tmp_path):
     root = tmp_path / "sources"
     root.mkdir()

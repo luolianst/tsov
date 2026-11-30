@@ -41,24 +41,40 @@ DEFAULT_ROOTS = [
 ]
 
 _KIND_BY_SUFFIX = {".vst3": "vst3", ".sfz": "sfz", ".sf2": "sf2", ".sf3": "sf2"}
-_SFZ_SAMPLE_RE = re.compile(r'(?:^|\s)sample\s*=\s*(?:"([^"]*)"|(\S+))', re.IGNORECASE)
+_SFZ_KEY_RE = re.compile(r"(\w+)\s*=\s*")
 
 
 def _sfz_sample_health(path: Path) -> tuple[int, int]:
-    """SFZ 的 (可找到采样数, 总采样数)；用于同内容多副本时优先选完整包。"""
+    """SFZ 的 (可找到采样数, 总采样数)；用于同内容多副本时优先选完整包。
+
+    sample= 值取到下一个 `key=` 之前（与 host/instrument._opcodes 一致），
+    避免 VPO 的 '1st Violins' / 'Viola Section' 等带空格路径被截断而误判 0/N。
+    """
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return 0, 0
     present = total = 0
-    for match in _SFZ_SAMPLE_RE.finditer(text):
-        rel = (match.group(1) or match.group(2) or "").strip()
-        if not rel:
+    for raw_line in text.splitlines():
+        line = raw_line.split("//", 1)[0].strip()
+        if not line:
             continue
-        total += 1
-        sample = (path.parent / rel.replace("\\", "/")).resolve()
-        if sample.is_file():
-            present += 1
+        matches = list(_SFZ_KEY_RE.finditer(line))
+        for idx, match in enumerate(matches):
+            if match.group(1).lower() != "sample":
+                continue
+            tail = line[match.end():]
+            if tail.startswith('"') and '"' in tail[1:]:
+                rel = tail[1:tail.index('"', 1)].strip()
+            else:
+                end = matches[idx + 1].start() if idx + 1 < len(matches) else len(line)
+                rel = line[match.end():end].strip().strip('"').strip()
+            if not rel:
+                continue
+            total += 1
+            sample = (path.parent / rel.replace("\\", "/")).resolve()
+            if sample.is_file():
+                present += 1
     return present, total
 
 
@@ -342,17 +358,25 @@ class SourceLibrary:
                     if kind == "sfz":
                         latest_health = _sfz_sample_health(path)
                         existing_health = _sfz_sample_health(Path(existing.path))
-                        if latest_health[0] > existing_health[0]:
+                        better_health = latest_health[0] > existing_health[0]
+                        ascii_tiebreak = (
+                            latest_health[0] == existing_health[0]
+                            and not existing.path.isascii()
+                            and ap.isascii()
+                        )
+                        if better_health or ascii_tiebreak:
                             discovered[sid] = Source(
                                 id=sid, kind=kind, name=name, path=ap, root=root_s,
                                 class_id=cid, content_hash=chash, size=size, mtime=mtime,
                                 missing=False, favorite=existing.favorite, last_seen=_now(),
                                 tags=list(existing.tags),
                             )
-                            self.errors.append(
-                                f"重复音源 id {sid}：改用采样更完整的 {path}"
-                                f"（{latest_health[0]}/{latest_health[1]}，原 {existing.path}）"
+                            reason = (
+                                f"改用采样更完整的 {path}（{latest_health[0]}/{latest_health[1]}，原 {existing.path}）"
+                                if better_health
+                                else f"改用纯 ASCII 路径 {path}（原 {existing.path}）"
                             )
+                            self.errors.append(f"重复音源 id {sid}：{reason}")
                             continue
                     # 同 class id 的多个安装：保留第一条，记录在 errors 便于排查
                     self.errors.append(f"重复音源 id {sid}：{path}（保留 {existing.path}）")
