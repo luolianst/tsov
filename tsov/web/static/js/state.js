@@ -5,6 +5,14 @@ import { bus } from './events.js';
 import { themeName, uiScale, trackColors } from './theme.js';
 
 export const KEYS_W = 56;   // 卷帘左侧钢琴键盘列宽（roll/timeline 共用）
+export const ROW_HEIGHT_PRESETS = { S: 28, M: 46, L: 72 };
+
+function _savedStr(k, def) {
+  try {
+    const v = localStorage.getItem(k);
+    return v != null && v !== '' ? v : def;
+  } catch (e) { return def; }
+}
 
 export const store = {
   /* 工程 */
@@ -50,6 +58,9 @@ export const store = {
   followMode: (typeof localStorage !== 'undefined' ? (localStorage.getItem('tsov.follow') || 'page') : 'page'),
   followPaused: false,
   playEngine: (typeof localStorage !== 'undefined' ? (localStorage.getItem('tsov.playEngine') || 'live') : 'live'),
+  laneHeightMode: _savedStr('tsov.laneHMode', 'M'),
+  rowHeightPx: Math.max(28, Math.min(96, Number(_savedStr('tsov.rowH', '46')) || 46)),
+  wheelMode: _savedStr('tsov.wheelMode', 'daw'),
 
   /* 批B B1-3：agent 本次改动过的轨（改动高亮；空 = 无标记） */
   agentTracks: new Set(),
@@ -264,6 +275,39 @@ export function setPlayEngine(e) {
 
 export function togglePlayEngine() {
   return setPlayEngine(store.playEngine === 'live' ? 'wav' : 'live');
+}
+
+export function setRowHeightPx(px) {
+  const val = Math.max(28, Math.min(96, Math.round(Number(px) || 46)));
+  store.rowHeightPx = val;
+  const mode = val <= 34 ? 'S' : (val >= 60 ? 'L' : 'M');
+  store.laneHeightMode = mode;
+  try {
+    localStorage.setItem('tsov.rowH', String(val));
+    localStorage.setItem('tsov.laneHMode', mode);
+  } catch (e) { /* ignore */ }
+  if (typeof document !== 'undefined' && document.documentElement) {
+    document.documentElement.style.setProperty('--row-h', val + 'px');
+  }
+  bus.dispatch('viewmode');
+  bus.dispatch('rowlayout');
+  return val;
+}
+
+export function setLaneHeightMode(mode) {
+  const key = (mode === 'S' || mode === 'M' || mode === 'L') ? mode : 'M';
+  const px = ROW_HEIGHT_PRESETS[key];
+  store.laneHeightMode = key;
+  try { localStorage.setItem('tsov.laneHMode', key); } catch (e) { /* ignore */ }
+  return setRowHeightPx(px);
+}
+
+export function setWheelMode(m) {
+  const val = (m === 'classic' || m === 'daw') ? m : 'daw';
+  store.wheelMode = val;
+  try { localStorage.setItem('tsov.wheelMode', val); } catch (e) { /* ignore */ }
+  bus.dispatch('viewmode');
+  return val;
 }
 
 export function setPlayhead(t) { store.playhead = t; bus.dispatch('playhead'); }
@@ -976,6 +1020,9 @@ export function snapshot() {
     followMode: store.followMode,
     followPaused: store.followPaused,
     playEngine: store.playEngine,
+    rowHeight: store.rowHeightPx,
+    laneHeightMode: store.laneHeightMode,
+    wheelMode: store.wheelMode,
     selectedTracks: Array.from(store.selectedTracks || []),
     refs: Array.from(store.refs || []),
     perf: {

@@ -94,6 +94,12 @@
             <input id="set-note-loop" type="checkbox" title="拖 Part 右缘延伸时重复音符（默认关）" data-i18n-title>
             <span class="muted small" data-i18n>片段延伸时循环音符</span>
           </div>
+          <div class="set-row"><label data-i18n>滚轮</label>
+            <select id="set-wheel-mode" title="DAW 标准：直接=纵向，Shift=横向，Ctrl/Alt=缩放" data-i18n-title>
+              <option value="daw" data-i18n>DAW 标准（默认）</option>
+              <option value="classic" data-i18n>经典 tsov</option>
+            </select>
+          </div>
         </div>
         <div class="set-group"><div class="sg-t" data-i18n>版本留存</div>
           <div class="set-row"><label data-i18n>自动收藏</label>
@@ -143,21 +149,21 @@
   <aside id="tracks-panel">
     <div class="panel-head">
       <span class="panel-title" data-i18n>轨道</span>
+      <div class="row-h-group" title="总谱行高档位 S/M/L 与纵向适配" data-i18n-title>
+        <button class="row-h-btn" data-rowh="S" title="紧凑行高 (28px)" data-i18n-title>S</button>
+        <button class="row-h-btn active" data-rowh="M" title="标准行高 (46px)" data-i18n-title>M</button>
+        <button class="row-h-btn" data-rowh="L" title="展开行高 (72px)" data-i18n-title>L</button>
+        <button id="btn-row-fit" class="row-h-btn" title="纵向适配全部轨道" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#maximize-2"/></svg></button>
+      </div>
       <button id="btn-fold-tracks" class="fold-btn" title="收起面板（收成窄边条）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#panel-left-close"/></svg></button>
     </div>
     <!-- UI 修正轮3：占位 = 段道行高（--markers-h）→ 轨道行与卷帘逐行对齐 -->
     <div id="track-list-top" aria-hidden="true"></div>
     <div id="tracks-scroll">
       <div id="track-list"></div>
-      <div class="panel-title" data-i18n>乐句</div>
-      <div id="segments-info" class="muted small" data-i18n>（无）</div>
-      <div class="panel-title" data-i18n>工程</div>
-      <div id="meta-info" class="muted small" data-i18n>（未打开）</div>
-      <div class="panel-title" data-i18n>书签<span class="muted small" id="bm-hint" data-i18n>（M 建旗 · Shift+M 项目 · 段道拖建段）</span></div>
-      <div id="bm-list" class="muted small bm-list" data-i18n>（未打开）</div>
     </div>
   </aside>
-  <div id="rail-tracks" class="rail" title="展开轨道面板" data-i18n-title><span data-i18n>轨道 ▶</span></div>
+  <div id="rail-tracks" class="rail" title="展开轨道面板" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#layers"/></svg><span data-i18n>轨道</span></div>
 
   <section id="roll-wrap">
     <div id="stage-head" hidden>
@@ -166,30 +172,30 @@
       <span class="muted small" id="single-info"></span>
       <select id="split-partner-sel" title="选择副区对照轨或清除副区" data-i18n-title></select>
       <button id="btn-split-axis" hidden title="副区音轴：同音轴 = 与主区同音高映射（可编辑）｜ 自适配 = 紧凑概览（只读）" data-i18n-title data-i18n>同音轴</button>
-    </div>
-    <div id="tools-bar" hidden>
-      <button class="tool-btn" data-tool="smart" title="智能指针：选择 / 拖动 / 手绘" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#mouse-pointer-2"/></svg><span class="btn-txt" data-i18n>智能</span></button>
-      <button class="tool-btn" data-tool="range" title="范围：框选音符（循环区间 = 标尺右键拖动）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#box-select"/></svg><span class="btn-txt" data-i18n>范围</span></button>
-      <button class="tool-btn" data-tool="scissors" title="剪刀：点击音符切分（按住 Alt 临时切换）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#scissors"/></svg><span class="btn-txt" data-i18n>剪刀</span></button>
-      <button class="tool-btn" data-tool="glue" title="胶水：与后邻同音高合并（gap ≤ 0.5s）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#link-2"/></svg><span class="btn-txt" data-i18n>胶水</span></button>
-      <button class="tool-btn" data-tool="eraser" title="橡皮：拖刷删除（划过即删，可撤销）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#eraser"/></svg><span class="btn-txt" data-i18n>橡皮</span></button>
-      <span class="tl-sep"></span>
-      <label class="tl-ck" title="写谱吸附：新建 / 移动 / 微推按网格对齐" data-i18n-title data-i18n><input type="checkbox" id="tl-snap"> 吸附</label>
-      <select id="tl-grid" title="网格：吸附 / 微推步进 / 量化共用（1/4 · 1/8 · 1/16 · 三连 8T/16T）" data-i18n-title>
-        <option value="4">1/4</option>
-        <option value="8">1/8</option>
-        <option value="16" selected>1/16</option>
-        <option value="8T" data-i18n>1/8T 三连</option>
-        <option value="16T" data-i18n>1/16T 三连</option>
-      </select>
-      <label class="tl-ck" title="Swing：量化到后半格的音符再顺延 0~100% 半格" data-i18n-title>Swing <input id="tl-swing" type="number" min="0" max="100" step="5" value="0">%</label>
-      <button id="tl-quant" title="量化：选区（无选中 = 整轨）对齐网格 + Swing" data-i18n-title data-i18n>量化选区</button>
-      <span class="tl-sep"></span>
-      <label class="tl-ck" title="自动化 lane（单轨视图底部子道）：点=加点 ｜ 拖=移动 ｜ 双击/右键点=删除" data-i18n-title data-i18n><input type="checkbox" id="tl-auto"> 自动化</label>
-      <select id="tl-auto-param" title="自动化参数：音量（0~200%）/ 声像（L~R）" data-i18n-title>
-        <option value="volume" selected data-i18n>音量</option>
-        <option value="pan" data-i18n>声像</option>
-      </select>
+      <div id="tools-bar" class="stage-tools" hidden>
+        <button class="tool-btn" data-tool="smart" title="智能指针：选择 / 拖动 / 手绘" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#mouse-pointer-2"/></svg><span class="btn-txt" data-i18n>智能</span></button>
+        <button class="tool-btn" data-tool="range" title="范围：框选音符（循环区间 = 标尺右键拖动）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#box-select"/></svg><span class="btn-txt" data-i18n>范围</span></button>
+        <button class="tool-btn" data-tool="scissors" title="剪刀：点击音符切分（按住 Alt 临时切换）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#scissors"/></svg><span class="btn-txt" data-i18n>剪刀</span></button>
+        <button class="tool-btn" data-tool="glue" title="胶水：与后邻同音高合并（gap ≤ 0.5s）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#link-2"/></svg><span class="btn-txt" data-i18n>胶水</span></button>
+        <button class="tool-btn" data-tool="eraser" title="橡皮：拖刷删除（划过即删，可撤销）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#eraser"/></svg><span class="btn-txt" data-i18n>橡皮</span></button>
+        <span class="tl-sep"></span>
+        <label class="tl-ck" title="写谱吸附：新建 / 移动 / 微推按网格对齐" data-i18n-title data-i18n><input type="checkbox" id="tl-snap"> 吸附</label>
+        <select id="tl-grid" title="网格：吸附 / 微推步进 / 量化共用（1/4 · 1/8 · 1/16 · 三连 8T/16T）" data-i18n-title>
+          <option value="4">1/4</option>
+          <option value="8">1/8</option>
+          <option value="16" selected>1/16</option>
+          <option value="8T" data-i18n>1/8T 三连</option>
+          <option value="16T" data-i18n>1/16T 三连</option>
+        </select>
+        <label class="tl-ck" title="Swing：量化到后半格的音符再顺延 0~100% 半格" data-i18n-title>Swing <input id="tl-swing" type="number" min="0" max="100" step="5" value="0">%</label>
+        <button id="tl-quant" title="量化：选区（无选中 = 整轨）对齐网格 + Swing" data-i18n-title data-i18n>量化选区</button>
+        <span class="tl-sep"></span>
+        <label class="tl-ck" title="自动化 lane（单轨视图底部子道）：点=加点 ｜ 拖=移动 ｜ 双击/右键点=删除" data-i18n-title data-i18n><input type="checkbox" id="tl-auto"> 自动化</label>
+        <select id="tl-auto-param" title="自动化参数：音量（0~200%）/ 声像（L~R）" data-i18n-title>
+          <option value="volume" selected data-i18n>音量</option>
+          <option value="pan" data-i18n>声像</option>
+        </select>
+      </div>
     </div>
     <canvas id="ruler" title="标尺：单击 / 拖动 = 定位播放起点 ｜ 右键拖动 = 划循环区间（右键双击区间清除）" data-i18n-title></canvas>
     <canvas id="markers" title="乐段（段道）：拖动空白新建 ｜ 拖动段移动 / 边缘拉伸 ｜ 双击跳转 ｜ 右键菜单" data-i18n-title></canvas>
@@ -216,14 +222,15 @@
     </div>
   </section>
 
-  <div id="rail-chat" class="rail right" title="展开对话面板" data-i18n-title><span data-i18n>◀ 对话</span></div>
+  <div id="rail-chat" class="rail right" title="展开对话面板" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#message-square-plus"/></svg><span data-i18n>对话</span></div>
   <aside id="chat-panel">
     <div id="chat-resize" title="拖动调整对话栏宽度；双击恢复默认（360px）" data-i18n-title></div>
     <div id="chat-head">
-      <div id="sp-tabs" title="右栏视图：对话 / 步骤 / 历史（选择记忆到 localStorage）" data-i18n-title>
+      <div id="sp-tabs" title="右栏视图：对话 / 步骤 / 历史 / 检查器（选择记忆到 localStorage）" data-i18n-title>
         <button class="sp-tab active" data-view="chat" data-i18n>对话</button>
         <button class="sp-tab" data-view="steps" data-i18n>步骤<span id="sp-badge" class="sp-badge" hidden>0</span></button>
         <button class="sp-tab" data-view="history" data-i18n>历史</button>
+        <button class="sp-tab" data-view="inspector" data-i18n>检查器</button>
       </div>
       <div id="chat-head-btns">
         <button id="btn-fold-chat" class="fold-btn" title="收起面板（收成窄边条）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#panel-right-close"/></svg></button>
@@ -267,6 +274,14 @@
       </div>
       <div id="history-list" class="hist-list"></div>
     </div>
+    <div id="inspector-view" hidden>
+      <div class="panel-title" data-i18n>乐句</div>
+      <div id="segments-info" class="muted small" data-i18n>（无）</div>
+      <div class="panel-title" data-i18n>工程</div>
+      <div id="meta-info" class="muted small" data-i18n>（未打开）</div>
+      <div class="panel-title" data-i18n>书签<span class="muted small" id="bm-hint" data-i18n>（M 建旗 · Shift+M 项目 · 段道拖建段）</span></div>
+      <div id="bm-list" class="muted small bm-list" data-i18n>（未打开）</div>
+    </div>
     <div id="chat-chips">
       <button class="chip" data-chip="analyze" title="只读：事实包（结构/电平/逐段/频谱/目标），结果进对话、不出卡不进流" data-i18n-title data-i18n>＋ 分析电平</button>
       <button class="chip" data-chip="suggest" title="POST /tune/suggest（默认口径）→ 步骤流调参卡（待处置）" data-i18n-title data-i18n>＋ 调参建议</button>
@@ -293,6 +308,7 @@
 </main>
 
 <section id="dock" title="下方面板：通道 / 效果器 / 音源 / 混音台（可折叠）" data-i18n-title>
+  <div id="dock-resize" title="拖动调整下方面板高度" data-i18n-title></div>
   <div class="dock-head">
     <button class="dock-tab active" data-pane="chan" data-i18n>通道</button>
     <button class="dock-tab" data-pane="fx" data-i18n>效果器</button>

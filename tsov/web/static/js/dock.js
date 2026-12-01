@@ -4,7 +4,7 @@ import { t } from './i18n.js';
 
 import { bus } from './events.js';
 import { api } from './api.js';
-import { store, setError, refTag } from './state.js';
+import { store, setError, setSelection, refTag } from './state.js';
 import { themeName, trackColorFor } from './theme.js';
 import { initChain, enterChain } from './chain.js';
 import { openPluginEditor } from './warnings.js';
@@ -725,38 +725,101 @@ function renderChan() {
   strip.className = 'chan';
 
   if (store.viewMode !== 'single') {
-    /* 项目 profile（总谱视图默认显示） */
-    const nm = document.createElement('span');
-    nm.className = 'ch-name';
-    nm.innerHTML = t('<b>项目 profile</b><span class="chan-sub muted small">主输出 · master</span>');
-
-    const volCell = document.createElement('span');
-    volCell.className = 'ch-cell';
-    const volLb = document.createElement('label'); volLb.textContent = t('主输出');
-    const vol = document.createElement('input');
-    vol.type = 'range'; vol.min = '0'; vol.max = '200';
-    const mv = store.score && store.score.master ? store.score.master.volume : 1;
-    vol.value = String(Math.round((mv != null ? mv : 1) * 100));
-    vol.disabled = true;
-    vol.title = t('总线混音命令层后续迭代（Q45/批4）');
-    const volVal = document.createElement('span'); volVal.className = 'ch-val';
-    volVal.textContent = vol.value + '%';
-    volCell.appendChild(volLb); volCell.appendChild(vol); volCell.appendChild(volVal);
-
-    const info = document.createElement('span');
-    info.className = 'ch-hint';
+    /* UI v2.1 D8=B：总览交互矩阵（工程汇总 + 逐轨快捷卡与 M/S） */
     const sc = store.score;
-    info.textContent = sc
-      ? ('tempo ' + Math.round(sc.tempo) + ' · ' + (sc.time_signature || '4/4') + ' · ' +
-         sc.tracks.length + t(' 轨 · ') + sc.tracks.reduce((a, t) => a + t.notes.length, 0) + t(' 音'))
-      : t('（未打开工程）');
+    const ov = document.createElement('div');
+    ov.className = 'chan-overview';
 
+    const head = document.createElement('div');
+    head.className = 'ov-head';
+    const title = document.createElement('b');
+    title.textContent = t('项目总览');
+    const summary = document.createElement('span');
+    summary.className = 'chan-sub muted small';
+    if (sc && sc.tracks) {
+      const totalNotes = sc.tracks.reduce((a, tr) => a + (tr.notes ? tr.notes.length : 0), 0);
+      summary.textContent =
+        'tempo ' + Math.round(sc.tempo || 120) + ' · ' + (sc.time_signature || '4/4') + ' · ' +
+        sc.tracks.length + t(' 轨 · ') + totalNotes + t(' 音');
+    } else {
+      summary.textContent = t('（未打开工程）');
+    }
     const hint2 = document.createElement('span');
     hint2.className = 'ch-hint';
-    hint2.textContent = t('双击轨道 → 单轨写谱（此处改为该轨通道条）｜全轨推子见「混音台」');
+    hint2.textContent = t('双击轨进单轨 · M/S 直连命令层');
+    head.appendChild(title);
+    head.appendChild(summary);
+    head.appendChild(hint2);
+    ov.appendChild(head);
 
-    strip.appendChild(nm); strip.appendChild(volCell); strip.appendChild(info); strip.appendChild(hint2);
-    chanPane.appendChild(strip);
+    if (sc && sc.tracks && sc.tracks.length) {
+      const strips = document.createElement('div');
+      strips.className = 'ov-strips';
+      const selTi = store.selection ? store.selection.track : -1;
+      sc.tracks.forEach((tr, ti) => {
+        const card = document.createElement('div');
+        card.className = 'ov-strip' + (ti === selTi ? ' sel' : '');
+        card.title = t('单击选中 · 双击进入单轨写谱');
+        card.addEventListener('click', () => setSelection({ track: ti, indices: [] }));
+        card.addEventListener('dblclick', () => bus.dispatch('enter_single', ti));
+
+        const chip = document.createElement('span');
+        chip.className = 'ov-chip';
+        chip.style.background = trackColorFor(tr, ti);
+
+        const body = document.createElement('div');
+        body.className = 'ov-body';
+        const rowTop = document.createElement('div');
+        rowTop.className = 'ov-top';
+        const nm = document.createElement('span');
+        nm.className = 'ov-name';
+        nm.textContent = tr.name || ('track ' + ti);
+        rowTop.appendChild(chip);
+        rowTop.appendChild(nm);
+
+        const rowBot = document.createElement('div');
+        rowBot.className = 'ov-bot';
+        const metaTxt = document.createElement('span');
+        metaTxt.className = 'ov-meta';
+        const inst = tr.instrument || {};
+        const volPct = Math.round((inst.volume != null ? inst.volume : 1) * 100);
+        const countTxt = tr.kind === 'audio'
+          ? t('音频')
+          : ((tr.notes ? tr.notes.length : 0) + t(' 音'));
+        metaTxt.textContent = countTxt + ' · ' + volPct + '%';
+
+        const msBox = document.createElement('span');
+        msBox.className = 'ov-ms';
+        const m = document.createElement('button');
+        m.className = 'ms' + (tr.mute ? ' on' : '');
+        m.textContent = 'M';
+        m.title = tr.mute ? t('取消静音') : t('静音');
+        m.addEventListener('click', (e) => {
+          e.stopPropagation();
+          post(tr.mute ? t('取消静音') : t('静音'), [{ op: 'set_track_mix', track: ti, value: { mute: !tr.mute } }]);
+        });
+        const s = document.createElement('button');
+        s.className = 'ms solo' + (tr.solo ? ' on' : '');
+        s.textContent = 'S';
+        s.title = tr.solo ? t('取消独奏') : t('独奏');
+        s.addEventListener('click', (e) => {
+          e.stopPropagation();
+          post(tr.solo ? t('取消独奏') : t('独奏'), [{ op: 'set_track_mix', track: ti, value: { solo: !tr.solo } }]);
+        });
+        msBox.appendChild(m);
+        msBox.appendChild(s);
+
+        rowBot.appendChild(metaTxt);
+        rowBot.appendChild(msBox);
+        body.appendChild(rowTop);
+        body.appendChild(rowBot);
+        card.appendChild(body);
+        strips.appendChild(card);
+      });
+      ov.appendChild(strips);
+    }
+
+    chanPane.appendChild(ov);
     return;
   }
 
@@ -1104,9 +1167,11 @@ export function init(el) {
   /* P91：初始页签同步 dataset（HTML 默认 chan） */
   dockEl.dataset.pane = (dockEl.querySelector('.dock-tab.active') || { dataset: { pane: 'chan' } }).dataset.pane;
   for (const t of tabs) t.addEventListener('click', () => activateTab(t.dataset.pane));
-  bus.on('focus-chain', () => activateTab('chain'));   // D 件：chips「＋跑处理链」聚焦链页签
+  bus.on('focus-chain', () => { applyFold(false); activateTab('chain'); });   // D 件：chips「＋跑处理链」聚焦链页签
+  bus.on('focus-rec', () => { applyFold(false); activateTab('rec'); });       // U5 Hero：「哼一段」聚焦录音页签
   /* E3 段2：「转乐谱」入口（录音面板按钮 / 音频轨右键）→ 切处理链 tab（#3 验收；链 = 预设默认挂载） */
   bus.on('voice2score', () => {
+    applyFold(false);
     activateTab('chain');
     const hasAudio = !!(store.score && store.score.tracks.some((t) => t.kind === 'audio'));
     bus.dispatch('toast', hasAudio
@@ -1125,6 +1190,39 @@ export function init(el) {
   dockEl.classList.toggle('folded', folded);
   const btn = dockEl.querySelector('#dock-fold');
   if (btn) btn.textContent = folded ? t('▸ 展开') : t('▾ 收起');
+
+  /* UI v2.1 U4：#dock-resize 纵向高度拖拽（120–460px，localStorage['tsov.dockH']） */
+  const clampDockH = (px) => Math.max(120, Math.min(460, Math.round(px)));
+  try {
+    const rawH = Number(localStorage.getItem('tsov.dockH'));
+    if (Number.isFinite(rawH) && rawH > 0) {
+      document.documentElement.style.setProperty('--dock-h', clampDockH(rawH) + 'px');
+    }
+  } catch (e) { /* ignore */ }
+  const rz = dockEl.querySelector('#dock-resize');
+  if (rz) {
+    rz.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      if (dockEl.classList.contains('folded')) applyFold(false);
+      const startY = e.clientY;
+      const startH = dockEl.getBoundingClientRect().height || 228;
+      let curH = clampDockH(startH);
+      document.body.classList.add('dock-resizing');
+      const onMove = (ev) => {
+        curH = clampDockH(startH + (startY - ev.clientY));
+        document.documentElement.style.setProperty('--dock-h', curH + 'px');
+      };
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        document.body.classList.remove('dock-resizing');
+        try { localStorage.setItem('tsov.dockH', String(curH)); } catch (err) { /* ignore */ }
+        window.dispatchEvent(new Event('resize'));
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  }
 
   initChain(chainPane);   // E3 段2：处理链面板（自挂 bus；tab 打开时懒渲染）
   bus.on('state', renderAll);

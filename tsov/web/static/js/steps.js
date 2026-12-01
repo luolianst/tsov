@@ -26,6 +26,7 @@ let panelEl = null;
 let viewEl = null;
 let histEl = null;
 let histListEl = null;
+let inspEl = null;
 let feedEl = null;
 let badgeEl = null;
 let cache = { rounds: [], entries: [], items: [] };
@@ -452,11 +453,13 @@ async function refreshHistoryList() {
 
 export function switchView(v) {
   if (!panelEl) return;
-  const mode = (v === 'steps' || v === 'history') ? v : 'chat';
+  const mode = (v === 'steps' || v === 'history' || v === 'inspector') ? v : 'chat';
   panelEl.classList.toggle('view-steps', mode === 'steps');
   panelEl.classList.toggle('view-history', mode === 'history');
+  panelEl.classList.toggle('view-inspector', mode === 'inspector');
   if (viewEl) viewEl.hidden = mode !== 'steps';
   if (histEl) histEl.hidden = mode !== 'history';
+  if (inspEl) inspEl.hidden = mode !== 'inspector';
   document.querySelectorAll('#sp-tabs .sp-tab').forEach((b) => {
     b.classList.toggle('active', b.dataset.view === mode);
   });
@@ -484,6 +487,7 @@ export function initStepsPanel() {
   viewEl = document.getElementById('steps-view');
   histEl = document.getElementById('history-view');
   histListEl = document.getElementById('history-list');
+  inspEl = document.getElementById('inspector-view');
   badgeEl = document.getElementById('sp-badge');
   if (!panelEl || !viewEl) return;
   feedEl = el('div', 'steps-feed');
@@ -508,7 +512,7 @@ export function initStepsPanel() {
   let saved = 'chat';
   try {
     const raw = localStorage.getItem(VIEW_KEY);
-    if (raw === 'steps' || raw === 'history') saved = raw;
+    if (raw === 'steps' || raw === 'history' || raw === 'inspector') saved = raw;
   } catch (e) { /* */ }
   switchView(saved);
 }

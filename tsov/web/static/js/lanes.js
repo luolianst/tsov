@@ -422,6 +422,23 @@ export function init(el, opts) {
 
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
+    if (store.wheelMode === 'daw') {
+      if (e.ctrlKey || e.altKey) {
+        const anchorT = tOf(e.offsetX);
+        const f = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+        const px = Math.min(600, Math.max(8, store.view.pxPerSec * f));
+        setView({ pxPerSec: px, scrollSec: Math.max(0, anchorT - (e.offsetX - KEYS) / px) });
+      } else if (e.shiftKey) {
+        const dx = e.deltaY !== 0 ? e.deltaY : e.deltaX;
+        if (store.playing) pauseFollow();
+        setView({ scrollSec: Math.max(0, store.view.scrollSec + dx * 0.02) });
+      } else {
+        const sc = typeof document !== 'undefined' ? document.getElementById('tracks-scroll') : null;
+        if (sc) sc.scrollTop = Math.max(0, sc.scrollTop + e.deltaY);
+        else setScrollY(scrollY + e.deltaY);
+      }
+      return;
+    }
     if (e.ctrlKey) {
       const anchorT = tOf(e.offsetX);
       const f = e.deltaY < 0 ? 1.15 : 1 / 1.15;
