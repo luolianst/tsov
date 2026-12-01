@@ -1,0 +1,128 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from tsov.core.notes import Note
+from tsov.core.score import Instrument, Score, Track
+from tsov.host.sfizz_state import (
+    build_sfizz_state,
+    ensure_sfizz_state,
+    juce_b64_decode,
+    juce_b64_encode,
+    parse_sfizz_state_path,
+)
+from tsov.webapp import live_transport as lt
+from tsov.webapp.live_transport import LiveTransport, LiveUnsupported
+from tsov.webapp.state import EventBus
+
+
+class _Project:
+    def __init__(self, score: Score, root: Path) -> None:
+        self.name = "p87-demo"
+        self.root = root
+        self.score = score
+
+
+def _note(pitch: int = 60) -> Note:
+    return Note(start=0.0, end=0.5, pitch_midi=pitch, pitch_hz=261.63, velocity=0.8)
+
+
+def test_juce_b64_roundtrip():
+    for raw in (b"", b"a", b"ab", b"abc", b"\x00\x01\xfe\xffhello sfizz!"):
+        enc = juce_b64_encode(raw)
+        assert juce_b64_decode(enc) == raw
+
+
+def test_build_and_parse_sfizz_state_with_spaces():
+    sfz_path = r"D:\Sound source\VPO\Virtual-Playing-Orchestra3\Strings\1st Violin Sustain.sfz"
+    state_bytes = build_sfizz_state(sfz_path)
+    assert state_bytes.startswith(b"VC2!")
+    assert parse_sfizz_state_path(state_bytes) == sfz_path
+
+
+def test_build_sfizz_state_rejects_non_ascii():
+    with pytest.raises(ValueError, match="ASCII"):
+        build_sfizz_state(r"D:\音色库\大提琴.sfz")
+
+
+def test_ensure_sfizz_state_idempotent_and_isolated(tmp_path):
+    sfz_a = tmp_path / "cello.sfz"
+    sfz_b = tmp_path / "violin.sfz"
+    sfz_a.write_text("<region> sample=a.wav\n", encoding="utf-8")
+    sfz_b.write_text("<region> sample=b.wav\n", encoding="utf-8")
+
+    out_dir = tmp_path / "states"
+    st_a1 = ensure_sfizz_state(sfz_a, out_dir=out_dir)
+    mtime_a = st_a1.stat().st_mtime_ns
+    st_a2 = ensure_sfizz_state(sfz_a, out_dir=out_dir)
+    st_b = ensure_sfizz_state(sfz_b, out_dir=out_dir)
+
+    assert st_a1 == st_a2
+    assert st_a2.stat().st_mtime_ns == mtime_a
+    assert st_a1 != st_b
+    assert parse_sfizz_state_path(st_a1.read_bytes()) == str(sfz_a.resolve())
+    assert parse_sfizz_state_path(st_b.read_bytes()) == str(sfz_b.resolve())
+
+    with pytest.raises(FileNotFoundError):
+        ensure_sfizz_state(tmp_path / "missing.sfz", out_dir=out_dir)
+
+
+def test_manifest_generates_distinct_sfizz_states_for_multi_sfz_tracks(tmp_path, monkeypatch):
+    fake_sfizz = tmp_path / "sfizz.vst3"
+    fake_sfizz.write_bytes(b"fake-vst3")
+    sfz_a = tmp_path / "cello.sfz"
+    sfz_b = tmp_path / "flute.sfz"
+    sfz_a.write_text("<region> sample=a.wav\n", encoding="utf-8")
+    sfz_b.write_text("<region> sample=b.wav\n", encoding="utf-8")
+
+    state_dir = tmp_path / ".tsov-editor"
+    monkeypatch.setattr("tsov.host.sfizz_state._DEFAULT_STATE_DIR", state_dir)
+    monkeypatch.setattr(lt, "_resolve_plugin", lambda _prog: fake_sfizz)
+
+    score = Score(tracks=[
+        Track(name="cello", instrument=Instrument(backend="sfz", program=f"sfz:{sfz_a}"), notes=[_note(48)]),
+        Track(name="flute", instrument=Instrument(backend="sfz", program=f"sfz:{sfz_b}"), notes=[_note(72)]),
+    ])
+    tracks, selected = LiveTransport(EventBus())._manifest_for(_Project(score, tmp_path))
+    assert selected == [0, 1]
+    assert tracks[0]["type"] == "vst3" and tracks[1]["type"] == "vst3"
+    assert tracks[0]["state"] != tracks[1]["state"]
+    assert Path(tracks[0]["state"]).is_file()
+    assert Path(tracks[1]["state"]).is_file()
+    assert parse_sfizz_state_path(Path(tracks[0]["state"]).read_bytes()) == str(sfz_a.resolve())
+    assert parse_sfizz_state_path(Path(tracks[1]["state"]).read_bytes()) == str(sfz_b.resolve())
+
+
+def test_manifest_rejects_missing_sfz_file_cleanly(tmp_path, monkeypatch):
+    fake_sfizz = tmp_path / "sfizz.vst3"
+    fake_sfizz.write_bytes(b"fake-vst3")
+    monkeypatch.setattr(lt, "_resolve_plugin", lambda _prog: fake_sfizz)
+
+    score = Score(tracks=[
+        Track(name="broken", instrument=Instrument(backend="sfz", program=f"sfz:{tmp_path / 'nope.sfz'}"),
+              notes=[_note(60)]),
+    ])
+    with pytest.raises(LiveUnsupported, match="SFZ 轨无法生成 sfizz 实时状态"):
+        LiveTransport(EventBus())._manifest_for(_Project(score, tmp_path))
+
+
+def test_real_sfizz_renders_audible_audio_from_synthesized_state(tmp_path):
+    sfizz = Path(r"D:\VST3\sfizz.vst3")
+    cello = Path(r"D:\Sound source\VPO\Virtual-Playing-Orchestra3\Strings\cello-SEC-sustain.sfz")
+    if not sfizz.exists() or not cello.is_file():
+        pytest.skip("宿主机未就位 sfizz.vst3 或 VPO cello-SEC-sustain.sfz")
+
+    import dawdreamer as dd
+    import numpy as np
+
+    state_path = ensure_sfizz_state(cello, out_dir=tmp_path)
+    eng = dd.RenderEngine(44100, 512)
+    proc = eng.make_plugin_processor("sfizz", str(sfizz))
+    proc.load_state(str(state_path))
+    proc.add_midi_note(48, 100, 0.0, 0.6)
+    eng.load_graph([(proc, [])])
+    eng.render(0.8)
+    audio = np.asarray(eng.get_audio(), dtype=np.float32)
+    assert float(np.max(np.abs(audio))) > 0.05

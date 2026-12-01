@@ -26,6 +26,7 @@ from ..host.cache import StemStore
 from ..host.freeze import freeze_state
 from ..host.host_client import HostClient
 from ..host.live import score_to_graph
+from ..host.sfizz_state import ensure_sfizz_state
 from ..host.vst_worker import editor_state_path
 from ..midi.export import DRUM_BANK, GM_PROGRAMS
 from .helpers import score_duration
@@ -217,11 +218,18 @@ class LiveTransport:
                 if plugin is None or not plugin.exists():
                     raise LiveUnsupported("sfizz VST3 不可用，无法实时播放 SFZ 轨")
                 if state_path is None:
-                    saved = editor_state_path(str(plugin))
-                    if saved.is_file():
-                        state_path = str(saved)
-                if state_path is None:
-                    raise LiveUnsupported(f"SFZ 轨缺少 sfizz 状态：{track.name}")
+                    raw_sfz = program[len("sfz:"):].strip()
+                    if not raw_sfz:
+                        raise LiveUnsupported(f"SFZ 轨路径为空：{track.name}")
+                    sfz_path = Path(raw_sfz)
+                    if not sfz_path.is_absolute():
+                        sfz_path = project.root / sfz_path
+                    try:
+                        state_path = str(ensure_sfizz_state(sfz_path))
+                    except (FileNotFoundError, ValueError, OSError) as exc:
+                        raise LiveUnsupported(
+                            f"SFZ 轨无法生成 sfizz 实时状态（{track.name}）：{exc}"
+                        ) from exc
                 item.update({"type": "vst3", "plugin": str(plugin), "state": state_path})
             else:
                 program_number = _gm_program_number(program)

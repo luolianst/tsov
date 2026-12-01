@@ -1,0 +1,150 @@
+"""P87：纯 Python 合成每轨独立 sfizz VST3 state（解锁多 SFZ 轨实时宿主）。
+
+实测背景（2026-11-30 / 12-01 探针）：
+- sfizz.vst3 v1.2+ 保存的 state 为无校验 JUCE `VC2!` + Base64 `<IComponent>` 格式；
+- 前 8 字节为 uint64(5)，随后 uint32(len(sfz_utf8) + 1) + `sfz_path\\0` + 77 字节默认参数尾；
+- 按规范化 SFZ 路径哈希隔离生成 `output/.tsov-editor/sfizz-auto-<sha1_12>.state`，
+  避免所有 SFZ 轨共用同一 `editor_state_path(sfizz)` 互相覆盖。
+
+本模块为纯工具层，仅依赖标准库与 `core.atomic`，不引入 FastAPI / Web 依赖（ADR-0020）。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import struct
+import tempfile
+from pathlib import Path
+
+_JUCE_B64 = ".0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+"
+_JUCE_DEC = {ch: idx for idx, ch in enumerate(_JUCE_B64)}
+
+# 从 D:\VST3\sfizz.vst3 默认 save_state() 提取的 77 字节默认参数尾
+_SFIZZ_DEFAULT_TAIL = bytes.fromhex(
+    "000000006800000000000000004800a00100000080de00000000809e68000000"
+    "80040000a00100000014000080050000000000f2ffffff0300000011a04e1dec"
+    "6714000000a067150000004064"
+)
+
+_ROOT = Path(__file__).resolve().parents[2]
+_DEFAULT_STATE_DIR = _ROOT / "output" / ".tsov-editor"
+_ICOMP_RE = re.compile(r"<IComponent>([^<]+)</IComponent>")
+
+
+def juce_b64_encode(data: bytes) -> str:
+    """将字节序列编码为 JUCE `MemoryBlock::toBase64Encoding` 格式（`<len>.<b64>`）。"""
+    out: list[str] = []
+    n = len(data)
+    for i in range(0, n, 3):
+        b0 = data[i]
+        b1 = data[i + 1] if i + 1 < n else 0
+        b2 = data[i + 2] if i + 2 < n else 0
+        v = b0 | (b1 << 8) | (b2 << 16)
+        out.append(_JUCE_B64[v & 63])
+        out.append(_JUCE_B64[(v >> 6) & 63])
+        if i + 1 < n:
+            out.append(_JUCE_B64[(v >> 12) & 63])
+        if i + 2 < n:
+            out.append(_JUCE_B64[(v >> 18) & 63])
+    return f"{n}." + "".join(out)
+
+
+def juce_b64_decode(text: str) -> bytes:
+    """解码 JUCE `MemoryBlock::fromBase64Encoding` 格式字符串。"""
+    if "." not in text:
+        raise ValueError("JUCE Base64 格式非法：缺少长度前缀 '.'")
+    n_str, body = text.split(".", 1)
+    n = int(n_str)
+    if n < 0:
+        raise ValueError(f"JUCE Base64 长度非法：{n}")
+    out = bytearray()
+    for i in range(0, len(body), 4):
+        c0 = _JUCE_DEC[body[i]]
+        c1 = _JUCE_DEC[body[i + 1]] if i + 1 < len(body) else 0
+        c2 = _JUCE_DEC[body[i + 2]] if i + 2 < len(body) else 0
+        c3 = _JUCE_DEC[body[i + 3]] if i + 3 < len(body) else 0
+        v = c0 | (c1 << 6) | (c2 << 12) | (c3 << 18)
+        out.extend((v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF))
+    if len(out) < n:
+        raise ValueError(f"JUCE Base64 数据截断：期望 {n} 字节，实得 {len(out)} 字节")
+    return bytes(out[:n])
+
+
+def build_sfizz_state(sfz_path: str | Path) -> bytes:
+    """为指定 `.sfz` 路径合成 sfizz VST3 可加载的 `VC2!` 二进制状态。"""
+    raw = str(sfz_path).strip()
+    if not raw:
+        raise ValueError("SFZ 路径不能为空")
+    try:
+        raw.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"sfizz 不支持含非 ASCII / 中文字符的 SFZ 路径：{raw!r}（请将 SFZ 及采样移至纯 ASCII 路径）"
+        ) from exc
+
+    sfz_bytes = raw.encode("ascii") + b"\x00"
+    comp = struct.pack("<QI", 5, len(sfz_bytes)) + sfz_bytes + _SFIZZ_DEFAULT_TAIL
+    ic = juce_b64_encode(comp)
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\r\n\r\n'
+        f"<VST3PluginState>\r\n  <IComponent>{ic}</IComponent>\r\n</VST3PluginState>\r\n"
+    ).encode("utf-8")
+    return b"VC2!" + struct.pack("<I", len(xml)) + xml + b"\x00"
+
+
+def parse_sfizz_state_path(state_bytes: bytes) -> str:
+    """从合成或导出的 sfizz `VC2!` state 中提取内嵌 SFZ 路径（测试与校验用）。"""
+    if len(state_bytes) < 12 or state_bytes[:4] != b"VC2!":
+        raise ValueError("非法的 JUCE VC2! 状态头")
+    xml_len = struct.unpack("<I", state_bytes[4:8])[0]
+    xml_end = 8 + xml_len
+    if xml_end > len(state_bytes):
+        raise ValueError("VC2! XML 长度越界")
+    xml_text = state_bytes[8:xml_end].decode("utf-8", errors="replace")
+    m = _ICOMP_RE.search(xml_text)
+    if not m:
+        raise ValueError("VC2! 状态缺少 <IComponent> 节点")
+    comp = juce_b64_decode(m.group(1).strip())
+    if len(comp) < 13:
+        raise ValueError("sfizz IComponent 数据过短")
+    str_len = struct.unpack("<I", comp[8:12])[0]
+    if str_len <= 0 or 12 + str_len > len(comp):
+        raise ValueError("sfizz SFZ 路径长度字段非法")
+    return comp[12 : 12 + str_len].rstrip(b"\x00").decode("utf-8", errors="replace")
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(str(tmp), str(path))
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def ensure_sfizz_state(sfz_path: str | Path, out_dir: Path | None = None) -> Path:
+    """确保目标 `.sfz` 拥有专属 sfizz `.state` 文件并按路径哈希幂等缓存。"""
+    resolved = Path(sfz_path).expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"SFZ 文件不存在：{resolved}")
+    payload = build_sfizz_state(str(resolved))
+    target_dir = Path(out_dir) if out_dir is not None else _DEFAULT_STATE_DIR
+    digest = hashlib.sha1(str(resolved).lower().encode("utf-8")).hexdigest()[:12]
+    out = target_dir / f"sfizz-auto-{digest}.state"
+    if out.is_file():
+        try:
+            if out.read_bytes() == payload:
+                return out
+        except OSError:
+            pass
+    _write_bytes_atomic(out, payload)
+    return out
