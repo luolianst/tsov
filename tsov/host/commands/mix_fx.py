@@ -143,25 +143,51 @@ def _effect_target_list(score: Score, track, v: dict):
 
 
 def _apply_add_effect(score: Score, track, c: EditCommand) -> str | None:
-    """value = {"type": kind, "params"?: {...}, "target"?: "track"|"bus"|"master", "ref"?: 总线名}。"""
+    """value = {"type"?: kind, "source_id"?: "vst3:...", "params"?: {...}, "target"?: "track"|"bus"|"master", "ref"?: 总线名}。"""
     v = c.value
-    if not isinstance(v, dict) or not v.get("type"):
-        return "add_effect value 需 {type, params?}"
+    if not isinstance(v, dict) or (not v.get("type") and not v.get("source_id")):
+        return "add_effect value 需 {type 或 source_id, params?}"
     effects, err = _effect_target_list(score, track, v)
     if err:
         return f"add_effect {err}"
-    kind = str(v["type"]).strip()
-    from ..effect import effect_kinds, validate_effect
-
-    if kind not in effect_kinds():
-        return f"未知效果类型：{kind!r}（可用：{', '.join(effect_kinds())}）"
     params = v.get("params") or {}
     if not isinstance(params, dict):
         return "add_effect params 需为对象"
+    params = dict(params)
+
+    from ..effect import effect_kinds, resolve_vst3_binary, validate_effect
+
+    sid = str(v.get("source_id") or "").strip()
+    kind = str(v.get("type") or ("vst3" if sid else "")).strip()
+    if sid:
+        if kind != "vst3":
+            return f"add_effect 传 source_id 时 type 须为 'vst3'（或省略），收到 {kind!r}"
+        from ...sources import SourceError, SourceLibrary
+
+        try:
+            lib = SourceLibrary()
+            src = lib.get(sid)
+        except SourceError as exc:
+            return str(exc)
+        if src.missing:
+            return f"效果插件已缺失：{src.name}（{src.id}）——先 relink 再挂载"
+        if src.kind != "vst3":
+            return f"add_effect source_id 仅支持 vst3 效果插件，收到 {src.kind}（{src.name}）"
+        params["path"] = resolve_vst3_binary(src.path)
+        try:
+            lib.mark_recent(src.id)
+            lib.save()
+        except OSError:
+            pass
+    elif kind == "vst3" and params.get("path"):
+        params["path"] = resolve_vst3_binary(params["path"])
+
+    if kind not in effect_kinds():
+        return f"未知效果类型：{kind!r}（可用：{', '.join(effect_kinds())}）"
     problems = validate_effect(Effect(type=kind, params=params))
     if problems:
         return "；".join(problems)
-    effects.append(Effect(type=kind, params=dict(params)))
+    effects.append(Effect(type=kind, params=params))
     return None
 
 

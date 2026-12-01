@@ -91,7 +91,7 @@ def _apply_mount_source(track, c: EditCommand) -> str | None:
     sid = str(v.get("source_id") or "").strip()
     if not sid:
         return "mount_source value 需 {source_id}"
-    from ...sources import SourceError, SourceLibrary
+    from ...sources import SourceError, SourceLibrary, infer_source_role
 
     try:
         lib = SourceLibrary()
@@ -100,6 +100,9 @@ def _apply_mount_source(track, c: EditCommand) -> str | None:
         return str(exc)
     if src.missing:
         return f"音源已缺失：{src.name}（{src.id}）——先 relink 再挂载"
+    if infer_source_role(src) == "effect":
+        return (f"「{src.name}」是效果器插件，不能挂载到乐器音源槽——"
+                f"请改用 fx（action=\"add\", source_id={src.id!r}）挂到效果链")
     if src.kind == "vst3":
         program = f"vst3:{src.path}"
     elif src.kind == "sfz":

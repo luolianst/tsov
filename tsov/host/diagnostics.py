@@ -81,12 +81,76 @@ def scan_silent_instruments(score, stem_peaks, *, floor_dbfs: float = SILENCE_FL
     return out
 
 
+def scan_range_warnings(score) -> list[dict]:
+    """扫描音符落出 v3-map `meta.playable_midi_min/max` 范围的 VST3 轨（如 ABPL MIDI<40 死区）。"""
+    tracks = getattr(score, "tracks", None) or []
+    out: list[dict] = []
+    for idx, tr in enumerate(tracks):
+        if getattr(tr, "mute", False):
+            continue
+        inst = getattr(tr, "instrument", None)
+        prog = str(getattr(inst, "program", "") or "")
+        if not prog.startswith("vst3:"):
+            continue
+        notes = getattr(tr, "notes", None) or []
+        if not notes:
+            continue
+        plugin = prog[len("vst3:"):]
+        m = plugin_maps.load_map(plugin)
+        if not isinstance(m, dict):
+            continue
+        meta = m.get("meta")
+        if not isinstance(meta, dict):
+            continue
+        lo = meta.get("playable_midi_min")
+        hi = meta.get("playable_midi_max")
+        if lo is None and hi is None:
+            continue
+        lo_i = int(lo) if lo is not None else None
+        hi_i = int(hi) if hi is not None else None
+        bad = [
+            n for n in notes
+            if (lo_i is not None and int(n.pitch_midi) < lo_i)
+            or (hi_i is not None and int(n.pitch_midi) > hi_i)
+        ]
+        if not bad:
+            continue
+        pitches = [int(n.pitch_midi) for n in notes]
+        display = str(m.get("plugin") or Path(plugin).stem or plugin)
+        default_hint = f"可发声 MIDI 范围 [{lo_i if lo_i is not None else 0}..{hi_i if hi_i is not None else 127}]"
+        out.append({
+            "code": "note_out_of_range",
+            "track": idx,
+            "name": tr.name or f"track-{idx}",
+            "plugin": plugin,
+            "plugin_name": display,
+            "out_of_range_count": len(bad),
+            "notes_count": len(notes),
+            "pitch_range": [min(pitches), max(pitches)],
+            "playable_range": [lo_i, hi_i],
+            "hint": _hint_from_map(m) or default_hint,
+        })
+    return out
+
+
 def format_warnings_text(warnings: list[dict]) -> str:
     """warnings → 可读多行文本（agent 工具输出用）。空列表 → 空串。"""
     if not warnings:
         return ""
-    lines = [f"⚠ 插件静音提示（{len(warnings)} 轨「有音符但无输出」；可能需在插件界面交互后重渲）："]
-    for w in warnings:
-        lines.append(f"· {w['code']} track[{w['track']}] {w['name']}（{w['plugin_name']}，"
-                     f"{w['notes_count']} 音符）：{w['hint']}")
+    silent = [w for w in warnings if w.get("code") == "instrument_silent"]
+    others = [w for w in warnings if w.get("code") != "instrument_silent"]
+    lines: list[str] = []
+    if silent:
+        lines.append(f"⚠ 插件静音提示（{len(silent)} 轨「有音符但无输出」；可能需在插件界面交互后重渲）：")
+        for w in silent:
+            lines.append(f"· {w['code']} track[{w['track']}] {w['name']}（{w['plugin_name']}，"
+                         f"{w['notes_count']} 音符）：{w['hint']}")
+    if others:
+        lines.append(f"⚠ 插件音域提示（{len(others)} 轨存在超出插件可发声域的音符）：")
+        for w in others:
+            pr = w.get("playable_range") or [0, 127]
+            lines.append(
+                f"· {w['code']} track[{w['track']}] {w['name']}（{w['plugin_name']}，"
+                f"{w['out_of_range_count']}/{w['notes_count']} 音落出可发声域 [{pr[0]}..{pr[1]}]）：{w['hint']}"
+            )
     return "\n".join(lines)

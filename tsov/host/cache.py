@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -132,7 +134,7 @@ class StemStore:
         """
         p = self.path_for(key)
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp")
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         sf.write(str(tmp), audio, int(samplerate), subtype="FLOAT", format="WAV")
         last_err: PermissionError | None = None
         for attempt in range(6):
@@ -196,3 +198,14 @@ class StemStore:
                     shutil.rmtree(d, ignore_errors=True)
                     legacy.append(name)
         return {"removed": removed, "kept": kept, "legacy_removed": legacy}
+
+
+def project_stem_store(score_path: str | Path) -> StemStore | None:
+    """若 score_path 位于 tsov 工程目录内，返回该工程的 StemStore（否则 None）。"""
+    p = Path(score_path).resolve()
+    parent = p.parent
+    if p.name == "score.json" and any(
+        (parent / mark).is_dir() for mark in (".git", ".agent-actions", DIRNAME)
+    ):
+        return StemStore(parent)
+    return None

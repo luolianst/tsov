@@ -151,6 +151,59 @@ def _is_vst3_plugin(path: Path) -> bool:
     return not any(part.lower() == "contents" for part in path.parts)
 
 
+_EFFECT_NAME_HINTS = (
+    "guitar rig",
+    "neuralampmodeler",
+    "neural amp modeler",
+    "bx_",
+    "harrison",
+    "lindell",
+    "tal-chorus",
+    "surge xt effects",
+    "dynomite",
+)
+
+_COLD_SILENT_HINTS = (
+    ("mt-powerdrumkit", "免费版冷挂默认静音：需在插件界面点击 START 后才出声（可用 open_instrument_editor）"),
+    ("mt power", "免费版冷挂默认静音：需在插件界面点击 START 后才出声（可用 open_instrument_editor）"),
+    ("m-tron", "流式采样冷挂首遍可能衰减/静音：建议挂载预设或重渲热身"),
+    ("kontakt", "空壳采样器：未载入音色库 state 前默认静音"),
+    ("ssdsampler", "空壳鼓采样器：未载入鼓组 state 前默认静音"),
+)
+
+
+def infer_source_role(src: "Source") -> str:
+    """推断音源条目角色：'effect'（效果插件）或 'instrument'（乐器/采样源）。"""
+    if src.kind != "vst3":
+        return "instrument"
+    tags = {str(t).strip().lower() for t in (src.tags or []) if str(t).strip()}
+    if "effect" in tags or "fx" in tags:
+        return "effect"
+    if "instrument" in tags:
+        return "instrument"
+    blob = f"{src.name} {Path(src.path).stem}".lower()
+    if any(h in blob for h in _EFFECT_NAME_HINTS):
+        return "effect"
+    return "instrument"
+
+
+def infer_source_trap(src: "Source") -> tuple[str, str] | None:
+    """识别默认不可直响的音源陷阱，返回 (trap_code, hint) 或 None。"""
+    nm = f"{src.name} {Path(src.path).stem}".lower()
+    if src.kind == "sfz":
+        if "ks-" in nm or "mod-wheel" in nm or "modwheel" in nm:
+            return (
+                "ks_or_modwheel",
+                "需 Keyswitch 低音开关或 CC1 调制轮控制；直响请选 sustain / staccato / pizzicato 等常规版",
+            )
+        return None
+    if src.kind == "vst3":
+        for key, hint in _COLD_SILENT_HINTS:
+            if key in nm:
+                return ("cold_silent", hint)
+    return None
+
+
 @dataclass
 class Source:
     id: str
@@ -245,11 +298,17 @@ class SourceLibrary:
         return src
 
     def search(self, query: str = "", kind: str | None = None,
-               favorites_only: bool = False, limit: int = 200) -> list[Source]:
+               favorites_only: bool = False, limit: int = 200,
+               role: str | None = None, include_traps: bool = True) -> list[Source]:
         q = str(query or "").strip().lower()
+        role_norm = str(role or "").strip().lower()
         rows: list[Source] = []
         for src in self.sources.values():
             if kind and src.kind != kind:
+                continue
+            if role_norm and role_norm != "all" and infer_source_role(src) != role_norm:
+                continue
+            if not include_traps and infer_source_trap(src) is not None:
                 continue
             if favorites_only and not src.favorite:
                 continue
