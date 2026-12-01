@@ -30,7 +30,7 @@
         <div class="mi-block-row">
           <input id="import-project-name" placeholder="工程名（可改）" size="14" data-i18n-placeholder>
           <button id="btn-import-project-confirm" data-i18n>导入</button>
-          <button id="btn-import-project-cancel" title="取消" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#x"/></svg></button>
+          <button id="btn-import-project-cancel" title="取消" aria-label="取消" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#x"/></svg></button>
         </div>
       </div>
       <button class="mi" id="mi-refresh" data-i18n>刷新工程列表</button>
@@ -47,9 +47,9 @@
   <div class="group transport">
     <button id="btn-play" title="播放 / 停止回起点（Space）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#play"/></svg><span class="btn-txt" data-i18n>播放</span></button>
     <button id="btn-engine" class="engine-badge live" title="点击切换播放引擎（实时 LIVE / 离线渲染）" data-i18n-title>LIVE ●</button>
-    <button id="btn-stop" title="停止（停在原地；Home 回零点）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#square"/></svg></button>
-    <button id="btn-loop" title="循环播放（L）：在标尺上拖动划区间；双击区间清除" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#repeat"/></svg></button>
-    <button id="btn-metro" title="节拍器（随播放走拍：强拍高音）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#timer"/></svg></button>
+    <button id="btn-stop" title="停止（停在原地；Home 回零点）" aria-label="停止（停在原地；Home 回零点）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#square"/></svg></button>
+    <button id="btn-loop" title="循环播放（L）：在标尺上拖动划区间；双击区间清除" aria-label="循环播放（L）：在标尺上拖动划区间；双击区间清除" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#repeat"/></svg></button>
+    <button id="btn-metro" title="节拍器（随播放走拍：强拍高音）" aria-label="节拍器（随播放走拍：强拍高音）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#timer"/></svg></button>
     <button id="btn-follow" class="follow-btn" title="播放头跟随模式（F：翻页 / 平滑 / 关）" data-i18n-title data-i18n>跟随：翻页</button>
     <button id="btn-render" title="离线渲染试听 wav（导出见「☰ 文件 → 导出…」）" data-i18n-title data-i18n>渲染</button>
   </div>
@@ -61,20 +61,20 @@
   </div>
 
   <div class="group editor-group">
-    <button id="btn-undo" title="撤销一步（快照窗口 · 零新版本）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#undo-2"/></svg></button>
-    <button id="btn-redo" title="重做（快照窗口）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#redo-2"/></svg></button>
+    <button id="btn-undo" title="撤销一步（快照窗口 · 零新版本）" aria-label="撤销一步（快照窗口 · 零新版本）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#undo-2"/></svg></button>
+    <button id="btn-redo" title="重做（快照窗口）" aria-label="重做（快照窗口）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#redo-2"/></svg></button>
     <span class="tb-sep"></span>
-    <button id="btn-zoom-out" title="缩小时间轴" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#zoom-out"/></svg></button>
-    <button id="btn-zoom-in" title="放大时间轴" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#zoom-in"/></svg></button>
+    <button id="btn-zoom-out" title="缩小时间轴" aria-label="缩小时间轴" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#zoom-out"/></svg></button>
+    <button id="btn-zoom-in" title="放大时间轴" aria-label="放大时间轴" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#zoom-in"/></svg></button>
     <button id="btn-fit" title="适配整谱" data-i18n-title data-i18n>适配</button>
   </div>
 
   <div class="tb-right">
-    <button id="btn-keys" title="快捷键速查（?）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#keyboard"/></svg></button>
+    <button id="btn-keys" title="快捷键速查（?）" aria-label="快捷键速查（?）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#keyboard"/></svg></button>
     <span id="save-state" class="save-state" title="工程保存状态" data-i18n-title>—</span>
-    <button id="btn-theme" title="切换深/浅（母版双态）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#contrast"/></svg></button>
+    <button id="btn-theme" title="切换深/浅（母版双态）" aria-label="切换深/浅（母版双态）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#contrast"/></svg></button>
     <div class="menu-wrap">
-      <button id="btn-menu-set" class="menu-btn" title="设置（输出 / 主题 / 版本留存 / 对话）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#settings"/></svg></button>
+      <button id="btn-menu-set" class="menu-btn" title="设置（输出 / 主题 / 版本留存 / 对话）" aria-label="设置（输出 / 主题 / 版本留存 / 对话）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#settings"/></svg></button>
       <div id="menu-set" class="menu-pop right" hidden>
         <div class="set-group"><div class="sg-t" data-i18n>音频输出</div>
           <div class="set-row"><label data-i18n>输出</label><select id="set-out"><option data-i18n>系统共享（默认 · 零配置）</option></select></div>
@@ -153,9 +153,9 @@
         <button class="row-h-btn" data-rowh="S" title="紧凑行高 (28px)" data-i18n-title>S</button>
         <button class="row-h-btn active" data-rowh="M" title="标准行高 (46px)" data-i18n-title>M</button>
         <button class="row-h-btn" data-rowh="L" title="展开行高 (72px)" data-i18n-title>L</button>
-        <button id="btn-row-fit" class="row-h-btn" title="纵向适配全部轨道" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#maximize-2"/></svg></button>
+        <button id="btn-row-fit" class="row-h-btn" title="纵向适配全部轨道" aria-label="纵向适配全部轨道" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#maximize-2"/></svg></button>
       </div>
-      <button id="btn-fold-tracks" class="fold-btn" title="收起面板（收成窄边条）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#panel-left-close"/></svg></button>
+      <button id="btn-fold-tracks" class="fold-btn" title="收起面板（收成窄边条）" aria-label="收起面板（收成窄边条）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#panel-left-close"/></svg></button>
     </div>
     <!-- UI 修正轮3：占位 = 段道行高（--markers-h）→ 轨道行与卷帘逐行对齐 -->
     <div id="track-list-top" aria-hidden="true"></div>
@@ -204,6 +204,22 @@
       <canvas id="roll" hidden></canvas>
       <div id="stage-playhead" class="stage-playhead" hidden aria-hidden="true"></div>
       <div id="autolanes" hidden title="自动化道（v0.2 批C：音量/声像可双道堆叠）：点=加点 ｜ 拖=移动 ｜ 双击/右键点=删除（每笔一个命令、可撤销）" data-i18n-title></div>
+      <div id="empty-hero" class="empty-hero" hidden>
+        <div class="hero-card">
+          <h1 class="hero-title" data-i18n>哼一段，得到可编辑的完整工程</h1>
+          <p class="hero-trust" data-i18n>音频与工程全部留在本地，仅在对话时向你配置的 LLM 发送摘要</p>
+          <div class="hero-primary">
+            <button id="hero-hum" class="hero-cta primary" type="button" data-i18n>哼一段</button>
+            <button id="hero-demo" class="hero-cta" type="button" data-i18n>新建示例工程</button>
+          </div>
+          <div class="hero-secondary">
+            <button id="hero-import-midi" type="button" data-i18n>导入 MIDI</button>
+            <button id="hero-import-audio" type="button" data-i18n>导入音频</button>
+            <button id="hero-decompose" type="button" data-i18n>成品歌拆解</button>
+            <button id="hero-audio-check" type="button" data-i18n>音频自检</button>
+          </div>
+        </div>
+      </div>
       <div id="sel-bar" class="floating-sel" hidden>
         <span id="sel-info" class="muted small"></span>
         <button data-op="pitch-1" title="选中音 -1 半音" data-i18n-title>♭ −1</button>
@@ -217,7 +233,7 @@
         <label id="ann-mode-wrap" title="标注模式：选区操作先挂起为「人工标注」，随下条对话发送" data-i18n-title data-i18n>
           <input type="checkbox" id="ann-mode"> 标注模式
         </label>
-        <button data-op="close" title="关闭工具条（保留选区）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#x"/></svg></button>
+        <button data-op="close" title="关闭工具条（保留选区）" aria-label="关闭工具条（保留选区）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#x"/></svg></button>
       </div>
     </div>
   </section>
@@ -233,7 +249,7 @@
         <button class="sp-tab" data-view="inspector" data-i18n>检查器</button>
       </div>
       <div id="chat-head-btns">
-        <button id="btn-fold-chat" class="fold-btn" title="收起面板（收成窄边条）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#panel-right-close"/></svg></button>
+        <button id="btn-fold-chat" class="fold-btn" title="收起面板（收成窄边条）" aria-label="收起面板（收成窄边条）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#panel-right-close"/></svg></button>
         <button id="btn-new-session" title="结束当前对话线程；下一轮起新会话（历史 JSONL 保留）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#message-square-plus"/></svg><span class="btn-txt" data-i18n>新会话</span></button>
         <button id="btn-import-session" title="会话面板：列表 / 续接 / 改名 / 删除（服务重启自动续接）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#history"/></svg><span class="btn-txt" data-i18n>会话</span></button>
         <button id="btn-stop-agent" title="停止当前 agent 会话（已落盘修改保留）" hidden data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#square"/></svg><span class="btn-txt" data-i18n>停止</span></button>
@@ -247,7 +263,7 @@
       <button id="btn-import-delete" data-i18n>删除</button>
       <label id="import-all-wrap" title="显示全部工程的会话" data-i18n-title><input type="checkbox" id="chk-import-all"> <span data-i18n>全部工程</span></label>
       <input id="import-title" placeholder="新标题…" size="12" hidden data-i18n-placeholder>
-      <button id="btn-import-cancel"><svg class="ic" aria-hidden="true"><use href="icons.svg#x"/></svg></button>
+      <button id="btn-import-cancel" title="取消" aria-label="取消" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#x"/></svg></button>
     </div>
     <div id="chat-session-bar" hidden title="当前会话：点击打开会话面板" data-i18n-title><span class="csb-dot">●</span> <span id="csb-title"></span><span id="csb-meta"></span></div>
     <details id="eng-ctx">
@@ -265,7 +281,7 @@
       <div class="hist-row">
         <span class="mi-label" data-i18n>听旧版</span>
         <select id="cmp-base" title="对比基准（旧版本，只读参考）" data-i18n-title></select>
-        <button id="btn-cmp-listen" title="试听左槽版本（缓存渲染，不动 HEAD）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#play"/></svg></button>
+        <button id="btn-cmp-listen" title="试听左槽版本（缓存渲染，不动 HEAD）" aria-label="试听左槽版本（缓存渲染，不动 HEAD）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#play"/></svg></button>
         <span id="cmp-head" class="muted small"></span>
       </div>
       <div class="hist-row">
@@ -291,7 +307,7 @@
     <div id="ann-queue" hidden>
       <span class="muted small" data-i18n>待发送标注：</span>
       <span id="ann-queue-list"></span>
-      <button id="btn-ann-clear" title="清空待发送标注" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#x"/></svg></button>
+      <button id="btn-ann-clear" title="清空待发送标注" aria-label="清空待发送标注" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#x"/></svg></button>
     </div>
     <div id="ref-queue" hidden>
       <div class="rq-head">

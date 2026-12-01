@@ -52,6 +52,7 @@ export function t(zh, vars) {
 export function applyI18n(root) {
   if (LANG !== 'en' || !root) return;
   for (const el of root.querySelectorAll('[data-i18n-title]')) el.title = t(el.title);
+  for (const el of root.querySelectorAll('[aria-label]')) el.setAttribute('aria-label', t(el.getAttribute('aria-label')));
   for (const el of root.querySelectorAll('[data-i18n-placeholder]')) el.placeholder = t(el.placeholder);
   for (const el of root.querySelectorAll('[data-i18n]')) {
     for (const node of el.childNodes) {

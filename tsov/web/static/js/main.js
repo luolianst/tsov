@@ -18,7 +18,7 @@ import * as tools from './tools.js';
 import * as autoroll from './autoroll.js';
 import { initStepsPanel } from './steps.js';
 import { initWarnings, showWarnings } from './warnings.js';
-import { notify, notifyOk } from './notify.js';
+import { notify, notifyOk, notifyWarn } from './notify.js';
 import { askDialog, confirmDialog, isDialogOpen, closeActiveDialog } from './dialog.js';
 import { initKeymap, registerAction, renderKeysDialog } from './keymap.js';
 import { deleteSelectedPart } from './parts_edit.js';
@@ -117,6 +117,11 @@ function showToast(msg, opts) {
 
 /* ---------------- 工程列表 / 打开 ---------------- */
 
+function syncEmptyHero() {
+  const hero = $('empty-hero');
+  if (hero) hero.hidden = !!store.project;
+}
+
 async function loadProjects(keep) {
   try {
     const r = await api.listProjects();
@@ -133,6 +138,7 @@ async function loadProjects(keep) {
       refreshToolbar();
     }
   } catch (e) { setError(e.message); }
+  syncEmptyHero();
 }
 
 async function openProject(name) {
@@ -170,6 +176,7 @@ async function openProject(name) {
       lanes.resizeNow();
     });
     toast(t('已打开工程 ') + name);
+    syncEmptyHero();
     /* M-V7 D1：打开工程时做一次 stem 缓存 GC（无引用即清 + 清退役 .render-cache） */
     api.cacheGc(name).catch(() => {});
   } catch (e) { setError(e.message); }
@@ -522,6 +529,55 @@ function boot() {
   $('mi-fav').addEventListener('click', () => { closeMenus(null); doFavorite(); });
   $('mi-fav-restore').addEventListener('click', () => { closeMenus(null); openFavDlg(); });
   $('mi-settings').addEventListener('click', () => { closeMenus(null); menuSet.hidden = false; loadRetentionSet(); loadLlmSet(); });
+
+  /* ---- UI v2.1 U5：首屏 Hero (P35) CTA 与音频自检 ---- */
+  syncEmptyHero();
+  bus.on('state', syncEmptyHero);
+  const ensureHeroProject = async () => {
+    if (store.project) return true;
+    await newProject();
+    return !!store.project;
+  };
+  if ($('hero-hum')) {
+    $('hero-hum').addEventListener('click', async () => {
+      if (!await ensureHeroProject()) return;
+      bus.dispatch('focus-rec', {});
+    });
+  }
+  if ($('hero-demo')) {
+    $('hero-demo').addEventListener('click', async () => {
+      if (store.projects && store.projects.length) await openProject(store.projects[0].name);
+      else await newProject();
+    });
+  }
+  if ($('hero-import-midi')) {
+    $('hero-import-midi').addEventListener('click', async () => {
+      if (!await ensureHeroProject()) return;
+      openMidiImport();
+    });
+  }
+  if ($('hero-import-audio')) {
+    $('hero-import-audio').addEventListener('click', async () => {
+      if (!await ensureHeroProject()) return;
+      openAudioImport();
+    });
+  }
+  if ($('hero-decompose')) $('hero-decompose').addEventListener('click', () => importDecompose());
+  if ($('hero-audio-check')) {
+    $('hero-audio-check').addEventListener('click', async () => {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) { notifyWarn(t('浏览器 AudioContext 不可用，请检查输出设备或权限')); return; }
+      try {
+        const ctx = new AC();
+        if (ctx.state === 'suspended' && ctx.resume) await ctx.resume();
+        if (ctx.close) await ctx.close();
+        await api.meta();
+        notifyOk(t('音频与服务端连通正常'));
+      } catch (e) {
+        notifyWarn(t('音频自检') + ': ' + ((e && e.message) || e));
+      }
+    });
+  }
 
   /* ---- 主题（◐ 与设置菜单同步） + UI 缩放 ---- */
   $('btn-theme').addEventListener('click', () => { setTheme(themeName() === 'dark' ? 'light' : 'dark'); closeMenus(null); });

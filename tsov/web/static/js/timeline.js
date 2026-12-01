@@ -208,8 +208,14 @@ function markSelected(el) {
   for (const node of el.children) {
     if (node.dataset && node.dataset.track !== undefined) {
       const ti = Number(node.dataset.track);
-      if (ti === store.selection.track && sel < 0) { sel = ti; node.classList.add('selected'); }
-      else node.classList.remove('selected');
+      if (ti === store.selection.track && sel < 0) {
+        sel = ti;
+        node.classList.add('selected');
+        node.setAttribute('aria-selected', 'true');
+      } else {
+        node.classList.remove('selected');
+        node.setAttribute('aria-selected', 'false');
+      }
     }
   }
 }
@@ -406,6 +412,8 @@ function formatProgramShort(program) {
 
 function renderTracks(el) {
   el.innerHTML = '';
+  el.setAttribute('role', 'listbox');
+  el.setAttribute('aria-label', t('轨道列表'));
   wireSourceDropList(el);
   if (!store.score || !store.score.tracks.length) {
     const d = document.createElement('div');
@@ -514,6 +522,9 @@ function renderTracks(el) {
       (store.selectedTracks && store.selectedTracks.has(ti) ? ' multi-sel' : '') +
       (store.selection.track === ti ? ' selected' : '');
     item.dataset.track = String(ti);
+    item.setAttribute('role', 'option');
+    item.tabIndex = 0;
+    item.setAttribute('aria-selected', String(store.selection.track === ti));
     /* v0.2 批C 后段（P4）：轨拖拽重排 / 拖入文件夹 */
     item.draggable = true;
     item.addEventListener('dragstart', (e) => {
@@ -1247,6 +1258,29 @@ export function init(rulerCanvas, trackListEl, segmentsInfoEl, metaInfoEl, opts)
   resize();
   new ResizeObserver(() => { resize(); draw(); }).observe(canvas);
   for (const topic of ['state', 'view', 'playhead', 'markers']) bus.on(topic, draw);
+
+  /* UI v2.1 U5：#track-list 元素级 ↑/↓/Enter 键盘无障碍导航（不新增全局 document keydown） */
+  if (trackListEl) {
+    trackListEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter') return;
+      const rows = Array.from(trackListEl.querySelectorAll('.track-item:not(.fold-hidden)'));
+      if (!rows.length) return;
+      const curIdx = rows.findIndex((n) => Number(n.dataset.track) === store.selection.track);
+      if (e.key === 'Enter') {
+        const cur = rows[curIdx >= 0 ? curIdx : 0];
+        if (cur && onEnter) { e.preventDefault(); onEnter(Number(cur.dataset.track)); }
+        return;
+      }
+      e.preventDefault();
+      const base = curIdx >= 0 ? curIdx : 0;
+      const next = e.key === 'ArrowDown' ? Math.min(rows.length - 1, base + 1) : Math.max(0, base - 1);
+      const targetRow = rows[next];
+      const ti = Number(targetRow.dataset.track);
+      setSelectedTracks([ti]);
+      setSelection(ti, []);
+      if (targetRow.focus) targetRow.focus();
+    });
+  }
 
   /* ===== UI 修正轮3：标尺交互——左键单击/拖动 = 同一逻辑定位播放起点（跟手 seek）；
      右键拖动 = 划循环区间（拍级吸附，Alt 自由）；右键拖端点=调区间 / 拖区间中=整段移动 / 右键双击=清除 ===== */
