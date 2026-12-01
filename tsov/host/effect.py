@@ -23,6 +23,7 @@ import queue
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 import numpy as np
 
@@ -399,9 +400,15 @@ def validate_effect(effect: Effect) -> list[str]:
     if kind == "vst3":
         raw_params = dict(getattr(effect, "params", None) or {})
         raw_path = str(raw_params.pop("path", "") or "").strip()
+        raw_state = str(raw_params.pop("state_path", "") or "").strip()
         if not raw_path:
             problems.append("vst3 需要 path（或通过 source_id 挂载）")
             return problems
+        if raw_state:
+            sp = Path(raw_state)
+            if not sp.is_file() or sp.stat().st_size <= 0:
+                problems.append(f"vst3 state_path 不存在或为空：{raw_state!r}")
+                return problems
         try:
             meta = _get_vst3_effect_meta(raw_path)
         except ValueError as exc:
@@ -447,6 +454,7 @@ def inspect_effect_params(effect: Effect, *, query: str = "", limit: int = 30) -
     if kind == "vst3":
         raw_params = dict(getattr(effect, "params", None) or {})
         raw_path = str(raw_params.pop("path", "") or "").strip()
+        raw_state = str(raw_params.pop("state_path", "") or "").strip()
         if not raw_path:
             raise ValueError("vst3 效果缺少 path")
         meta = _get_vst3_effect_meta(raw_path)
@@ -475,6 +483,7 @@ def inspect_effect_params(effect: Effect, *, query: str = "", limit: int = 30) -
             "kind": "vst3",
             "plugin_name": str(meta.get("plugin_name") or raw_path),
             "path": str(meta.get("path") or _resolve_vst3_binary(raw_path)),
+            "has_state": bool(raw_state),
             "total": len(all_items),
             "returned": min(len(all_items), cap),
             "params": all_items[:cap],
@@ -547,17 +556,17 @@ class EffectChain(EffectProcessor):
             self._plugins.append(_plugin_class(kind)(**params))
 
     def _load_vst3(self, e: Effect):
-        """加载 vst3 效果插件（支持 bundle 自动解包内层二进制；其余 params 逐项设参）。
+        """加载 vst3 效果插件（支持 bundle 自动解包内层二进制、state_path 状态基座及逐项设参）。
 
         加载失败/是乐器插件 → ValueError（失败要响，不静默）。
         """
-        import pedalboard
-
         params = dict(getattr(e, "params", None) or {})
         raw_path = str(params.pop("path", "") or "").strip()
+        state_path = str(params.pop("state_path", "") or "").strip()
         if not raw_path:
             raise ValueError("vst3 效果缺少 path（内层二进制路径）")
         path = _resolve_vst3_binary(raw_path)
+
         def _load():
             import pedalboard
 
@@ -567,6 +576,11 @@ class EffectChain(EffectProcessor):
                 raise ValueError(f"vst3 加载失败：{path}（{exc}）") from exc
             if getattr(plugin, "is_instrument", False):
                 raise ValueError(f"vst3 效果需要效果插件（is_instrument=True）：{path}")
+            if state_path:
+                sp = Path(state_path)
+                if not sp.is_file():
+                    raise ValueError(f"vst3 状态文件不存在：{state_path}")
+                _apply_vst3_state_file(plugin, sp)
             for key, value in params.items():
                 _set_vst3_param(plugin, key, value)
             return _VST3Proxy(plugin)
@@ -587,6 +601,69 @@ class EffectChain(EffectProcessor):
                 out = plugin.process(out, samplerate)
             return np.ascontiguousarray(out.T, dtype=np.float32)
         raise ValueError(f"不支持的音频形状：{arr.shape}")
+
+
+def _apply_vst3_state_file(plugin, state_file: Path) -> None:
+    """将二进制状态/预设文件加载进已实例化的 pedalboard VST3Plugin。"""
+    ext = state_file.suffix.lower()
+    if ext in (".vstpreset", ".fxp") and hasattr(plugin, "load_preset"):
+        try:
+            plugin.load_preset(str(state_file))
+            return
+        except Exception:  # noqa: BLE001 若 load_preset 拒收，回退 raw_state 字节注入
+            pass
+    try:
+        data = state_file.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"vst3 状态读取失败：{state_file}（{exc}）") from exc
+    if not data:
+        raise ValueError(f"vst3 状态文件为空：{state_file}")
+    if not hasattr(plugin, "raw_state"):
+        raise ValueError(f"该 VST3 插件不支持 raw_state 状态注入：{getattr(plugin, 'name', '')}")
+    try:
+        plugin.raw_state = data
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"vst3 状态加载失败：{state_file}（{exc}）") from exc
+
+
+def capture_vst3_effect_state(effect: Effect) -> tuple[bytes, dict]:
+    """在专职 VST3 线程加载效果槽、套用当前 state/参数并捕获 raw_state 与参数快照。"""
+    if str(getattr(effect, "type", "") or "").strip() != "vst3":
+        raise ValueError("仅 vst3 效果槽支持捕获二进制 raw_state")
+    params = dict(getattr(effect, "params", None) or {})
+    raw_path = str(params.pop("path", "") or "").strip()
+    state_path = str(params.pop("state_path", "") or "").strip()
+    if not raw_path:
+        raise ValueError("vst3 效果缺少 path")
+    resolved = _resolve_vst3_binary(raw_path)
+
+    def _capture():
+        import pedalboard
+
+        try:
+            plugin = pedalboard.load_plugin(resolved)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"vst3 加载失败：{resolved}（{exc}）") from exc
+        if getattr(plugin, "is_instrument", False):
+            raise ValueError(f"该插件为乐器插件（is_instrument=True）：{resolved}")
+        if state_path:
+            sp = Path(state_path)
+            if not sp.is_file():
+                raise ValueError(f"vst3 状态文件不存在：{state_path}")
+            _apply_vst3_state_file(plugin, sp)
+        for key, value in params.items():
+            _set_vst3_param(plugin, key, value)
+        raw = getattr(plugin, "raw_state", None)
+        if not isinstance(raw, (bytes, bytearray)) or not raw:
+            raise ValueError(f"该插件未返回有效的 raw_state：{resolved}")
+        snap: dict = {}
+        for k in (getattr(plugin, "parameters", None) or {}):
+            val = _json_safe_scalar(getattr(plugin, k, None))
+            if val is not None:
+                snap[str(k)] = val
+        return bytes(raw), snap
+
+    return _run_on_vst3_thread(_capture)
 
 
 def apply_effect_chain(

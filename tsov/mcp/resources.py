@@ -17,6 +17,8 @@ _PROJ_PREFIX = "tsov://projects/"
 EFFECTS_KINDS_URI = "tsov://effects/kinds"
 _EFFECT_SRC_PREFIX = "tsov://effects/source/"
 KNOWLEDGE_PACKS_URI = "tsov://knowledge/packs"
+PRESET_CARDS_URI = "tsov://presets/cards"
+_PRESET_CARD_PREFIX = "tsov://presets/cards/"
 
 
 class ResourceHub:
@@ -46,6 +48,12 @@ class ResourceHub:
                 uri=KNOWLEDGE_PACKS_URI,
                 mime_type="application/json",
                 description="本地可用风格簇知识卡包索引与分段读取口径（read_text match/offset/limit）",
+            ),
+            types.Resource(
+                name="preset-cards",
+                uri=PRESET_CARDS_URI,
+                mime_type="application/json",
+                description="用户级 VST 预设卡索引（~/.tsov/presets/，乐器+效果器双载体）",
             ),
         ]
 
@@ -81,6 +89,12 @@ class ResourceHub:
                 mime_type="application/json",
                 description="按需自省 VST3 效果插件的真实参数名、物理单位与范围",
             ),
+            types.ResourceTemplate(
+                name="preset-card-detail",
+                uri_template=_PRESET_CARD_PREFIX + "{card_id}",
+                mime_type="application/json",
+                description="读取单张用户 VST 预设卡完整元数据与 param_diff",
+            ),
         ]
 
     # ---- 读取 ----
@@ -100,6 +114,24 @@ class ResourceHub:
                     "再 match=关键词 定位行号，再用 offset=行号, limit=40 读卡段。"
                 ),
             })
+        if uri == PRESET_CARDS_URI:
+            from ..preset_cards import PresetCardError, PresetCardLibrary
+
+            try:
+                plib = PresetCardLibrary()
+                cards = [c.summary_dict() for c in plib.list_cards(limit=200)]
+            except PresetCardError as exc:
+                raise McpError(str(exc)) from exc
+            return self._text(uri, {"count": len(cards), "root": str(plib.root), "cards": cards})
+        if uri.startswith(_PRESET_CARD_PREFIX):
+            from ..preset_cards import PresetCardError, PresetCardLibrary
+
+            cid = unquote(uri[len(_PRESET_CARD_PREFIX):]).strip()
+            try:
+                card = PresetCardLibrary().get(cid)
+            except PresetCardError as exc:
+                raise McpError(str(exc)) from exc
+            return self._text(uri, card.to_dict())
         if uri == EFFECTS_KINDS_URI:
             from ..host.effect import effect_kinds, param_defaults, param_spec
 

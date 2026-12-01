@@ -231,6 +231,8 @@ def _apply_set_effect_params(score: Score, track, c: EditCommand) -> str | None:
 
     eff = effects[idx]
     merged = {**dict(eff.params or {}), **params}
+    if "state_path" in params and not str(params.get("state_path") or "").strip():
+        merged.pop("state_path", None)
     problems = validate_effect(Effect(type=eff.type, params=merged))
     if problems:
         return "；".join(problems)

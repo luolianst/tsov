@@ -129,10 +129,17 @@ def summarize_args(tool: str, args: dict | None) -> str:
             tgt = a.get("target") or "track"
             who = f"轨 {a.get('track', 0)}" if tgt == "track" else (f"总线 {a.get('ref')}" if tgt == "bus" else "master")
             act = a.get("action") or "?"
-            what = a.get("preset") or a.get("type") or _short(a.get("source_id"), 20) or f"槽 {a.get('index', '?')}"
+            what = (
+                a.get("card_id")
+                or a.get("preset")
+                or a.get("name")
+                or a.get("type")
+                or _short(a.get("source_id"), 20)
+                or f"槽 {a.get('index', '?')}"
+            )
             return f"{who} · {act} · {what}"
         if tool == "inspect_fx":
-            return _short(a.get("source_id") or a.get("kind") or a.get("project") or "效果概览", 32)
+            return _short(a.get("card_id") or a.get("source_id") or a.get("kind") or a.get("project") or ("预设卡" if a.get("cards") else "效果概览"), 32)
         if tool == "apply_pattern":
             bits = [_short(a.get("pattern"), 30)]
             if a.get("start_bar") is not None:

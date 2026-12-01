@@ -262,10 +262,17 @@ def build_server(store: ProjectStore) -> Server:
                 if "path" not in _KEEP_PROPS.get(name, ()):
                     hargs.pop("path", None)
                 handler_msg = spec.handler(hargs)
-                if name == "open_instrument_editor":
-                    # 动作型工具：副作用在 worker 侧，不产谱、不判「新旧谱一致」失败
-                    text = _dump({"project": proj_name, "tool": name, "ok": True,
-                                  "action": "editor", "message": "插件编辑器已打开（无谱面改动）"})
+                if name == "open_instrument_editor" or (
+                    name == "fx" and str(args.get("action") or "").strip().lower() == "save_card"
+                ):
+                    # 动作型工具（写外部用户目录或开弹窗，不产谱、不判「新旧谱一致」失败）
+                    text = _dump({
+                        "project": proj_name,
+                        "tool": name,
+                        "ok": True,
+                        "action": str(args.get("action") or "editor"),
+                        "message": handler_msg or "插件编辑器已打开（无谱面改动）",
+                    })
                     return text + ("\n\n" + note if note else "")
                 outp = work_out if work_out.is_file() else work_in
                 if not outp.is_file():

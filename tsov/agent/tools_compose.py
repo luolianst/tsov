@@ -624,19 +624,93 @@ def tool_apply_effect(args: dict) -> str:
 
 
 def tool_fx(args: dict) -> str:
-    """聚合效果链管理入口（add / set_params / remove / preset），经命令层落定并按需注入参数上下文。"""
+    """聚合效果链管理入口（add / set_params / remove / preset / apply_card / save_card），经命令层落定并按需注入参数上下文。"""
     from ..host.command import EditBatch
     from ..host.effect import inspect_effect_params
+    from ..host.preset_apply import build_apply_card_batch, save_card_from_score
 
     action = str(args.get("action") or "").strip().lower()
-    if action not in ("add", "set_params", "remove", "preset"):
-        raise ValueError(f"fx action 非法：{action!r}（支持 add / set_params / remove / preset）")
+    if action not in ("add", "set_params", "remove", "preset", "apply_card", "save_card"):
+        raise ValueError(
+            f"fx action 非法：{action!r}（支持 add / set_params / remove / preset / apply_card / save_card）"
+        )
     if action == "preset":
         if not args.get("preset"):
             raise ValueError("fx action='preset' 需要 preset（效果预设名）")
         return tool_apply_effect(args)
 
     score = _load(args["score_path"])
+    if action == "apply_card":
+        card_id = str(args.get("card_id") or "").strip()
+        if not card_id:
+            raise ValueError("fx action='apply_card' 需要 card_id（可用 inspect_fx(cards=True) 查看）")
+        target = str(args.get("target") or "track").strip() or "track"
+        ti = None
+        if target == "track" or args.get("track") is not None:
+            if args.get("track") is None:
+                raise ValueError("track 必填（轨索引或轨名）；挂 master/总线请给 target=master / target=bus + ref")
+            ti = _resolve_track(score, args.get("track"))
+        idx_arg = int(args["index"]) if args.get("index") is not None else None
+        batch, card, is_append = build_apply_card_batch(
+            score,
+            card_id,
+            target=target,
+            track=ti,
+            ref=args.get("ref"),
+            index=idx_arg,
+            source_id=(str(args["source_id"]).strip() if args.get("source_id") else None),
+            replace=bool(args.get("replace", False)),
+        )
+        new_score, result = batch.apply(score)
+        if not result.ok:
+            raise ValueError("；".join(result.errors))
+        out = _save(new_score, _out_path(args, args["score_path"]))
+        if card.role == "instrument":
+            tr = new_score.tracks[ti]
+            return (
+                f"track[{ti}] {tr.name} 已应用乐器预设卡 [{card.card_id}] {card.name}"
+                f"（program={tr.instrument.program}，参数={len(tr.instrument.params or {})}）｜ 写回：{out}"
+            )
+        _, _, _, effects_after, label = _resolve_fx_target(new_score, {**args, "target": target})
+        slot = (len(effects_after) - 1) if is_append else int(idx_arg)
+        eff = effects_after[slot]
+        info_txt = _format_fx_params_text(inspect_effect_params(eff, limit=25))
+        return (
+            f"{label} 效果槽 [{slot}] 已应用预设卡 [{card.card_id}] {card.name}（{eff.type}）｜ 写回：{out}\n"
+            + info_txt
+        )
+
+    if action == "save_card":
+        role = str(args.get("role") or "effect").strip().lower()
+        target = str(args.get("target") or "track").strip() or "track"
+        ti = None
+        if role == "instrument" or target == "track":
+            if args.get("track") is None:
+                raise ValueError("save_card 需要 track（目标轨索引或轨名）")
+            ti = _resolve_track(score, args.get("track"))
+        idx_arg = int(args["index"]) if args.get("index") is not None else None
+        raw_tags = args.get("tags")
+        tags = [str(x).strip() for x in raw_tags] if isinstance(raw_tags, list) else None
+        card = save_card_from_score(
+            score,
+            role=role,
+            target=target,
+            track=ti,
+            ref=args.get("ref"),
+            index=idx_arg,
+            name=str(args.get("name") or ""),
+            card_id=str(args.get("card_id") or ""),
+            tags=tags,
+            notes=str(args.get("notes") or ""),
+            capture_state=bool(args.get("capture_state", True)),
+        )
+        bp = card.base_preset or {}
+        carrier = f"{bp.get('kind', 'none')}+{len(card.param_diff)}参" if bp else f"{len(card.param_diff)}参"
+        return (
+            f"已保存预设卡 [{card.card_id}] {card.name}（role={card.role}，"
+            f"plugin={card.plugin_name or card.effect_type}，载体={carrier}）"
+        )
+
     target, ti, ref, effects_before, label = _resolve_fx_target(score, args)
     batch = EditBatch(label=f"fx_{action}")
 
@@ -712,9 +786,10 @@ def tool_fx(args: dict) -> str:
 
 
 def tool_inspect_fx(args: dict) -> str:
-    """只读按需查效果器：工程效果链、指定槽位参数、内置效果范围或指定 VST3 source_id 参数。"""
+    """只读按需查效果器与预设卡：工程效果链、指定槽位参数、内置效果范围、VST3 source_id 参数或用户预设卡库。"""
     from ..core.score import Effect
     from ..host.effect import effect_kinds, inspect_effect_params, resolve_vst3_binary
+    from ..preset_cards import PresetCardLibrary
     from ..presets import load_library
     from ..sources import load_library as load_source_library
 
@@ -723,6 +798,27 @@ def tool_inspect_fx(args: dict) -> str:
         limit = max(1, min(int(args.get("limit") or 30), 100))
     except (TypeError, ValueError) as exc:
         raise ValueError(f"limit 非法：{args.get('limit')!r}") from exc
+
+    if args.get("card_id"):
+        card = PresetCardLibrary().get(str(args["card_id"]).strip())
+        return json.dumps(card.to_dict(), ensure_ascii=False, indent=2)
+
+    if args.get("cards"):
+        plib = PresetCardLibrary()
+        role_filter = str(args.get("role") or "").strip() or None
+        pcid = str(args.get("source_id") or "").strip() or None
+        cards = plib.list_cards(query=query, role=role_filter, plugin_cid=pcid, limit=limit)
+        if not cards:
+            return f"用户预设卡库（{plib.root}）暂无匹配卡片（query={query!r} role={role_filter!r}）。"
+        rows = [f"用户预设卡库（{plib.root}，匹配 {len(cards)} 张）："]
+        for c in cards:
+            bp = c.base_preset or {}
+            carrier = f"blob:{bp.get('kind')}" if bp else f"{len(c.param_diff)}参"
+            rows.append(
+                f"  · [{c.card_id}] {c.name} ｜ role={c.role} ｜ {c.plugin_name or c.effect_type} ｜ {carrier}"
+                + (f" ｜ tags={','.join(c.tags)}" if c.tags else "")
+            )
+        return "\n".join(rows)
 
     if args.get("source_id"):
         sid = str(args["source_id"]).strip()
@@ -1393,26 +1489,33 @@ def register_compose_tools(registry: ToolRegistry) -> None:
 
     registry.register(ToolSpec(
         name="fx",
-        description=("管理效果链（add/set_params/remove/preset）：支持内置效果与 VST3 source_id；"
-                     "add 成功时自动返回该效果器的真实可调参数表与范围（按需注入）"),
+        description=("管理效果链与预设卡（add/set_params/remove/preset/apply_card/save_card）："
+                     "支持内置效果、VST3 source_id 与双载体预设卡；add/apply_card 返回按需参数上下文"),
         parameters={"type": "object", "properties": {
             "score_path": {"type": "string"},
-            "action": {"type": "string", "enum": ["add", "set_params", "remove", "preset"]},
+            "action": {"type": "string", "enum": ["add", "set_params", "remove", "preset", "apply_card", "save_card"]},
             "target": {"type": "string", "enum": ["track", "bus", "master"], "description": "目标层（缺省 track）"},
             "track": {"description": "轨索引或轨名（target=track 时必填）"},
             "ref": {"type": "string", "description": "总线名（target=bus 时必填）"},
             "type": {"type": "string", "description": "add 用：内置效果名（reverb/brickwall 等）或 vst3"},
-            "source_id": {"type": "string", "description": "add 用：VST3 效果插件 source_id（来自 list_sources role=effect）"},
-            "index": {"type": "integer", "description": "set_params / remove 用：效果槽下标"},
+            "source_id": {"type": "string", "description": "add / apply_card 用：VST3 source_id"},
+            "index": {"type": "integer", "description": "set_params / remove / save_card / apply_card 覆盖用：效果槽下标"},
             "params": {"type": "object", "description": "add 可选初始参数 / set_params 必填部分更新字典"},
-            "preset": {"type": "string", "description": "preset 用：效果预设名"},
+            "preset": {"type": "string", "description": "preset 用：内置效果预设名"},
+            "card_id": {"type": "string", "description": "apply_card / save_card 用：用户预设卡 ID"},
+            "role": {"type": "string", "enum": ["effect", "instrument"], "description": "save_card 用：效果卡或乐器卡"},
+            "name": {"type": "string", "description": "save_card 用：预设卡名称"},
+            "tags": {"type": "array", "items": {"type": "string"}, "description": "save_card 可选标签"},
+            "notes": {"type": "string", "description": "save_card 可选备注"},
+            "capture_state": {"type": "boolean", "description": "save_card 是否捕获二进制状态（默认 true）"},
+            "replace": {"type": "boolean", "description": "apply_card 乐器卡不匹配时是否切源替换（默认 false）"},
             "output": {"type": "string"},
         }, "required": ["score_path", "action"]},
         handler=tool_fx))
 
     registry.register(ToolSpec(
         name="inspect_fx",
-        description=("只读按需查询效果链与参数：查内置效果种类、工程效果链槽位、或检索 VST3 source_id 真实参数表"),
+        description=("只读按需查询效果链、参数与用户预设卡（cards=true / card_id=...)"),
         parameters={"type": "object", "properties": {
             "project": {"type": "string", "description": "可选：工程名（MCP 场景）"},
             "score_path": {"type": "string", "description": "可选：score json 路径"},
@@ -1422,8 +1525,11 @@ def register_compose_tools(registry: ToolRegistry) -> None:
             "index": {"type": "integer", "description": "可选：效果槽下标"},
             "kind": {"type": "string", "description": "可选：内置效果类型名"},
             "source_id": {"type": "string", "description": "可选：VST3 效果器 source_id"},
-            "query": {"type": "string", "description": "可选：参数名关键字筛选"},
-            "limit": {"type": "integer", "description": "可选：返回参数上限（默认 30）"},
+            "cards": {"type": "boolean", "description": "可选：true 列出用户库匹配的预设卡"},
+            "card_id": {"type": "string", "description": "可选：查看指定预设卡完整 JSON"},
+            "role": {"type": "string", "enum": ["effect", "instrument"], "description": "可选：按 role 过滤预设卡"},
+            "query": {"type": "string", "description": "可选：参数名或预设卡关键字筛选"},
+            "limit": {"type": "integer", "description": "可选：返回数量上限（默认 30）"},
         }},
         handler=tool_inspect_fx))
 
