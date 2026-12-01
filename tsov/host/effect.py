@@ -17,7 +17,11 @@
 from __future__ import annotations
 
 import abc
+import json
+import os
 import queue
+import subprocess
+import sys
 import threading
 
 import numpy as np
@@ -28,6 +32,10 @@ from .params import effect_param_ranges
 _VST3_LOCK = threading.Lock()
 _VST3_QUEUE: queue.Queue | None = None
 _VST3_THREAD_ID: int | None = None
+
+_PROBE_MARKER = "__TSOV_FX_META__:"
+_VST3_FX_META_CACHE: dict[tuple[str, int, int], dict] = {}
+_VST3_FX_CACHE_LOCK = threading.Lock()
 
 
 def _ensure_vst3_thread() -> queue.Queue:
@@ -178,12 +186,11 @@ def resolve_vst3_binary(path: str | Path) -> str:
     return _resolve_vst3_binary(path)
 
 
-def _coerce_vst3_param_value(prm, key: str, value):
-    """按 pedalboard AudioProcessorParameter 类型转换并校验参数值。"""
+def _coerce_vst3_param_spec(ptype_name: str, rng, valid, key: str, value):
+    """按参数类型与元数据范围转换并校验单个 VST3 效果器参数值。"""
     import math
 
-    ptype = getattr(prm, "type", float)
-    if ptype is bool:
+    if ptype_name == "bool":
         if isinstance(value, bool):
             return value
         if isinstance(value, (int, float)) and value in (0, 1):
@@ -195,11 +202,11 @@ def _coerce_vst3_param_value(prm, key: str, value):
             if s in ("false", "0", "off", "no"):
                 return False
         raise ValueError(f"vst3 参数 {key!r} 需要布尔值（true/false），收到 {value!r}")
-    if ptype is str:
+    if ptype_name == "str":
         sval = str(value)
-        valid = list(getattr(prm, "valid_values", None) or [])
-        if valid and sval not in valid:
-            raise ValueError(f"vst3 参数 {key!r} 取值非法 {sval!r}（可选：{', '.join(map(str, valid[:12]))}）")
+        valid_list = list(valid or [])
+        if valid_list and sval not in valid_list:
+            raise ValueError(f"vst3 参数 {key!r} 取值非法 {sval!r}（可选：{', '.join(map(str, valid_list[:12]))}）")
         return sval
     try:
         fv = float(value)
@@ -207,7 +214,6 @@ def _coerce_vst3_param_value(prm, key: str, value):
         raise ValueError(f"vst3 参数 {key!r} 需要数值，收到 {value!r}") from exc
     if not math.isfinite(fv):
         raise ValueError(f"vst3 参数 {key!r} 数值非法：{value!r}")
-    rng = getattr(prm, "range", None)
     if isinstance(rng, (tuple, list)) and len(rng) >= 2 and rng[0] is not None and rng[1] is not None:
         try:
             lo, hi = float(rng[0]), float(rng[1])
@@ -218,6 +224,19 @@ def _coerce_vst3_param_value(prm, key: str, value):
             if "超出范围" in str(exc):
                 raise
     return fv
+
+
+def _coerce_vst3_param_value(prm, key: str, value):
+    """按 pedalboard AudioProcessorParameter 类型转换并校验参数值。"""
+    ptype = getattr(prm, "type", float)
+    ptype_name = getattr(ptype, "__name__", str(ptype))
+    return _coerce_vst3_param_spec(
+        ptype_name,
+        getattr(prm, "range", None),
+        getattr(prm, "valid_values", None),
+        key,
+        value,
+    )
 
 
 def _set_vst3_param(plugin, key: str, value) -> None:
@@ -247,6 +266,129 @@ def _set_vst3_param(plugin, key: str, value) -> None:
     raise ValueError(f"vst3 未知参数：{key!r}{hint}")
 
 
+def _json_safe_scalar(val):
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return val
+    return str(val)
+
+
+def _extract_vst3_meta(plugin, resolved: str) -> dict:
+    is_inst = bool(getattr(plugin, "is_instrument", False))
+    all_items: list[dict] = []
+    if not is_inst:
+        for k, prm in (getattr(plugin, "parameters", None) or {}).items():
+            label = str(getattr(prm, "label", "") or "")
+            ptype = getattr(prm, "type", float)
+            ptype_name = getattr(ptype, "__name__", str(ptype))
+            cur_val = _json_safe_scalar(getattr(plugin, k, None))
+            entry: dict = {
+                "name": str(k),
+                "label": label,
+                "type": ptype_name,
+                "default_value": cur_val,
+            }
+            units = getattr(prm, "units", None)
+            if units:
+                entry["units"] = str(units)
+            rng = getattr(prm, "range", None)
+            if isinstance(rng, (tuple, list)) and len(rng) >= 2 and rng[0] is not None and rng[1] is not None:
+                entry["range"] = [_json_safe_scalar(rng[0]), _json_safe_scalar(rng[1])]
+            valid = list(getattr(prm, "valid_values", None) or [])
+            if valid and (ptype_name in ("bool", "str") or len(valid) <= 12):
+                entry["valid_values"] = [_json_safe_scalar(x) for x in valid]
+            all_items.append(entry)
+    return {
+        "kind": "vst3",
+        "plugin_name": str(getattr(plugin, "name", "") or resolved),
+        "is_instrument": is_inst,
+        "path": resolved,
+        "params": all_items,
+    }
+
+
+def _cli_probe_vst3(resolved: str) -> None:
+    """子进程入口：隔离探测单个 VST3 效果器元数据，崩溃不影响父进程。"""
+    import pedalboard
+
+    try:
+        plugin = pedalboard.load_plugin(resolved)
+        meta = _extract_vst3_meta(plugin, resolved)
+        payload = {"ok": True, "meta": meta}
+    except Exception as exc:  # noqa: BLE001
+        payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    print(_PROBE_MARKER + json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def _probe_vst3_effect_meta_inproc(resolved: str) -> dict:
+    def _probe() -> dict:
+        import pedalboard
+
+        try:
+            plugin = pedalboard.load_plugin(resolved)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"vst3 加载失败：{resolved}（{exc}）") from exc
+        return _extract_vst3_meta(plugin, resolved)
+
+    return _run_on_vst3_thread(_probe)
+
+
+def _probe_vst3_effect_meta_subprocess(resolved: str, *, timeout: float = 45.0) -> dict:
+    code = "import sys; from tsov.host.effect import _cli_probe_vst3; _cli_probe_vst3(sys.argv[1])"
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", code, resolved],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"vst3 效果自省超时（>{timeout:.0f}s）：{resolved}") from exc
+    if proc.returncode != 0:
+        rc = proc.returncode & 0xFFFFFFFF
+        raise ValueError(f"vst3 效果自省崩溃（子进程已隔离，exit={rc:#x}）：{resolved}")
+    for line in reversed((proc.stdout or "").splitlines()):
+        if line.startswith(_PROBE_MARKER):
+            try:
+                msg = json.loads(line[len(_PROBE_MARKER):])
+            except ValueError as exc:
+                raise ValueError(f"vst3 效果自省输出解析失败：{resolved}") from exc
+            if not msg.get("ok"):
+                raise ValueError(f"vst3 加载失败：{resolved}（{msg.get('error') or '未知错误'}）")
+            return dict(msg["meta"])
+    raise ValueError(f"vst3 效果自省无有效输出：{resolved}")
+
+
+def _get_vst3_effect_meta(raw_path: str) -> dict:
+    """获取 VST3 效果器元数据：真实插件走子进程隔离 + 文件指纹缓存，防原生崩溃拖垮 MCP。"""
+    import pedalboard
+
+    resolved = _resolve_vst3_binary(raw_path)
+    if not resolved or not os.path.isfile(resolved):
+        raise ValueError(f"vst3 路径不存在：{raw_path}")
+
+    load_fn = getattr(pedalboard, "load_plugin", None)
+    inproc = (
+        os.environ.get("TSOV_FX_INPROC") == "1"
+        or not str(getattr(load_fn, "__module__", "")).startswith("pedalboard")
+    )
+    if inproc:
+        return _probe_vst3_effect_meta_inproc(resolved)
+
+    st = os.stat(resolved)
+    cache_key = (resolved, int(st.st_mtime_ns), int(st.st_size))
+    with _VST3_FX_CACHE_LOCK:
+        cached = _VST3_FX_META_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    meta = _probe_vst3_effect_meta_subprocess(resolved)
+    with _VST3_FX_CACHE_LOCK:
+        _VST3_FX_META_CACHE[cache_key] = meta
+    return meta
+
+
 def validate_effect(effect: Effect) -> list[str]:
     """校验单个效果：返回问题列表（空 = 通过）。供预设入库与命令层检查用。
 
@@ -260,39 +402,33 @@ def validate_effect(effect: Effect) -> list[str]:
         if not raw_path:
             problems.append("vst3 需要 path（或通过 source_id 挂载）")
             return problems
-        import os
-
-        path = _resolve_vst3_binary(raw_path)
-        if not os.path.isfile(path):
-            problems.append(f"vst3 路径不存在：{raw_path}")
+        try:
+            meta = _get_vst3_effect_meta(raw_path)
+        except ValueError as exc:
+            problems.append(str(exc))
             return problems
-        def _check() -> list[str]:
-            import pedalboard
-
-            errs: list[str] = []
+        if meta.get("is_instrument"):
+            problems.append(f"vst3 效果需要效果插件（不能挂载乐器插件 is_instrument=True）：{raw_path}")
+            return problems
+        params_map = {p["name"]: p for p in meta.get("params") or []}
+        for k, v in raw_params.items():
+            if k not in params_map:
+                cands = [pk for pk in params_map if k.lower() in pk.lower()][:6]
+                hint = f"（相近：{', '.join(cands)}）" if cands else ""
+                problems.append(f"vst3 未知参数键 {k!r}{hint}")
+                continue
+            prm = params_map[k]
             try:
-                plugin = pedalboard.load_plugin(path)
-            except Exception as exc:  # noqa: BLE001 —— 加载失败必须上报，不静默
-                errs.append(f"vst3 加载失败：{path}（{exc}）")
-                return errs
-            if getattr(plugin, "is_instrument", False):
-                errs.append(f"vst3 效果需要效果插件（不能挂载乐器插件 is_instrument=True）：{raw_path}")
-                return errs
-            params_map = getattr(plugin, "parameters", None) or {}
-            for k, v in raw_params.items():
-                if k not in params_map and not hasattr(plugin, k):
-                    cands = [pk for pk in params_map if k.lower() in pk.lower()][:6]
-                    hint = f"（相近：{', '.join(cands)}）" if cands else ""
-                    errs.append(f"vst3 未知参数键 {k!r}{hint}")
-                    continue
-                if k in params_map:
-                    try:
-                        _coerce_vst3_param_value(params_map[k], k, v)
-                    except ValueError as exc:
-                        errs.append(str(exc))
-            return errs
-
-        return _run_on_vst3_thread(_check)
+                _coerce_vst3_param_spec(
+                    str(prm.get("type") or "float"),
+                    prm.get("range"),
+                    prm.get("valid_values"),
+                    k,
+                    v,
+                )
+            except ValueError as exc:
+                problems.append(str(exc))
+        return problems
     if kind not in _PARAM_RANGES:
         problems.append(f"未知效果类型：{kind!r}")
         return problems
@@ -309,52 +445,40 @@ def inspect_effect_params(effect: Effect, *, query: str = "", limit: int = 30) -
     cap = max(1, min(int(limit or 30), 100))
 
     if kind == "vst3":
-        import pedalboard
-
         raw_params = dict(getattr(effect, "params", None) or {})
         raw_path = str(raw_params.pop("path", "") or "").strip()
         if not raw_path:
             raise ValueError("vst3 效果缺少 path")
-        resolved = _resolve_vst3_binary(raw_path)
-        def _inspect() -> dict:
-            import pedalboard
-
-            plugin = pedalboard.load_plugin(resolved)
-            if getattr(plugin, "is_instrument", False):
-                raise ValueError(f"该插件为乐器插件（is_instrument=True），非效果器：{raw_path}")
-            all_items: list[dict] = []
-            for k, prm in (getattr(plugin, "parameters", None) or {}).items():
-                label = str(getattr(prm, "label", "") or "")
-                if q and q not in k.lower() and q not in label.lower():
-                    continue
-                ptype = getattr(prm, "type", float)
-                cur_val = raw_params.get(k, getattr(plugin, k, None))
-                entry: dict = {
-                    "name": k,
-                    "label": label,
-                    "type": getattr(ptype, "__name__", str(ptype)),
-                    "value": cur_val,
-                }
-                units = getattr(prm, "units", None)
-                if units:
-                    entry["units"] = str(units)
-                rng = getattr(prm, "range", None)
-                if isinstance(rng, (tuple, list)) and len(rng) >= 2 and rng[0] is not None and rng[1] is not None:
-                    entry["range"] = [rng[0], rng[1]]
-                valid = list(getattr(prm, "valid_values", None) or [])
-                if valid and (ptype in (bool, str) or len(valid) <= 12):
-                    entry["valid_values"] = valid
-                all_items.append(entry)
-            return {
-                "kind": "vst3",
-                "plugin_name": str(getattr(plugin, "name", "") or raw_path),
-                "path": resolved,
-                "total": len(all_items),
-                "returned": min(len(all_items), cap),
-                "params": all_items[:cap],
+        meta = _get_vst3_effect_meta(raw_path)
+        if meta.get("is_instrument"):
+            raise ValueError(f"该插件为乐器插件（is_instrument=True），非效果器：{raw_path}")
+        all_items: list[dict] = []
+        for p in meta.get("params") or []:
+            k = str(p.get("name") or "")
+            label = str(p.get("label") or "")
+            if q and q not in k.lower() and q not in label.lower():
+                continue
+            entry: dict = {
+                "name": k,
+                "label": label,
+                "type": p.get("type", "float"),
+                "value": raw_params.get(k, p.get("default_value")),
             }
-
-        return _run_on_vst3_thread(_inspect)
+            if p.get("units"):
+                entry["units"] = p["units"]
+            if p.get("range") is not None:
+                entry["range"] = list(p["range"])
+            if p.get("valid_values") is not None:
+                entry["valid_values"] = list(p["valid_values"])
+            all_items.append(entry)
+        return {
+            "kind": "vst3",
+            "plugin_name": str(meta.get("plugin_name") or raw_path),
+            "path": str(meta.get("path") or _resolve_vst3_binary(raw_path)),
+            "total": len(all_items),
+            "returned": min(len(all_items), cap),
+            "params": all_items[:cap],
+        }
 
     if kind not in _PARAM_RANGES:
         raise ValueError(f"未知效果类型：{kind!r}（可用：{', '.join(effect_kinds())}）")

@@ -211,13 +211,21 @@ _PART_OPS = {
 }
 
 
+_BUS_MASTER_FX_OPS = {"add_effect", "remove_effect", "set_effect_params"}
+
+
 def _apply_one(score: Score, c: EditCommand) -> str | None:
     """执行单命令 → 错误文本（None=成功）。"""
     score_handler = _SCORE_OPS.get(c.op)
     if score_handler is not None:
         return score_handler(score, c)
 
-    if not (0 <= c.track < len(score.tracks)):
+    if c.op in _BUS_MASTER_FX_OPS and isinstance(c.value, dict):
+        fx_target = str(c.value.get("target") or "track").strip()
+        if fx_target != "track":
+            return _TRACK_SCORE_OPS[c.op](score, None, c)
+
+    if c.track is None or isinstance(c.track, bool) or not isinstance(c.track, int) or not (0 <= c.track < len(score.tracks)):
         return f"{c.op} 越界：track {c.track}（共 {len(score.tracks)} 轨）"
     track = score.tracks[c.track]
 

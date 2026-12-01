@@ -16,6 +16,7 @@ PROJECTS_URI = "tsov://projects"
 _PROJ_PREFIX = "tsov://projects/"
 EFFECTS_KINDS_URI = "tsov://effects/kinds"
 _EFFECT_SRC_PREFIX = "tsov://effects/source/"
+KNOWLEDGE_PACKS_URI = "tsov://knowledge/packs"
 
 
 class ResourceHub:
@@ -39,6 +40,12 @@ class ResourceHub:
                 uri=EFFECTS_KINDS_URI,
                 mime_type="application/json",
                 description="内置效果器种类、参数范围与默认值清单（含 vst3 挂载说明）",
+            ),
+            types.Resource(
+                name="knowledge-packs",
+                uri=KNOWLEDGE_PACKS_URI,
+                mime_type="application/json",
+                description="本地可用风格簇知识卡包索引与分段读取口径（read_text match/offset/limit）",
             ),
         ]
 
@@ -81,6 +88,18 @@ class ResourceHub:
     def read(self, uri: str) -> types.ReadResourceResult:
         if uri == PROJECTS_URI:
             return self._text(uri, self.store.list_projects())
+        if uri == KNOWLEDGE_PACKS_URI:
+            from .prompts import collect_knowledge_packs
+
+            packs = collect_knowledge_packs(repo_root=self.store.repo_root)
+            return self._text(uri, {
+                "count": len(packs),
+                "packs": packs,
+                "read_protocol": (
+                    "卡包普遍 >400KB（禁不带参数整读）：先 read_text(path=..., offset=1, limit=200) 看目录，"
+                    "再 match=关键词 定位行号，再用 offset=行号, limit=40 读卡段。"
+                ),
+            })
         if uri == EFFECTS_KINDS_URI:
             from ..host.effect import effect_kinds, param_defaults, param_spec
 

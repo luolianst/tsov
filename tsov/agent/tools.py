@@ -157,10 +157,10 @@ def tool_set_tempo(args: dict) -> str:
 
 
 def tool_render_wav(args: dict) -> str:
-    """宿主离线渲染：Score JSON → WAV（ADR-0013 HostEngine）。
+    """宿主离线渲染：Score JSON → 立体声 WAV（ADR-0013 HostEngine）。
 
     P62a（10-14）：渲染后静音体检——「有音符但无输出」的 VST3 轨以警告附在返回值里（推给用户处理）。
-    2026-12-01：回显最终混音峰值 dB，超 -1.0 dB 时警告；附带音域越界诊断（P98）。
+    2026-12-01：回显最终混音峰值 dB，超 -1.0 dB 时警告；附带音域越界诊断（P98）；默认立体声输出（P102）。
     """
     import math
     import numpy as np
@@ -179,7 +179,13 @@ def tool_render_wav(args: dict) -> str:
     stats: dict = {}
     session = engine.load_score(score_path)
     try:
-        audio = engine.render(session, out_wav=out_wav, cache=project_stem_store(score_path), stats=stats)
+        audio = engine.render(
+            session,
+            out_wav=out_wav,
+            stereo=True,
+            cache=project_stem_store(score_path),
+            stats=stats,
+        )
         warns = scan_silent_instruments(session.score, stats.get("stem_peaks") or {})
         range_warns = scan_range_warnings(session.score)
     finally:
@@ -187,7 +193,8 @@ def tool_render_wav(args: dict) -> str:
     arr = np.asarray(audio, dtype=np.float32) if audio is not None else np.zeros(0, dtype=np.float32)
     peak = float(np.max(np.abs(arr))) if arr.size else 0.0
     peak_db = (20.0 * math.log10(peak)) if peak > 1e-9 else -180.0
-    msg = f"已渲染：{out_wav}（{engine.samplerate}Hz，宿主 HostEngine/RF2 音源；峰值={peak:.3f} / {peak_db:.1f} dB）"
+    ch_label = "立体声" if (arr.ndim == 2 and arr.shape[1] == 2) else "单声道"
+    msg = f"已渲染：{out_wav}（{engine.samplerate}Hz/{ch_label}，宿主 HostEngine/RF2 音源；峰值={peak:.3f} / {peak_db:.1f} dB）"
     if peak_db > -1.0:
         msg += f"\n⚠ 混音峰值 {peak_db:.1f} dB 超过 -1.0 dB（有削波风险：建议挂载/检查 master-limiter 或下调轨音量）"
     all_warns = warns + range_warns
@@ -314,7 +321,7 @@ def build_default_registry(skills: SkillLibrary | None = None) -> ToolRegistry:
     registry.register(
         ToolSpec(
             name="render_wav",
-            description="宿主离线渲染：Score JSON → WAV（HostEngine，SF2 音源）",
+            description="宿主离线渲染：Score JSON → 立体声 WAV（HostEngine，保留声像与立体声效果）",
             parameters={
                 "type": "object",
                 "properties": {

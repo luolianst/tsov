@@ -294,7 +294,8 @@ def test_mcp_write_schema_name_addressing(monkeypatch):
                 by = {t.name: t for t in r.tools}
                 w = by["write_notes"].input_schema
                 assert "score_path" not in w["properties"] and "project" in w["properties"]
-                assert w["required"] == ["project", "notes"]
+                assert "notes" in w["properties"] and "compact" in w["properties"]
+                assert w["required"] == ["project"]
                 rt = by["rename_track"].input_schema
                 assert "new_name" in rt["properties"] and "name" not in rt["properties"]
                 assert rt["required"] == ["project", "track", "new_name"]
@@ -446,7 +447,7 @@ def test_mcp_png_resource(monkeypatch):
 
 
 def test_mcp_prompts(monkeypatch):
-    """prompts：内置技能目录可达；取正文；未知名报错。"""
+    """prompts：内置技能目录可达；*-knowledge 折叠不铺开；knowledge-packs + tsov://knowledge/packs 可用；未知名报错。"""
     ws = _ws()
     try:
         store = ProjectStore(ws)
@@ -456,6 +457,20 @@ def test_mcp_prompts(monkeypatch):
                 lp = await s.list_prompts()
                 names = {p.name for p in lp.prompts}
                 assert {"melody-edit", "from-scratch-compose", "transcription-diagnosis"} <= names
+                assert not any(n.endswith("-knowledge") for n in names)
+
+                rs = await s.list_resources()
+                assert any(str(r.uri) == "tsov://knowledge/packs" for r in rs.resources)
+                rk = json.loads((await s.read_resource("tsov://knowledge/packs")).contents[0].text)
+                assert isinstance(rk["packs"], list)
+                if rk["packs"]:
+                    assert "knowledge-packs" in names
+                    gp = await s.get_prompt("knowledge-packs")
+                    idx_text = gp.messages[0].content.text
+                    first_cluster = rk["packs"][0]["cluster"]
+                    assert first_cluster in idx_text and "400 KB" in idx_text
+                    gp_one = await s.get_prompt("knowledge-packs", arguments={"cluster": first_cluster})
+                    assert first_cluster in gp_one.messages[0].content.text
 
                 g = await s.get_prompt("melody-edit")
                 text = g.messages[0].content.text
@@ -470,6 +485,74 @@ def test_mcp_prompts(monkeypatch):
                 return True
 
         assert _run(case())
+    finally:
+        rmtree_force(ws)
+
+
+def test_mcp_knowledge_packs_folding():
+    """合成技能库：0 卡包不暴露 knowledge-packs；多卡包折叠为单入口 + cluster 参数 + >400KB 提示 + 旧名兼容。"""
+    from tsov.agent.skills import SkillLibrary
+    from tsov.mcp.prompts import get_prompt, list_prompts
+
+    ws = _ws()
+    try:
+        sdir = ws / "skills"
+        kdir = ws / "knowledge" / "geyun"
+        (kdir / "电子簇").mkdir(parents=True, exist_ok=True)
+        (kdir / "爵士簇").mkdir(parents=True, exist_ok=True)
+        sdir.mkdir(parents=True, exist_ok=True)
+
+        (sdir / "op-skill.md").write_text("---\nname: op-skill\ndescription: 操作技能\n---\n步骤一\n", encoding="utf-8")
+
+        # 0 个 *-knowledge：不出现 knowledge-packs
+        lib_empty = SkillLibrary(dirs=[sdir])
+        assert [p.name for p in list_prompts(lib=lib_empty)] == ["op-skill"]
+        try:
+            get_prompt("knowledge-packs", lib=lib_empty)
+            raise AssertionError("0 卡包时不应暴露 knowledge-packs")
+        except ValueError as exc:
+            assert "未知提示词" in str(exc)
+
+        # 2 个 *-knowledge + 其中一个 >400KB
+        (kdir / "电子簇" / "电子簇-知识卡包.md").write_text("x" * 420_000, encoding="utf-8")
+        (kdir / "爵士簇" / "爵士簇-知识卡包.md").write_text("small", encoding="utf-8")
+        (sdir / "电子簇-knowledge.md").write_text(
+            "---\nname: 电子簇-knowledge\ndescription: 电子簇 705 卡\n---\n\n"
+            "- `knowledge/geyun/电子簇/电子簇-知识卡包.md`\n",
+            encoding="utf-8",
+        )
+        (sdir / "爵士簇-knowledge.md").write_text(
+            "---\nname: 爵士簇-knowledge\ndescription: 爵士簇 1599 卡\n---\n\n"
+            "- `knowledge/geyun/爵士簇/爵士簇-知识卡包.md`\n"
+            "- 来源：Mark Levine《The Jazz Theory Book》\n",
+            encoding="utf-8",
+        )
+
+        lib = SkillLibrary(dirs=[sdir])
+        prompts = list_prompts(lib=lib)
+        assert [p.name for p in prompts] == ["op-skill", "knowledge-packs"]
+        kp_prompt = prompts[1]
+        assert kp_prompt.arguments and kp_prompt.arguments[0].name == "cluster"
+
+        # 缺省取全簇总索引
+        idx = get_prompt("knowledge-packs", lib=lib, repo_root=ws).messages[0].content.text
+        assert "电子簇" in idx and "爵士簇" in idx and "Mark Levine" in idx
+        assert "knowledge/geyun/电子簇/电子簇-知识卡包.md" in idx
+
+        # 指定 cluster（含去“簇”缩写）+ >400KB 分段读警告
+        one = get_prompt("knowledge-packs", {"cluster": "电子"}, lib=lib, repo_root=ws).messages[0].content.text
+        assert "电子簇" in one and "400 KB" in one and "offset=1, limit=200" in one
+
+        # 旧名直接读取向后兼容
+        legacy = get_prompt("爵士簇-knowledge", lib=lib, repo_root=ws).messages[0].content.text
+        assert "Mark Levine" in legacy
+
+        # 未知簇名报错
+        try:
+            get_prompt("knowledge-packs", {"cluster": "金属簇"}, lib=lib, repo_root=ws)
+            raise AssertionError("未知簇应报错")
+        except ValueError as exc:
+            assert "未知知识簇" in str(exc)
     finally:
         rmtree_force(ws)
 

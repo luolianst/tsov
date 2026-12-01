@@ -366,7 +366,8 @@ def build_server(store: ProjectStore) -> Server:
     async def on_get_prompt(ctx, params):  # noqa: ARG001
         from .prompts import get_prompt
 
-        return get_prompt(str(params.name))
+        args = dict(params.arguments) if params.arguments else None
+        return get_prompt(str(params.name), args)
 
     # ---- 组装 ----
 
@@ -376,7 +377,7 @@ def build_server(store: ProjectStore) -> Server:
         instructions=(
             "tsov（the shape of voice）MCP 服务：读写本机 tsov 工程的工具与资源。"
             "工程 = 仓库 output/ 下含 score.json 的目录。接口为 Experimental（契约："
-            "docs/MCP接口-契约-2026-10-12.md）。写操作默认关闭（--allow-write 开启）；"
+            "docs/tasks/v0.2/MCP接口-契约-2026-10-12.md）。写操作默认关闭（--allow-write 开启）；"
             "写工具以工程名（name）寻址，改动经命令层落定（快照窗口可 undo/redo）。"
         ),
         on_list_tools=on_list_tools,

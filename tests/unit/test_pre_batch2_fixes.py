@@ -219,7 +219,8 @@ def test_p98_abpl_range_warning_and_render_wav_peak_echo(tmp_path, monkeypatch):
         def load_score(self, _p):
             return SimpleNamespace(score=sc, close=lambda: None)
 
-        def render(self, _sess, out_wav=None, cache=None, stats=None):
+        def render(self, _sess, out_wav=None, stereo=False, cache=None, stats=None):
+            assert stereo is True
             if stats is not None:
                 stats["stem_peaks"] = {0: 0.25}
             return np.array([0.0, 0.95, -0.95], dtype=np.float32)  # ~ -0.45 dB > -1.0 dB
@@ -297,7 +298,7 @@ def test_vst3_fx_dual_channel_mcp_and_command(monkeypatch):
         proj_cmd = Project.create("ch-cmd", Score.from_dict(base.to_dict()), parent=out_root)
 
         # ---- 通道 1A：MCP 只读面（无 fx，有 inspect_fx + Resource） ----
-        ro_store = ProjectStore(ws, allow_write=False)
+        ro_store = ProjectStore(ws, allow_write=False, web_guard="off")
 
         async def case_ro():
             async with _mcp_client(ro_store) as s:
@@ -314,7 +315,7 @@ def test_vst3_fx_dual_channel_mcp_and_command(monkeypatch):
         asyncio.run(case_ro())
 
         # ---- 通道 1B：MCP 写面 fx(add → set_params) + 回执按需注入 ----
-        rw_store = ProjectStore(ws, allow_write=True)
+        rw_store = ProjectStore(ws, allow_write=True, web_guard="off")
 
         async def case_rw():
             async with _mcp_client(rw_store) as s:
@@ -380,3 +381,204 @@ def test_vst3_fx_dual_channel_mcp_and_command(monkeypatch):
         asyncio.run(case_undo_remove())
     finally:
         rmtree_force(ws)
+
+
+# ---------------------------------------------------------------------------
+# Stage 1 实测复盘修复（2026-12-01 晚）：子进程防爆 + compact 写谱 + source_id + 契约路径
+# ---------------------------------------------------------------------------
+
+
+def test_vst3_fx_probe_subprocess_isolation_and_cache(tmp_path, monkeypatch):
+    import tsov.host.effect as eff_mod
+
+    fake_vst = tmp_path / "CrashyFX.vst3"
+    fake_vst.write_bytes(b"vst3")
+    eff_mod._VST3_FX_META_CACHE.clear()
+
+    # 1) 模拟子进程原生崩溃 0xc0000409：宿主进程不崩，返回可读错误
+    monkeypatch.setattr(
+        eff_mod.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=0xC0000409, stdout="", stderr=""),
+    )
+    with pytest.raises(ValueError, match="子进程已隔离"):
+        inspect_effect_params(Effect(type="vst3", params={"path": str(fake_vst)}))
+    probs = validate_effect(Effect(type="vst3", params={"path": str(fake_vst)}))
+    assert probs and "子进程已隔离" in probs[0]
+
+    # 2) 正常输出（含前置噪声日志 + 标记 JSON）走缓存，二次查询与校验不再重起子进程
+    calls = {"n": 0}
+    meta = {
+        "kind": "vst3",
+        "plugin_name": "DemoFX",
+        "is_instrument": False,
+        "path": str(fake_vst),
+        "params": [
+            {"name": "drive", "label": "Drive", "type": "float", "default_value": 1.0, "range": [0.0, 10.0]},
+            {"name": "bypass", "label": "Bypass", "type": "bool", "default_value": False},
+        ],
+    }
+
+    def _ok_run(*_a, **_kw):
+        calls["n"] += 1
+        stdout = "Initializing LSRLib...\n" + eff_mod._PROBE_MARKER + json.dumps({"ok": True, "meta": meta}) + "\n"
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(eff_mod.subprocess, "run", _ok_run)
+    info1 = inspect_effect_params(Effect(type="vst3", params={"path": str(fake_vst)}))
+    info2 = inspect_effect_params(Effect(type="vst3", params={"path": str(fake_vst), "drive": 4.5}))
+    assert calls["n"] == 1
+    assert info1["plugin_name"] == "DemoFX"
+    assert info2["params"][0]["value"] == 4.5
+    assert validate_effect(Effect(type="vst3", params={"path": str(fake_vst), "drive": 4.5})) == []
+    bad = validate_effect(Effect(type="vst3", params={"path": str(fake_vst), "drive": 99.0}))
+    assert bad and "超出范围" in bad[0]
+    assert calls["n"] == 1
+
+
+def test_write_notes_compact_and_mcp_path(tmp_path):
+    sc = _base_score()
+    sp = tmp_path / "score.json"
+    sp.write_text(json.dumps(sc.to_dict(), ensure_ascii=False), encoding="utf-8")
+
+    msg = tool_write_notes({
+        "score_path": str(sp),
+        "output": str(sp),
+        "track": 0,
+        "compact": "1,1,1,36,104; 1,5,2,E4,64\n2,1,4,40",
+    })
+    assert "3 音" in msg
+    assert "自动归一化" in msg
+    loaded = Score.from_dict(json.loads(sp.read_text(encoding="utf-8")))
+    assert [n.pitch_midi for n in loaded.tracks[0].notes] == [36, 64, 40]
+    assert loaded.tracks[0].notes[0].velocity == pytest.approx(104 / 127.0, abs=0.002)
+    assert loaded.tracks[0].notes[2].velocity == pytest.approx(0.8, abs=0.002)
+
+    with pytest.raises(ValueError, match="不能为空"):
+        tool_write_notes({"score_path": str(sp), "track": 0})
+
+    # MCP 通道下验证 compact 不需要传 notes 数组也能过 schema 与命令层落定
+    ws = _ws()
+    try:
+        out_root = ws / "output"
+        out_root.mkdir(parents=True, exist_ok=True)
+        Project.create("compact-mcp", _base_score(), parent=out_root)
+        rw_store = ProjectStore(ws, allow_write=True, web_guard="off")
+
+        async def _run():
+            async with _mcp_client(rw_store) as s:
+                res = await s.call_tool("write_notes", {
+                    "project": "compact-mcp",
+                    "track": 0,
+                    "compact": "1,1,2,40,100;1,3,2,47,90",
+                })
+                assert not res.is_error, res.content[0].text
+                data = json.loads(res.content[0].text)
+                assert data["ok"] is True
+
+        asyncio.run(_run())
+        saved = Score.from_dict(json.loads((out_root / "compact-mcp" / "score.json").read_text("utf-8")))
+        assert [n.pitch_midi for n in saved.tracks[0].notes] == [40, 47]
+    finally:
+        rmtree_force(ws)
+
+
+def test_list_instrument_params_accepts_source_id(tmp_path, monkeypatch):
+    from tsov.host import plugin_maps
+
+    synth_bin = tmp_path / "MockSynth.vst3"
+    synth_bin.write_bytes(b"vst3")
+    src_path = tmp_path / "sources.json"
+    lib = SourceLibrary(path=src_path, roots=[])
+    sid = "vst3:mock-synth-123"
+    lib.sources = {
+        sid: Source(id=sid, kind="vst3", name="MockSynth", path=str(synth_bin)),
+    }
+    lib.save()
+    monkeypatch.setenv("TSOV_SOURCES_PATH", str(src_path))
+    monkeypatch.setattr(
+        plugin_maps,
+        "load_map",
+        lambda _p: {"params": [{"index": 0, "name": "Filter 1 Cutoff", "default_text": "0.5"}]},
+    )
+
+    by_sid = tool_list_instrument_params({"source_id": sid, "query": "Filter"})
+    by_plugin_sid = tool_list_instrument_params({"plugin": sid, "query": "Filter"})
+    assert "Filter 1 Cutoff" in by_sid
+    assert "Filter 1 Cutoff" in by_plugin_sid
+
+
+def test_mcp_server_instructions_doc_exists():
+    srv = build_server(ProjectStore(Path(".")))
+    assert "docs/tasks/v0.2/MCP接口-契约-2026-10-12.md" in (srv.instructions or "")
+    assert Path("docs/tasks/v0.2/MCP接口-契约-2026-10-12.md").is_file()
+
+
+def test_fx_master_and_bus_with_track_none_and_empty_tracks(tmp_path):
+    """回归：tool_fx(target='master'|'bus') 传 track=None（含空轨）不再触发 TypeError。"""
+    from tsov.agent.tools_compose import tool_fx
+    from tsov.core.score import Bus
+
+    empty_score = Score(tempo=120.0, time_signature="4/4", tracks=[], buses=[Bus(name="drum_bus")])
+    sp = tmp_path / "score.json"
+    sp.write_text(json.dumps(empty_score.to_dict(), ensure_ascii=False), encoding="utf-8")
+
+    out_m = tool_fx({"score_path": str(sp), "output": str(sp), "action": "add", "target": "master", "type": "limiter"})
+    assert "master 已追加效果" in out_m
+    out_p = tool_fx({
+        "score_path": str(sp), "output": str(sp), "action": "set_params", "target": "master",
+        "index": 0, "params": {"threshold_db": -1.5},
+    })
+    assert "已更新参数" in out_p
+    out_b = tool_fx({
+        "score_path": str(sp), "output": str(sp), "action": "add", "target": "bus", "ref": "drum_bus",
+        "type": "gain", "params": {"gain_db": -2.0},
+    })
+    assert "总线 drum_bus 已追加效果" in out_b
+    out_rm = tool_fx({"score_path": str(sp), "output": str(sp), "action": "remove", "target": "master", "index": 0})
+    assert "（空）" in out_rm
+
+    # 非法的 track=None（当 target="track" 时）返回明确越界错误而非 TypeError
+    out, res = EditBatch().add("add_effect", track=None, value={"type": "gain"}).apply(_base_score())
+    assert not res.ok and "越界" in res.errors[0]
+
+
+def test_p102_render_wav_outputs_stereo_preserving_pan(tmp_path, monkeypatch):
+    """P102 回归：tool_render_wav 默认输出立体声 (n, 2) WAV，保留混音声像 pan 与空间宽度。"""
+    import wave
+
+    import tsov.host.mix as host_mix
+
+    sc = Score(
+        title="p102-stereo-pan",
+        tempo=120.0,
+        tracks=[
+            Track(
+                name="right_pan",
+                pan=0.8,
+                instrument=Instrument(program="piano"),
+                notes=[Note(start=0.0, end=0.5, pitch_midi=64, pitch_hz=329.6, velocity=0.8)],
+            )
+        ],
+    )
+    sp = tmp_path / "score.json"
+    sp.write_text(json.dumps(sc.to_dict(), ensure_ascii=False), encoding="utf-8")
+
+    def fake_render_track_source(_ht, samplerate, n_frames):
+        t = np.arange(n_frames, dtype=np.float32) / float(samplerate)
+        mono = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+        return np.column_stack([mono, mono])
+
+    monkeypatch.setattr(host_mix, "render_track_source", fake_render_track_source)
+
+    out_wav = tmp_path / "render.wav"
+    msg = tool_render_wav({"score_path": str(sp), "out_wav": str(out_wav)})
+    assert "立体声" in msg and out_wav.is_file()
+
+    with wave.open(str(out_wav), "rb") as wf:
+        assert wf.getnchannels() == 2
+        frames = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).reshape(-1, 2)
+    rms_l = float(np.sqrt(np.mean(frames[:, 0].astype(np.float64) ** 2)))
+    rms_r = float(np.sqrt(np.mean(frames[:, 1].astype(np.float64) ** 2)))
+    assert rms_r > rms_l * 2.0, f"pan=0.8 右声道应明显高于左声道：rms_l={rms_l}, rms_r={rms_r}"
+

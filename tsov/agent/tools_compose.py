@@ -183,6 +183,44 @@ def _resolve_velocity_scale(parsed: list[tuple[int, int, int, dict]]) -> float:
     return 127.0 if any(v > 1.0 for v in explicit) else 1.0
 
 
+def _parse_notes_input(args: dict) -> list[dict]:
+    """解析 write_notes 输入：兼容 notes（对象/紧凑列表）与 compact 文本（bar,grid,len,pitch[,vel];…）。"""
+    out: list[dict] = []
+    notes_in = args.get("notes")
+    if notes_in is not None:
+        if not isinstance(notes_in, list):
+            raise ValueError("notes 需为数组")
+        for i, item in enumerate(notes_in):
+            if isinstance(item, dict):
+                out.append(item)
+            elif isinstance(item, (list, tuple)) and 4 <= len(item) <= 5:
+                spec: dict = {"bar": item[0], "grid": item[1], "len": item[2], "note": item[3]}
+                if len(item) == 5 and item[4] not in (None, ""):
+                    spec["velocity"] = item[4]
+                out.append(spec)
+            else:
+                raise ValueError(f"第 {i} 个音符格式错（需对象或 4–5 元组）：{item!r}")
+
+    compact = args.get("compact")
+    if compact is not None and str(compact).strip():
+        raw_text = str(compact).replace("\r\n", "\n").replace("\r", "\n")
+        tokens = [seg.strip() for chunk in raw_text.split("\n") for seg in chunk.split(";") if seg.strip()]
+        for j, seg in enumerate(tokens):
+            parts = [p.strip() for p in seg.split(",")]
+            if len(parts) not in (4, 5):
+                raise ValueError(
+                    f"compact 第 {j} 条格式错（需 bar,grid,len,pitch[,velocity]）：{seg!r}"
+                )
+            spec = {"bar": parts[0], "grid": parts[1], "len": parts[2], "note": parts[3]}
+            if len(parts) == 5 and parts[4] != "":
+                spec["velocity"] = parts[4]
+            out.append(spec)
+
+    if not out:
+        raise ValueError("notes / compact 不能为空（至少提供 notes 数组或 compact 音符串）")
+    return out
+
+
 def tool_write_notes(args: dict) -> str:
     """按「小节+16分格」写音符（bar/grid/len → 秒），mode=append|replace。
 
@@ -190,9 +228,7 @@ def tool_write_notes(args: dict) -> str:
     """
     score = _load(args["score_path"])
     ti = _resolve_track(score, args.get("track", 0))
-    notes_in = args.get("notes")
-    if not isinstance(notes_in, list) or not notes_in:
-        raise ValueError("notes 不能为空数组")
+    notes_in = _parse_notes_input(args)
     mode = str(args.get("mode", "append")).lower()
     if mode not in ("append", "replace"):
         raise ValueError(f"mode 只支持 append/replace：{mode!r}")
@@ -1002,12 +1038,35 @@ def tool_read_text(args: dict) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _lookup_vst3_source_path(sid: str) -> str:
+    from ..sources import SourceLibrary
+
+    src = SourceLibrary().get(sid)
+    if src.kind != "vst3":
+        raise ValueError(f"source_id 须为 vst3 插件，收到 {src.kind}（{src.name}）")
+    return src.path
+
+
 def _resolve_vst3_plugin(args: dict, score: Score | None = None) -> str:
-    """解析 VST3 插件路径：plugin 直给；或 score_path / name(工程名) + track 指轨。"""
+    """解析 VST3 插件路径：source_id / plugin（路径或 source_id）/ score_path|name + track。"""
+    sid = str(args.get("source_id") or "").strip()
+    if sid:
+        return _lookup_vst3_source_path(sid)
     direct = args.get("plugin")
     if direct:
-        p = str(direct).strip()
-        return p[len("vst3:"):] if p.startswith("vst3:") else p
+        raw = str(direct).strip()
+        stripped = raw[len("vst3:"):] if raw.startswith("vst3:") else raw
+        if Path(stripped).exists():
+            return stripped
+        # 兼容模型把 list_sources 返回的 source_id（vst3:file-... 或裸 id）直接传入 plugin
+        from ..sources import SourceError
+
+        for cand in (raw, f"vst3:{stripped}"):
+            try:
+                return _lookup_vst3_source_path(cand)
+            except SourceError:
+                continue
+        return stripped
     if score is None:
         if args.get("score_path"):
             score = _load(args["score_path"])
@@ -1018,7 +1077,7 @@ def _resolve_vst3_plugin(args: dict, score: Score | None = None) -> str:
                 raise FileNotFoundError(f"工程不存在：{args['name']!r}（{sj}）")
             score = _load(str(sj))
         else:
-            raise ValueError("需要 plugin（VST3 路径）或 score_path/name + track")
+            raise ValueError("需要 source_id / plugin（VST3 路径）或 score_path/name + track")
     ti = _resolve_track(score, args.get("track"))
     prog = str(score.tracks[ti].instrument.program or "")
     if not prog.startswith("vst3:"):
@@ -1210,8 +1269,8 @@ def register_compose_tools(registry: ToolRegistry) -> None:
 
     registry.register(ToolSpec(
         name="write_notes",
-        description=("按「小节+16分格」写音符：note={bar,grid,len,note|pitch_midi,velocity?}；"
-                     "velocity 默认 0.8（支持 0.0–1.0；若批内含 >1.0 自动按 MIDI 0–127 除以 127 归一化）；"
+        description=("按「小节+16分格」写音符：notes=[{bar,grid,len,note|pitch_midi,velocity?}] 或 compact='bar,grid,len,pitch[,vel];…'（大批量推荐，更省 token）；"
+                     "重复段落优先用 duplicate_bars。velocity 默认 0.8（支持 0.0–1.0；若批内含 >1.0 自动按 MIDI 0–127 除以 127 归一化）；"
                      "6/8 每小节 12 格（八分格 n = 16分格 2n-1），4/4 每小节 16 格；"
                      "音名 C4=60（如 E4 / f#3）；mode=append 追加｜replace 覆盖写入"
                      "（只重写本次涉及的小节范围、范围外保留；无「清空」模式）"),
@@ -1219,8 +1278,9 @@ def register_compose_tools(registry: ToolRegistry) -> None:
             "score_path": {"type": "string"},
             "track": {"description": "轨索引或轨名"},
             "notes": {"type": "array", "items": {"type": "object"}},
+            "compact": {"type": "string", "description": "大批量简写：分号或换行分隔的 'bar,grid,len,pitch[,velocity];…'，如 '1,1,1,36,104;1,5,2,E4,110'"},
             "mode": {"type": "string", "enum": ["append", "replace"]},
-        }, "required": ["score_path", "notes"]},
+        }, "required": ["score_path"]},
         handler=tool_write_notes))
 
     registry.register(ToolSpec(
@@ -1425,9 +1485,10 @@ def register_compose_tools(registry: ToolRegistry) -> None:
     registry.register(ToolSpec(
         name="list_instrument_params",
         description=("列 VST3 插件参数（策展层优先：中文别名/建议值；query=子串检索全量机器表；"
-                     "有工程上下文时附该轨当前参数 diff）。plugin 可直给路径，或用 score_path/name + track 指轨"),
+                     "有工程上下文时附该轨当前参数 diff）。支持 source_id、plugin（路径或 source_id）、或 score_path/name + track 指轨"),
         parameters={"type": "object", "properties": {
-            "plugin": {"type": "string", "description": "VST3 路径（bundle 或内层二进制；可带 vst3: 前缀）"},
+            "source_id": {"type": "string", "description": "VST3 音源 source_id（来自 list_sources，如 vst3:file-...）"},
+            "plugin": {"type": "string", "description": "或：VST3 路径（bundle 或内层二进制；亦兼容 source_id）"},
             "score_path": {"type": "string", "description": "或：score json 路径 + track"},
             "name": {"type": "string", "description": "或：工程名（MCP 场景）+ track"},
             "track": {"description": "轨索引或轨名（配合 score_path/name；缺省 0）"},

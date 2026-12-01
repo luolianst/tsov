@@ -3,7 +3,7 @@
 - 入口：`tsov mcp`（cli 子命令 → `main(args)`）。
 - stdout 协议纪律：mcp 2.x 的 stdio 传输自带 stream-claim（服务期间 fd1→stderr、退出还原，
   见 `mcp/server/stdio.py`）；本包一切日志仍统一走 stderr（`_log`）。
-- 接口契约：`docs/MCP接口-契约-2026-10-12.md`（工具/资源清单与安全级）。
+- 接口契约：`docs/tasks/v0.2/MCP接口-契约-2026-10-12.md`（工具/资源清单与安全级）。
 """
 
 from __future__ import annotations
