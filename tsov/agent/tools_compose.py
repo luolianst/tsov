@@ -338,9 +338,15 @@ def tool_set_track_mix(args: dict) -> str:
 
 
 def tool_list_sources(args: dict) -> str:
-    """检索本机全局音源库（VST3 / SFZ / SF2），支持 role 划分与陷阱过滤（P97）。"""
+    """检索本机全局音源库（VST3 / SFZ / SF2），支持 role 划分、陷阱过滤与声部提示（P97/P103）。"""
     from ..host import plugin_maps
-    from ..sources import infer_source_role, infer_source_trap, load_library
+    from ..sources import (
+        infer_query_gap_hint,
+        infer_source_advisory,
+        infer_source_role,
+        infer_source_trap,
+        load_library,
+    )
 
     query = str(args.get("query") or "").strip()
     kind = str(args.get("kind") or "").strip().lower()
@@ -398,6 +404,9 @@ def tool_list_sources(args: dict) -> str:
         if trap is not None:
             row["trap"] = trap[0]
             row["hint"] = trap[1]
+        advisory = infer_source_advisory(s)
+        if advisory is not None:
+            row["advisory"] = advisory
         if s.kind == "vst3" and s_role == "instrument" and plugin_maps.load_map(s.path) is not None:
             row["has_param_map"] = True
             has_map_synth = True
@@ -417,11 +426,16 @@ def tool_list_sources(args: dict) -> str:
         "filtered_traps": filtered_traps,
         "items": items,
     }
+    gap_hint = infer_query_gap_hint(query, role, all_hits)
+    if gap_hint:
+        payload["gap_hint"] = gap_hint
     tips: list[str] = []
     if filtered_traps:
         tips.append(f"已自动过滤 {filtered_traps} 条 KS/ModWheel/冷挂静音陷阱（传 include_traps=true 可查看）")
     if has_map_synth:
         tips.append("has_param_map=true 的 VST3 乐器可用 list_instrument_params 查看策展音色参数与音域提示")
+    if gap_hint:
+        tips.append(gap_hint)
     if tips:
         payload["tip"] = "；".join(tips)
     return json.dumps(payload, ensure_ascii=False)

@@ -204,6 +204,80 @@ def infer_source_trap(src: "Source") -> tuple[str, str] | None:
     return None
 
 
+def infer_sfz_advisory_from_path(path_or_name: str) -> dict | None:
+    """只读派生 SFZ 声部切换点与音域建议（P103；不修改 sources.json schema）。"""
+    nm = str(path_or_name or "").lower()
+    if not nm:
+        return None
+    if "choir-mixed" in nm:
+        return {
+            "register_split_midi": 67,
+            "register_split_note": "G4",
+            "below_label": "男声合唱（<G4）",
+            "above_label": "女声合唱（>=G4）",
+            "note": (
+                "混声合唱在 G4（MIDI 67）切换采样：<G4 为男声、>=G4 为女声；"
+                "如需纯女声旋律请用 choir-FEMALE-sustain，纯男声请用 choir-MALE-sustain（本机未内置独唱人声）"
+            ),
+        }
+    if "choir-female" in nm:
+        return {
+            "playable_midi_min": 60,
+            "playable_midi_max": 84,
+            "note": "女声合唱采样（非独唱人声；常用声域 C4–C6）",
+        }
+    if "choir-male" in nm:
+        return {
+            "playable_midi_min": 45,
+            "playable_midi_max": 67,
+            "note": "男声合唱采样（非独唱人声；常用声域 A2–G4）",
+        }
+    return None
+
+
+def infer_source_advisory(src: "Source") -> dict | None:
+    """为全局库条目派生只读声部/音域提示（目前覆盖 SFZ 合唱声部切换点）。"""
+    if src.kind != "sfz":
+        return None
+    return infer_sfz_advisory_from_path(f"{src.name} {src.path}")
+
+
+_VOCAL_QUERY_WORDS = ("vocal", "voice", "singer", "choir", "人声", "独唱", "合唱", "女声", "男声", "主唱")
+_GUITAR_QUERY_WORDS = ("guitar", "吉他")
+
+
+def infer_query_gap_hint(query: str, role: str, matched_items: list["Source"]) -> str | None:
+    """当查询独唱人声或电吉他但本机缺独立直响乐器时，给出明确缺口与替代建议（P103）。"""
+    q = str(query or "").strip().lower()
+    if not q or str(role or "").strip().lower() == "effect":
+        return None
+    if any(w in q for w in _VOCAL_QUERY_WORDS):
+        has_solo_vocal = any(
+            infer_source_role(s) == "instrument"
+            and "solo" in f"{s.name} {s.path}".lower()
+            and any(k in f"{s.name} {s.path}".lower() for k in ("vocal", "voice", "singer", "choir"))
+            for s in matched_items
+        )
+        if not has_solo_vocal:
+            return (
+                "本机当前未内置独唱人声（Solo Vocal）音源，仅含 VPO 合唱采样；"
+                "注意 choir-MIXED-* 在 G4（MIDI 67）切换男/女声，纯女声请优先选 choir-FEMALE-sustain（C4–C6），"
+                "纯男声请选 choir-MALE-sustain（A2–G4）"
+            )
+    if any(w in q for w in _GUITAR_QUERY_WORDS):
+        has_direct_guitar = any(
+            infer_source_role(s) == "instrument" and s.kind in ("vst3", "sfz")
+            and "guitar" in f"{s.name} {s.path}".lower()
+            for s in matched_items
+        )
+        if not has_direct_guitar:
+            return (
+                "本机当前未内置独立电吉他采样或吉他 VSTi 乐器（Guitar Rig 7 / NeuralAmpModeler 属于效果器插件，"
+                "需通过 fx(action='add') 挂载）；可暂用 GM guitar_clean / guitar_overdrive / guitar_distortion 配电吉他声部"
+            )
+    return None
+
+
 @dataclass
 class Source:
     id: str

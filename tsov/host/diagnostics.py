@@ -15,6 +15,7 @@ import math
 from pathlib import Path
 
 from . import plugin_maps
+from ..sources import infer_sfz_advisory_from_path
 
 SILENCE_FLOOR_DBFS = -120.0
 
@@ -82,7 +83,7 @@ def scan_silent_instruments(score, stem_peaks, *, floor_dbfs: float = SILENCE_FL
 
 
 def scan_range_warnings(score) -> list[dict]:
-    """扫描音符落出 v3-map `meta.playable_midi_min/max` 范围的 VST3 轨（如 ABPL MIDI<40 死区）。"""
+    """扫描音符落出 v3-map `meta.playable_midi_min/max` 范围或跨越 SFZ 声部切换点的轨。"""
     tracks = getattr(score, "tracks", None) or []
     out: list[dict] = []
     for idx, tr in enumerate(tracks):
@@ -90,10 +91,64 @@ def scan_range_warnings(score) -> list[dict]:
             continue
         inst = getattr(tr, "instrument", None)
         prog = str(getattr(inst, "program", "") or "")
-        if not prog.startswith("vst3:"):
-            continue
         notes = getattr(tr, "notes", None) or []
         if not notes:
+            continue
+        pitches = [int(n.pitch_midi) for n in notes]
+
+        if prog.startswith("sfz:"):
+            sfz_path = prog[len("sfz:"):]
+            adv = infer_sfz_advisory_from_path(sfz_path)
+            if not isinstance(adv, dict):
+                continue
+            display = Path(sfz_path).stem or sfz_path
+            split = adv.get("register_split_midi")
+            if split is not None:
+                split_i = int(split)
+                below_count = sum(1 for p in pitches if p < split_i)
+                above_count = len(pitches) - below_count
+                if below_count > 0 and above_count > 0:
+                    out.append({
+                        "code": "register_split_crossing",
+                        "track": idx,
+                        "name": tr.name or f"track-{idx}",
+                        "plugin": sfz_path,
+                        "plugin_name": display,
+                        "split_midi": split_i,
+                        "split_note": str(adv.get("register_split_note") or f"MIDI {split_i}"),
+                        "below_count": below_count,
+                        "above_count": above_count,
+                        "notes_count": len(notes),
+                        "pitch_range": [min(pitches), max(pitches)],
+                        "hint": str(adv.get("note") or ""),
+                    })
+            lo = adv.get("playable_midi_min")
+            hi = adv.get("playable_midi_max")
+            if lo is not None or hi is not None:
+                lo_i = int(lo) if lo is not None else None
+                hi_i = int(hi) if hi is not None else None
+                bad = [
+                    n for n in notes
+                    if (lo_i is not None and int(n.pitch_midi) < lo_i)
+                    or (hi_i is not None and int(n.pitch_midi) > hi_i)
+                ]
+                if bad:
+                    default_hint = f"常用声域 MIDI [{lo_i if lo_i is not None else 0}..{hi_i if hi_i is not None else 127}]"
+                    out.append({
+                        "code": "note_out_of_range",
+                        "track": idx,
+                        "name": tr.name or f"track-{idx}",
+                        "plugin": sfz_path,
+                        "plugin_name": display,
+                        "out_of_range_count": len(bad),
+                        "notes_count": len(notes),
+                        "pitch_range": [min(pitches), max(pitches)],
+                        "playable_range": [lo_i, hi_i],
+                        "hint": str(adv.get("note") or default_hint),
+                    })
+            continue
+
+        if not prog.startswith("vst3:"):
             continue
         plugin = prog[len("vst3:"):]
         m = plugin_maps.load_map(plugin)
@@ -115,7 +170,6 @@ def scan_range_warnings(score) -> list[dict]:
         ]
         if not bad:
             continue
-        pitches = [int(n.pitch_midi) for n in notes]
         display = str(m.get("plugin") or Path(plugin).stem or plugin)
         default_hint = f"可发声 MIDI 范围 [{lo_i if lo_i is not None else 0}..{hi_i if hi_i is not None else 127}]"
         out.append({
@@ -138,13 +192,22 @@ def format_warnings_text(warnings: list[dict]) -> str:
     if not warnings:
         return ""
     silent = [w for w in warnings if w.get("code") == "instrument_silent"]
-    others = [w for w in warnings if w.get("code") != "instrument_silent"]
+    splits = [w for w in warnings if w.get("code") == "register_split_crossing"]
+    others = [w for w in warnings if w.get("code") not in ("instrument_silent", "register_split_crossing")]
     lines: list[str] = []
     if silent:
         lines.append(f"⚠ 插件静音提示（{len(silent)} 轨「有音符但无输出」；可能需在插件界面交互后重渲）：")
         for w in silent:
             lines.append(f"· {w['code']} track[{w['track']}] {w['name']}（{w['plugin_name']}，"
                          f"{w['notes_count']} 音符）：{w['hint']}")
+    if splits:
+        lines.append(f"⚠ 采样声部切换提示（{len(splits)} 轨跨越声部切换点）：")
+        for w in splits:
+            lines.append(
+                f"· {w['code']} track[{w['track']}] {w['name']}（{w['plugin_name']}，"
+                f"切换点 {w.get('split_note', w.get('split_midi'))}：<{w.get('split_midi')} 有 {w.get('below_count')} 音、"
+                f">={w.get('split_midi')} 有 {w.get('above_count')} 音）：{w['hint']}"
+            )
     if others:
         lines.append(f"⚠ 插件音域提示（{len(others)} 轨存在超出插件可发声域的音符）：")
         for w in others:

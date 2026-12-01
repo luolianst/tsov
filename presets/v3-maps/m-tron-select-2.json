@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "plugin": "M-Tron Select 2",
+  "slug": "m-tron-select-2",
+  "param_count": 0,
+  "params": [],
+  "meta": {
+    "streaming": true,
+    "warmup_sec": 0.3,
+    "notes": "GForce M-Tron Select 2 流式采样：首次加载自动执行 0.3s 空热身遍避免首遍渲染衰减（P89）"
+  }
+}

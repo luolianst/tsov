@@ -16,7 +16,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Request, Response
 
 from ...host.cache import StemStore, score_keys   # M-V7 D1（ADR-0018）：轨道级 freeze / stem 库
-from ...host.diagnostics import scan_silent_instruments   # P62a（10-14）：插件静音体检
+from ...host.diagnostics import scan_range_warnings, scan_silent_instruments   # P62a/P98/P103：插件静音与音域/声部切换体检
 from .. import config
 from ..models import ExportIn, RenderIn
 from ..state import WebState
@@ -101,8 +101,8 @@ def register(app: FastAPI) -> None:
             "rendered": stats.get("rendered", []),
             "cached": stats.get("cached", []),
             "duration": round(audio.shape[0] / engine.samplerate, 3),
-            # P62a（10-14）：插件静音体检（有音符但全零的 vst3 轨 → 推给用户/agent）
-            "warnings": scan_silent_instruments(score, stats.get("stem_peaks") or {}),
+            # P62a/P98/P103：插件静音 + 音域/声部切换体检
+            "warnings": scan_silent_instruments(score, stats.get("stem_peaks") or {}) + scan_range_warnings(score),
         }
         bus.publish(name, "render_done", {"rendered": info["rendered"], "cached": len(info["cached"]),
                                           **({"rev": rev[:8]} if rev else {})})

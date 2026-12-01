@@ -867,7 +867,17 @@ class _ChildState:
                 if ent["names"] is not None:
                     self._names_cache[path] = ent["names"]
                 ent["applied_key"] = key
+                ent["warmed"] = False
         proc = ent["proc"]
+        if not ent.get("warmed"):
+            from . import plugin_maps
+
+            warmup_sec = plugin_maps.warmup_seconds_for(path)
+            if warmup_sec > 0.0:
+                proc.clear_midi()
+                self._engine.load_graph([(proc, [])])
+                self._engine.render(float(warmup_sec))
+            ent["warmed"] = True
         proc.clear_midi()
         for e in msg.get("events") or []:
             pitch, vel, t_on, dur = e

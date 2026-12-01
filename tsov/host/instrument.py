@@ -306,6 +306,13 @@ class VST3Source(SoundSource):
             self._param_names = apply_params(proc, self._params, self._param_names, strict=True)
         except ValueError as exc:
             raise RuntimeError(f"VST3 参数失配：{self.plugin_path}（{exc}）") from exc
+        from . import plugin_maps
+
+        warmup_sec = plugin_maps.warmup_seconds_for(self.plugin_path)
+        if warmup_sec > 0.0:
+            proc.clear_midi()
+            engine.load_graph([(proc, [])])
+            engine.render(float(warmup_sec))
 
     def _apply_preset_inproc(self, proc) -> None:
         kind, path = self._preset["kind"], self._preset["path"]

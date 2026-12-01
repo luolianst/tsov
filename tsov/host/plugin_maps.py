@@ -89,6 +89,28 @@ def is_curated(entry: dict) -> bool:
     return any(entry.get(k) not in (None, "", [], {}) for k in _CURATED_FIELDS)
 
 
+def warmup_seconds_for(plugin_path: str, out_dir: Path | str | None = None) -> float:
+    """读取 v3-map `meta.warmup_sec`（P89 流式采样白名单热身时长）；未配或非法返回 0.0。"""
+    import math
+
+    m = load_map(plugin_path, out_dir)
+    if not isinstance(m, dict):
+        return 0.0
+    meta = m.get("meta")
+    if not isinstance(meta, dict):
+        return 0.0
+    raw = meta.get("warmup_sec")
+    if raw is None or isinstance(raw, bool):
+        return 0.0
+    try:
+        sec = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(sec) or sec <= 0.0:
+        return 0.0
+    return min(2.0, sec)
+
+
 def resolve_param_name(plugin_path: str, name: str,
                        out_dir: Path | str | None = None) -> tuple[str | None, str | None]:
     """解析用户输入（名称 / 中文别名 / 十进制下标 / ``名称#下标``）→ 规范参数键。
