@@ -224,25 +224,19 @@ export function drawPartBands(ctx, o) {
   });
 }
 
-/* 模块级 mouseup：视图只需在 mousedown 启动；松手统一提交 */
+export async function deleteSelectedPart() {
+  if (!sel || !store.project) return false;
+  const s = sel;
+  try {
+    const r = await api.postBatch(store.project, t('删除片段'),
+      [{ op: 'delete_part', track: s.ti, value: { part: s.id } }], null);
+    if (!r.applied) { setError(t('被拒：') + (r.errors || []).join('；')); return false; }
+    sel = null; store.partSel = null; lastDraw();
+    return true;
+  } catch (err) { setError(err.message); return false; }
+}
+
+/* 模块级 mouseup：视图只需在 mousedown 启动；松手统一提交（Delete/Backspace 统一走 keymap.js） */
 if (typeof window !== 'undefined') {
   window.addEventListener('mouseup', () => { if (drag) finishPartDrag(); });
-  document.addEventListener('keydown', (e) => {
-    if (!sel || !store.project) return;
-    if (e.key !== 'Delete' && e.key !== 'Backspace') return;
-    const tgt = e.target || {};
-    const tag = String(tgt.tagName || '').toUpperCase();
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tgt.isContentEditable) return;
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-    e.preventDefault();
-    (async () => {
-      const s = sel;
-      try {
-        const r = await api.postBatch(store.project, t('删除片段'),
-          [{ op: 'delete_part', track: s.ti, value: { part: s.id } }], null);
-        if (!r.applied) setError(t('被拒：') + (r.errors || []).join('；'));
-        else { sel = null; store.partSel = null; lastDraw(); }
-      } catch (err) { setError(err.message); }
-    })();
-  });
 }

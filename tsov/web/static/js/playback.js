@@ -5,7 +5,7 @@ import { t } from './i18n.js';
 
 import { api } from './api.js';
 import { bus } from './events.js';
-import { store, setPlayhead, setPlaying, setLoopOn, setMetronome, toast, setError, setMeter } from './state.js';
+import { KEYS_W, store, setPlayhead, setPlaying, setLoopOn, setMetronome, setView, toast, setError, setMeter, resumeFollow, togglePlayEngine } from './state.js';
 import { isEditorWatchActive, showWarnings } from './warnings.js';
 
 let audio = null;        // <audio> wav 试听
@@ -237,6 +237,26 @@ function loopedPos(t) {
   return L.start + ((t - L.start) % len);
 }
 
+function followStep() {
+  if (!store.playing || store.followPaused || store.followMode === 'off') return;
+  const hostEl = store.viewMode === 'single'
+    ? document.getElementById('roll')
+    : document.getElementById('lanes');
+  const w = hostEl ? hostEl.getBoundingClientRect().width : 0;
+  const pxPerSec = (store.view && store.view.pxPerSec) || 90;
+  const visSec = Math.max(0.5, (w - KEYS_W) / Math.max(1, pxPerSec));
+  const sc = (store.view && store.view.scrollSec) || 0;
+  const ph = Math.max(0, store.playhead || 0);
+  if (store.followMode === 'smooth') {
+    const target = Math.max(0, ph - visSec * 0.40);
+    if (ph > sc + visSec * 0.40 || ph < sc) setView({ scrollSec: target });
+  } else {
+    if (ph > sc + visSec * 0.90 || ph < sc) {
+      setView({ scrollSec: Math.max(0, ph - visSec * 0.10) });
+    }
+  }
+}
+
 function tick() {
   if (store.playing === 'wav' && audio) {
     /* E1：wav 循环过界回跳 */
@@ -256,6 +276,7 @@ function tick() {
   } else if (store.playing === 'host' && hostMode !== 'live') {
     setPlayhead(loopedPos((performance.now() - hostT0) / 1000));
   }
+  followStep();
   if (store.playing) metroTick();
   meterTick();                      // E5 段2：电平表（试听通路；停止时自然衰减到 0）
   rafId = requestAnimationFrame(tick);
@@ -290,6 +311,7 @@ export function rewind() {
 
 export async function playWav() {
   if (!store.project) { setError(t('先打开一个工程')); return; }
+  resumeFollow();
   /* P62b-6（Ⓐ）：播放前提示（不阻断）——① 插件界面打开中（试听的是关窗前的旧渲染）；
      ② 已知静音警告未处理（复显警告卡 + 提示）。 */
   if (isEditorWatchActive()) {
@@ -373,6 +395,12 @@ export async function stopAll() {
 /* S6 perf：播放请求在途标志——连点不重复起播；也让「松手即听」避开播放启动。 */
 let hostPending = false;
 
+/** 统一播放入口（D2=A）：按引擎开关走实时宿主 / 离线试听。 */
+export async function play() {
+  if (store.playEngine === 'wav') return playWav();
+  return playHost();
+}
+
 /** Space 默认动作：播放当前工程 ⇄ 停止并回到本次播放的起始点（DAW 手感）。 */
 export async function togglePlay() {
   if (store.playing) {
@@ -385,16 +413,17 @@ export async function togglePlay() {
     }
     return;
   }
-  await playHost();
+  await play();
 }
 
 export async function playHost() {
   if (!store.project) { setError(t('先打开一个工程')); return; }
   if (hostPending) return;                  // 启动中：连点忽略
+  resumeFollow();
   stopWav();                                // 切到宿主播放前停掉浏览器试听
   hostPending = true;
   clearTimeout(freshTimer);                 // 起播优先，取消排队中的 wav 重渲
-  const btn = document.getElementById('btn-play-host');
+  const btn = document.getElementById('btn-play') || document.getElementById('btn-play-host');
   const btnLabel = btn ? btn.querySelector('.btn-txt') : null;
   const restoreLabel = btnLabel ? btnLabel.textContent : '';
   if (btn) btn.disabled = true;
@@ -481,10 +510,37 @@ export async function ensureFresh() {
 }
 
 export function init(opts) {
-  opts.playWavBtn.addEventListener('click', playWav);
-  opts.stopBtn.addEventListener('click', () => { stopAll(); });
-  opts.playHostBtn.addEventListener('click', playHost);
-  opts.renderBtn.addEventListener('click', rerender);
+  const playBtn = opts.playBtn || opts.playHostBtn;
+  const engineBtn = opts.engineBtn;
+  if (opts.playWavBtn) opts.playWavBtn.addEventListener('click', playWav);
+  if (opts.playHostBtn) opts.playHostBtn.addEventListener('click', playHost);
+  if (playBtn) playBtn.addEventListener('click', togglePlay);
+  if (engineBtn) {
+    engineBtn.addEventListener('click', () => {
+      const next = togglePlayEngine();
+      toast(next === 'live' ? t('已切换播放引擎：实时宿主 LIVE') : t('已切换播放引擎：离线试听渲染'));
+    });
+  }
+  const syncTransportUi = () => {
+    if (playBtn) {
+      const playing = !!store.playing;
+      playBtn.classList.toggle('playing', playing);
+      const use = playBtn.querySelector('use');
+      if (use) use.setAttribute('href', playing ? 'icons.svg#square' : 'icons.svg#play');
+      const txt = playBtn.querySelector('.btn-txt');
+      if (txt && !hostPending) txt.textContent = playing ? t('停止') : t('播放');
+    }
+    if (engineBtn) {
+      const live = store.playEngine !== 'wav';
+      engineBtn.classList.toggle('live', live);
+      engineBtn.textContent = live ? 'LIVE ●' : t('渲染');
+    }
+  };
+  bus.on('playing', syncTransportUi);
+  bus.on('state', syncTransportUi);
+  syncTransportUi();
+  if (opts.stopBtn) opts.stopBtn.addEventListener('click', () => { stopAll(); });
+  if (opts.renderBtn) opts.renderBtn.addEventListener('click', rerender);
 
   /* E1：循环 / 节拍器开关按钮（状态类随 markers 事件同步） */
   const { loopBtn, metroBtn } = opts;

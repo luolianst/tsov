@@ -43,8 +43,12 @@ export const store = {
   refs: new Set(),       // 总谱态参照层（旧「灰叠加」仅存落点；单轨态不再渲染）
   splitRatio: 0.5,       // M-V8 E3 段1：单轨分屏上下比例（主轨上 / 副区下；0.15~0.85，可拖分界）
 
-  /* 轨道可见性（Set<trackIndex>；空 = 全可见） */
+  /* 轨道可见性与多选（UI v2.1 D6：selectedTracks 多选；hiddenTracks 隐藏；refs 参照） */
   hiddenTracks: new Set(),
+  selectedTracks: new Set([0]),
+  followMode: (typeof localStorage !== 'undefined' ? (localStorage.getItem('tsov.follow') || 'page') : 'page'),
+  followPaused: false,
+  playEngine: (typeof localStorage !== 'undefined' ? (localStorage.getItem('tsov.playEngine') || 'live') : 'live'),
 
   /* 批B B1-3：agent 本次改动过的轨（改动高亮；空 = 无标记） */
   agentTracks: new Set(),
@@ -167,18 +171,97 @@ export function setState(s, opts) {
   } else {
     store.selection = { track: 0, indices: [] };
   }
-  // 轨道可见性清理
+  // 轨道可见性 / 参照 / 多选清理
   const nTracks = store.score ? store.score.tracks.length : 0;
   for (const t of Array.from(store.hiddenTracks)) if (t >= nTracks) store.hiddenTracks.delete(t);
+  for (const t of Array.from(store.refs)) if (t >= nTracks) store.refs.delete(t);
+  for (const t of Array.from(store.selectedTracks)) if (t >= nTracks) store.selectedTracks.delete(t);
+  if (!store.selectedTracks.size && nTracks > 0) store.selectedTracks.add(Math.min(store.selection.track || 0, nTracks - 1));
   bus.dispatch('state');
 }
 
 export function setDiff(d) { store.diff = d; bus.dispatch('diff'); }
 export function clearDiff() { store.diff = null; bus.dispatch('diff'); }   // 批B2：徽章/叠层统一由 store.diff 驱动（diff_applied → setDiff）；清除 = 置空
 
-export function setSelection(track, indices) {
+export function setSelection(track, indices, opts) {
   store.selection = { track, indices: indices.slice() };
+  if (!(opts && opts.keepSelectedTracks)) {
+    store.selectedTracks = new Set([track]);
+  }
   bus.dispatch('selection');
+}
+
+export function setSelectedTracks(tracks) {
+  const arr = Array.from(tracks || []).filter((x) => Number.isInteger(x) && x >= 0);
+  store.selectedTracks = new Set(arr.length ? arr : [0]);
+  const primary = arr.length ? arr[arr.length - 1] : 0;
+  store.selection = { track: primary, indices: store.selection.track === primary ? store.selection.indices.slice() : [] };
+  bus.dispatch('selection');
+}
+
+export function toggleSelectedTrack(ti) {
+  const s = new Set(store.selectedTracks);
+  if (s.has(ti)) {
+    if (s.size > 1) s.delete(ti);
+  } else {
+    s.add(ti);
+  }
+  store.selectedTracks = s;
+  const primary = s.has(ti) ? ti : Array.from(s)[0];
+  store.selection = { track: primary, indices: store.selection.track === primary ? store.selection.indices.slice() : [] };
+  bus.dispatch('selection');
+}
+
+export function selectTrackRange(toTi) {
+  const anchor = Number.isInteger(store.selection.track) ? store.selection.track : 0;
+  const lo = Math.min(anchor, toTi);
+  const hi = Math.max(anchor, toTi);
+  const s = new Set();
+  for (let i = lo; i <= hi; i++) s.add(i);
+  store.selectedTracks = s;
+  store.selection = { track: toTi, indices: [] };
+  bus.dispatch('selection');
+}
+
+export function setFollowMode(m) {
+  const val = (m === 'page' || m === 'smooth' || m === 'off') ? m : 'page';
+  store.followMode = val;
+  store.followPaused = false;
+  try { localStorage.setItem('tsov.follow', val); } catch (e) { /* ignore */ }
+  bus.dispatch('viewmode');
+  return val;
+}
+
+export function cycleFollowMode() {
+  const order = ['page', 'smooth', 'off'];
+  const idx = order.indexOf(store.followMode);
+  return setFollowMode(order[(idx + 1) % order.length]);
+}
+
+export function pauseFollow() {
+  if (!store.followPaused) {
+    store.followPaused = true;
+    bus.dispatch('viewmode');
+  }
+}
+
+export function resumeFollow() {
+  if (store.followPaused) {
+    store.followPaused = false;
+    bus.dispatch('viewmode');
+  }
+}
+
+export function setPlayEngine(e) {
+  const val = (e === 'wav' || e === 'live') ? e : 'live';
+  store.playEngine = val;
+  try { localStorage.setItem('tsov.playEngine', val); } catch (err) { /* ignore */ }
+  bus.dispatch('playing');
+  return val;
+}
+
+export function togglePlayEngine() {
+  return setPlayEngine(store.playEngine === 'live' ? 'wav' : 'live');
 }
 
 export function setPlayhead(t) { store.playhead = t; bus.dispatch('playhead'); }
@@ -429,6 +512,13 @@ export function partnerOf() {
   return { kind: tr.kind === 'audio' ? 'audio' : 'midi', ti: p.ti };
 }
 
+/** 清空副区。 */
+export function clearPartner() {
+  if (!store.partner) return;
+  store.partner = null;
+  bus.dispatch('viewmode');
+}
+
 /** 单击（单轨）：留而不切——上副位 / 再点同一轨撤下 / 主轨无操作。 */
 export function setPartner(ti) {
   const t = Math.max(0, ti | 0);
@@ -480,14 +570,29 @@ export function setFocus(ti) {
   bus.dispatch('viewmode');
 }
 
-/* 总谱态参照层（旧灰叠加遗留；仅总谱视图渲染） */
+/* 总谱态参照层 + 三态切换（显示 → 参照 → 隐藏 → 显示） */
 export function toggleRef(ti) {
   if (store.refs.has(ti)) store.refs.delete(ti);
-  else store.refs.add(ti);
+  else { store.refs.add(ti); store.hiddenTracks.delete(ti); }
   bus.dispatch('viewmode');
   return store.refs.has(ti);
 }
 export function isRef(ti) { return store.refs.has(ti); }
+
+export function cycleTrackVis(ti) {
+  if (store.hiddenTracks.has(ti)) {
+    store.hiddenTracks.delete(ti);
+    store.refs.delete(ti);
+  } else if (store.refs.has(ti)) {
+    store.refs.delete(ti);
+    store.hiddenTracks.add(ti);
+  } else {
+    store.refs.add(ti);
+    store.hiddenTracks.delete(ti);
+  }
+  bus.dispatch('viewmode');
+  return store.hiddenTracks.has(ti) ? 'hidden' : (store.refs.has(ti) ? 'ref' : 'normal');
+}
 
 /* ---------------- M-V8 E3 段1：单轨分屏（主轨上 / 副区下） ---------------- */
 
@@ -833,6 +938,11 @@ export function snapshot() {
     /* P62a（10-14）：插件静音警告面（CDP / 外部 agent 观测） */
     warnings: (store.warnings || []).slice(),
     error: store.error,
+    followMode: store.followMode,
+    followPaused: store.followPaused,
+    playEngine: store.playEngine,
+    selectedTracks: Array.from(store.selectedTracks || []),
+    refs: Array.from(store.refs || []),
     theme: {
       name: themeName(),
       scale: uiScale(),

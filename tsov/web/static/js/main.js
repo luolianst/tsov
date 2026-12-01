@@ -3,7 +3,7 @@
 import { t, initI18n, getLang, setLang } from './i18n.js';
 import { api } from './api.js';
 import { bus, connectEvents } from './events.js';
-import { store, setState, setError, toast, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, splitPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs } from './state.js';
+import { store, setState, setError, toast, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, setSelection, splitPartner, setPartner, clearPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs, tempo, beatsPerBar, cycleFollowMode } from './state.js';
 import * as roll from './roll.js';
 import * as timeline from './timeline.js';
 import * as dock from './dock.js';
@@ -16,6 +16,10 @@ import * as tools from './tools.js';
 import * as autoroll from './autoroll.js';
 import { initStepsPanel } from './steps.js';
 import { initWarnings, showWarnings } from './warnings.js';
+import { notify, notifyOk } from './notify.js';
+import { askDialog, confirmDialog, isDialogOpen, closeActiveDialog } from './dialog.js';
+import { initKeymap, registerAction, renderKeysDialog } from './keymap.js';
+import { deleteSelectedPart } from './parts_edit.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -91,23 +95,22 @@ function scheduleErrorClear() {
 }
 function showError(msg) {
   const el = $('status-error');
-  if (!el) return;
-  el.textContent = msg || '';
-  if (msg) {
-    console.warn('[tsov]', msg);
-    el.style.cursor = 'pointer';
-    el.title = t('点击复制错误信息（8 秒后自动淡出）');
-    scheduleErrorClear();
-  } else {
-    clearErrorBar();
+  if (el) {
+    el.textContent = msg || '';
+    if (msg) {
+      console.warn('[tsov]', msg);
+      el.style.cursor = 'pointer';
+      el.title = t('点击复制错误信息（8 秒后自动淡出）');
+      scheduleErrorClear();
+    } else {
+      clearErrorBar();
+    }
   }
+  if (msg) notify(msg, { level: 'err', duration: 0 });
 }
-function showToast(msg) {
+function showToast(msg, opts) {
   if (!msg) return;
-  refreshStatusBar();   // toast 并入状态栏展示（原型极简）
-  $('status-summary').textContent = 'ℹ ' + msg;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(refreshStatusBar, 4000);
+  notify(msg, { level: (opts && opts.level) || 'info', ...(opts || {}) });
 }
 
 /* ---------------- 工程列表 / 打开 ---------------- */
@@ -171,8 +174,12 @@ async function openProject(name) {
 }
 
 async function newProject() {
-  const name = prompt(t('新工程名（将创建 output/<name>/ 并 git init）：'), '');
-  if (!name) return;
+  const name = await askDialog({
+    title: t('新建工程'),
+    label: t('新工程名（将创建 output/<name>/ 并 git init）：'),
+    value: '',
+  });
+  if (!name || !name.trim()) return;
   try {
     await api.createProject(name.trim());
     await loadProjects(false);
@@ -231,7 +238,11 @@ async function doImportProject() {
 async function renameProject() {
   if (!store.project) { setError(t('先打开一个工程')); return; }
   const cur = (store.score && store.score.title) || store.project;
-  const title = prompt(t('新的工程显示名（score 标题，一个 commit，可撤销）：'), cur);
+  const title = await askDialog({
+    title: t('重命名工程'),
+    label: t('新的工程显示名（score 标题，一个 commit，可撤销）：'),
+    value: cur,
+  });
   if (!title || !title.trim()) return;
   try {
     const r = await api.setTitle(store.project, title.trim());
@@ -243,16 +254,20 @@ async function renameProject() {
 
 /* P39 共用件：双来源选择器——prompt 路径（{path}）或文件框（{file}）；取消 null。
    音频 / MIDI / 成品歌拆解三个入口共用（E1-6 新口必用；旧口顺迁，不加第四份拷贝）。 */
-function pickFileSource(promptText, inputId) {
-  return new Promise((resolve) => {
-    const p = prompt(promptText, '');
-    if (p === null) { resolve(null); return; }
-    if (p.trim()) {
-      resolve({ path: p.trim(), label: p.trim().split(/[\\/]/).pop() });
-      return;
-    }
-    const inp = $(inputId);
-    if (!inp) { resolve(null); return; }
+async function pickFileSource(promptText, inputId) {
+  const p = await askDialog({
+    title: t('选择文件'),
+    label: promptText,
+    value: '',
+    placeholder: t('留空点确定 → 打开本机文件选择器'),
+  });
+  if (p === null) return null;
+  if (p.trim()) {
+    return { path: p.trim(), label: p.trim().split(/[\\/]/).pop() };
+  }
+  const inp = $(inputId);
+  if (!inp) return null;
+  return await new Promise((resolve) => {
     const onChange = () => {
       inp.removeEventListener('change', onChange);
       const f = inp.files && inp.files[0];
@@ -342,7 +357,11 @@ async function importDecompose() {
   const src = await pickFileSource(t('成品歌路径（留空则打开文件选择框；支持 wav/mp3/flac/m4a…）：'), 'audio-file-input');
   if (!src) return;
   const base = String(src.label || t('拆解')).replace(/\.[^.]+$/, '');
-  const name = prompt(t('新工程名（成品歌拆解）：'), base);
+  const name = await askDialog({
+    title: t('导入成品歌拆解'),
+    label: t('新工程名（成品歌拆解）：'),
+    value: base,
+  });
   if (!name || !name.trim()) return;
   const project = name.trim();
   try {
@@ -427,9 +446,10 @@ function boot() {
     cmpSel: $('cmp-base'),
   });
   playback.init({
-    playWavBtn: $('btn-play-wav'),
+    playBtn: $('btn-play'),
+    engineBtn: $('btn-engine'),
+    followBtn: $('btn-follow'),
     stopBtn: $('btn-stop'),
-    playHostBtn: $('btn-play-host'),
     renderBtn: $('btn-render'),
     loopBtn: $('btn-loop'),      // M-V8 E1：循环开关
     metroBtn: $('btn-metro'),    // M-V8 E1：节拍器开关
@@ -556,7 +576,23 @@ function boot() {
       info += t(' ｜ 编辑：') + (fk.name || ('track ' + store.focus));
     }
     $('single-info').textContent = info;
-    /* v0.2 批C2：副区音轴切换钮（midi×midi 对偶时可见；同音轴 ⇄ 自适配概览） */
+    /* v0.2 批C2：副区下拉 + 音轴切换钮（U2-6） */
+    const spSel = $('split-partner-sel');
+    if (spSel && store.score) {
+      const wantVal = sp ? (sp.kind === 'track' || sp.kind === 'midi' || sp.kind === 'audio' ? String(sp.ti) : '') : '';
+      spSel.innerHTML = '';
+      const o0 = document.createElement('option');
+      o0.value = ''; o0.textContent = t('副区：无');
+      spSel.appendChild(o0);
+      store.score.tracks.forEach((tk, idx) => {
+        if (idx === ti) return;
+        const o = document.createElement('option');
+        o.value = String(idx);
+        o.textContent = t('副区：') + (tk.name || ('track ' + idx));
+        if (wantVal === String(idx)) o.selected = true;
+        spSel.appendChild(o);
+      });
+    }
     const btn = $('btn-split-axis');
     if (btn) {
       const show = !!(tr && tr.kind !== 'audio' && sp && sp.kind === 'midi');
@@ -594,11 +630,37 @@ function boot() {
     lanes.resizeNow();
   }
   $('btn-back-lanes').addEventListener('click', backToLanes);
+  if ($('split-partner-sel')) {
+    $('split-partner-sel').addEventListener('change', (e) => {
+      const v = e.target.value;
+      if (v === '') clearPartner();
+      else setPartner(Number(v));
+      renderSingleHead();
+    });
+  }
   /* v0.2 C2：副区音轴切换（同音轴 ↔ 自适配概览） */
   $('btn-split-axis').addEventListener('click', () => {
     setSplitSameAxis(!store.splitSameAxis);
     renderSingleHead();
   });
+  /* 播放头跟随模式按钮（U2-2） */
+  const followLabels = { page: t('跟随：翻页'), smooth: t('跟随：平滑'), off: t('跟随：关') };
+  const renderFollowBtn = () => {
+    const fb = $('btn-follow');
+    if (!fb) return;
+    fb.textContent = followLabels[store.followMode] || followLabels.page;
+    fb.classList.toggle('on', store.followMode !== 'off');
+    fb.classList.toggle('paused', !!store.followPaused);
+  };
+  if ($('btn-follow')) {
+    $('btn-follow').addEventListener('click', () => {
+      const m = cycleFollowMode();
+      renderFollowBtn();
+      toast(followLabels[m] || m);
+    });
+  }
+  bus.on('viewmode', renderFollowBtn);
+  renderFollowBtn();
   /* E3 段1 / v0.2 C2：单轨内主/副变化（手势交换等）→ 头部同步 */
   bus.on('viewmode', () => { if (store.viewMode === 'single') renderSingleHead(); });
 
@@ -626,42 +688,7 @@ function boot() {
     } catch (e) { setError(e.message); }
   }
   window.__tsovAddFlag = addFlag;   // CDP 实测用（等价键盘路径）
-
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      closeMenus(null);
-      if (!$('dlg-export').hidden) { $('dlg-export').hidden = true; return; }
-      if (!$('dlg-fav').hidden) { $('dlg-fav').hidden = true; return; }
-      if (!$('dlg-del').hidden) { $('dlg-del').hidden = true; return; }
-      if (!$('dlg-keys').hidden) { $('dlg-keys').hidden = true; return; }
-      if (tools.cancelTool()) return;   // M-V8 E5：工具非智能指针 → 先回智能指针
-      backToLanes();
-      return;
-    }
-    /* M-V8 E1：播放/定位快捷键（输入态不劫持；按钮焦点仅对 Space 让位原生激活） */
-    const tgt = e.target || {};
-    const tag = (tgt.tagName || '').toUpperCase();
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tgt.isContentEditable) return;
-    /* M-V8 E6 段3：? = 快捷键浮层开关（无工程也可查） */
-    if (e.key === '?') { e.preventDefault(); toggleKeys(); return; }
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-    if (!store.project) return;
-    if (e.key === ' ') {
-      /* P86b：Space 永远只做「播放当前工程 / 停止并回到本次播放起始点」——
-         即使焦点在按钮上也不触发按钮的原生激活（否则会重放/双触发）。 */
-      e.preventDefault();
-      playback.togglePlay();
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      playback.rewind();
-    } else if (e.key === 'l' || e.key === 'L') {
-      if (!store.loop) { setError(t('先在标尺上右键拖动划循环区间')); return; }
-      setLoopOn(!store.loopOn);
-      toast(store.loopOn ? t('循环开') : t('循环关'));
-    } else if (e.key === 'm' || e.key === 'M') {
-      addFlag(e.shiftKey);
-    }
-  });
+  /* 所有全局快捷键在下方统一经 registerAction + initKeymap() 注册（唯一 keydown 分发器） */
 
   /* ---- M-V8 E6 段2：保存状态徽章（每次编辑即写盘；异常中断可经「回滚」恢复） ---- */
   const saveEl = $('save-state');
@@ -715,71 +742,112 @@ function boot() {
     }
   });
 
-  /* ---- M-V8 E6 段3：快捷键浮层（纯展示；内容 = 已实现键位全景） ---- */
+  /* ---- U2-1：键位中枢 + 快捷键速查浮层（从同一注册表自动生成；零脱节） ---- */
   const dlgKeys = $('dlg-keys');
-  const KEYMAP = [
-    [t('播放 / 定位（全局）'), [
-      ['Space', t('播放 / 停止并回到本次起点')],
-      ['Home', t('回到起点')],
-      ['L', t('循环开 / 关（先划区间）')],
-      ['M / Shift+M', t('建书签旗 / 项目记号')],
-    ]],
-    [t('工具（单轨详情）'), [
-      ['1 – 5', t('智能 / 范围 / 剪刀 / 胶水 / 橡皮')],
-      ['Esc', t('回智能指针 · 关菜单 · 退出单轨')],
-      [t('按住 Alt'), t('临时剪刀')],
-      ['← / →', t('微推一格（Shift = 一小节）')],
-      ['Ctrl+C / X / V / D', t('复制 / 剪切 / 粘贴 / 再制')],
-    ]],
-    [t('鼠标（时间轴 / 卷帘）'), [
-      [t('标尺左键单击 / 拖动'), t('定位播放起点')],
-      [t('标尺右键拖动'), t('划 / 调循环区间')],
-      [t('双击轨道头'), t('进单轨；双击音频波段 = 试听')],
-      [t('单击 / Ctrl+单击 / 双击轨道头'), t('上副区 / 切主降副 / 独立打开（清副区）')],
-      [t('拖动 clip / 音符'), t('移动；拖音符左右缘 = 改时长')],
-      [t('拖 clip 左 / 右缘'), t('修剪入点 / 出点')],
-      [t('拖 clip 上缘两角'), t('淡入 / 淡出')],
-      [t('Alt + 拖 clip 右缘'), t('时间伸缩（0.5×–2×）')],
-      [t('剪刀单击 / Alt + 单击'), t('切分')],
-      [t('Ctrl / Shift / Alt + 滚轮'), t('时间缩放 / 纵向缩放 / 纵向滚动')],
-    ]],
-    [t('本浮层'), [
-      ['?', t('打开 / 关闭速查')],
-    ]],
-  ];
-  function buildKeys() {
-    const body = $('keys-body');
-    body.innerHTML = '';
-    let n = 0;
-    for (const [group, rows] of KEYMAP) {
-      const h = document.createElement('div');
-      h.className = 'k-group';
-      h.textContent = group;
-      body.appendChild(h);
-      for (const [k, desc] of rows) {
-        const row = document.createElement('div');
-        row.className = 'k-row';
-        const kb = document.createElement('kbd');
-        kb.textContent = k;
-        const dd = document.createElement('span');
-        dd.textContent = desc;
-        row.appendChild(kb); row.appendChild(dd);
-        body.appendChild(row);
-        n += 1;
-      }
-    }
-    dlgKeys.dataset.rows = String(n);
-    return n;
-  }
   function toggleKeys(force) {
     const show = force === undefined ? dlgKeys.hidden : !!force;
-    if (show) buildKeys();
+    if (show) renderKeysDialog($('keys-body'), dlgKeys);
     dlgKeys.hidden = !show;
     return show;
   }
   $('btn-keys').addEventListener('click', () => toggleKeys());
   $('keys-close').addEventListener('click', () => toggleKeys(false));
-  window.__tsovKeys = { toggle: toggleKeys, count: () => Number(dlgKeys.dataset.rows) || 0 };   // CDP 实测用
+
+  const reg = registerAction;
+  reg({ id: 'cancel', keys: 'Escape', allowInInput: true, group: t('全局 / 对话'), label: t('关闭弹窗/菜单 · 回智能指针 · 退单轨'), ctx: 'global', run: () => {
+    if (isDialogOpen()) { closeActiveDialog(); return true; }
+    closeMenus(null);
+    timeline.closeBmMenu();
+    if (!$('dlg-export').hidden) { $('dlg-export').hidden = true; return true; }
+    if (!$('dlg-fav').hidden) { $('dlg-fav').hidden = true; return true; }
+    if (!$('dlg-del').hidden) { $('dlg-del').hidden = true; return true; }
+    if (!dlgKeys.hidden) { dlgKeys.hidden = true; return true; }
+    if (tools.cancelTool()) return true;
+    backToLanes();
+    return true;
+  }});
+  reg({ id: 'toggle_keys', keys: '?', group: t('全局 / 对话'), label: t('打开 / 关闭快捷键速查'), ctx: 'global', run: () => toggleKeys() });
+  reg({ id: 'play_toggle', keys: 'Space', group: t('播放 / 定位'), label: t('播放 / 停止并回到本次起点'), ctx: 'project', run: () => playback.togglePlay() });
+  reg({ id: 'rewind', keys: 'Home', group: t('播放 / 定位'), label: t('回到起点'), ctx: 'project', run: () => playback.rewind() });
+  reg({ id: 'loop_toggle', keys: 'L', group: t('播放 / 定位'), label: t('循环开 / 关（先划区间）'), ctx: 'project', run: () => {
+    if (!store.loop) { setError(t('先在标尺上右键拖动划循环区间')); return false; }
+    setLoopOn(!store.loopOn);
+    toast(store.loopOn ? t('循环开') : t('循环关'));
+    return true;
+  }});
+  reg({ id: 'follow_cycle', keys: 'F', group: t('播放 / 定位'), label: t('切换播放头跟随（翻页 / 平滑 / 关）'), ctx: 'project', run: () => {
+    const m = cycleFollowMode();
+    renderFollowBtn();
+    toast(followLabels[m] || m);
+    return m;
+  }});
+  reg({ id: 'bookmark_track', keys: 'M', group: t('播放 / 定位'), label: t('在当前轨插书签旗'), ctx: 'project', run: () => addFlag(false) });
+  reg({ id: 'bookmark_project', keys: 'Shift+M', group: t('播放 / 定位'), label: t('插项目级记号'), ctx: 'project', run: () => addFlag(true) });
+  reg({ id: 'undo', keys: 'Ctrl+Z', group: t('历史 / 视图'), label: t('撤销一步（快照窗口）'), ctx: 'project', run: async () => {
+    if (!store.project) return false;
+    try { await api.undo(store.project); return true; } catch (e) { setError(e.message); return false; }
+  }});
+  reg({ id: 'redo', keys: ['Ctrl+Shift+Z', 'Ctrl+Y'], displayKeys: 'Ctrl+Shift+Z / Ctrl+Y', group: t('历史 / 视图'), label: t('重做一步'), ctx: 'project', run: async () => {
+    if (!store.project) return false;
+    try { await api.redo(store.project); return true; } catch (e) { setError(e.message); return false; }
+  }});
+  reg({ id: 'zoom_in', keys: ['Ctrl+=', 'Ctrl++'], displayKeys: 'Ctrl+=', group: t('历史 / 视图'), label: t('放大时间轴'), ctx: 'project', run: () => setView({ pxPerSec: Math.min(600, store.view.pxPerSec * 1.25) }) });
+  reg({ id: 'zoom_out', keys: 'Ctrl+-', group: t('历史 / 视图'), label: t('缩小时间轴'), ctx: 'project', run: () => setView({ pxPerSec: Math.max(8, store.view.pxPerSec / 1.25) }) });
+  reg({ id: 'fit_view', keys: 'Ctrl+0', group: t('历史 / 视图'), label: t('适配整谱'), ctx: 'project', run: () => {
+    const rc = $('roll').getBoundingClientRect();
+    fitView(rc.width, rc.height);
+  }});
+  reg({ id: 'enter_single', keys: 'Enter', group: t('历史 / 视图'), label: t('总谱进入当前选中轨单轨写谱'), ctx: 'lanes', run: () => {
+    const ti = Number.isInteger(store.selection.track) ? store.selection.track : 0;
+    enterSingle(ti);
+  }});
+  reg({ id: 'tool_smart', keys: '1', group: t('单轨工具与选区'), label: t('智能指针'), ctx: 'single', run: () => tools.setTool('smart') });
+  reg({ id: 'tool_range', keys: '2', group: t('单轨工具与选区'), label: t('范围框选'), ctx: 'single', run: () => tools.setTool('range') });
+  reg({ id: 'tool_scissors', keys: '3', group: t('单轨工具与选区'), label: t('剪刀切分'), ctx: 'single', run: () => tools.setTool('scissors') });
+  reg({ id: 'tool_glue', keys: '4', group: t('单轨工具与选区'), label: t('胶水合并'), ctx: 'single', run: () => tools.setTool('glue') });
+  reg({ id: 'tool_eraser', keys: '5', group: t('单轨工具与选区'), label: t('橡皮擦除'), ctx: 'single', run: () => tools.setTool('eraser') });
+  reg({ id: 'select_all_notes', keys: 'Ctrl+A', group: t('单轨工具与选区'), label: t('全选当前轨音符'), ctx: 'single', run: () => {
+    const ti = store.singleTrack;
+    const tr = store.score && store.score.tracks[ti];
+    if (!tr || !tr.notes) return 0;
+    const all = tr.notes.map((_, i) => i);
+    setSelection(ti, all);
+    return all.length;
+  }});
+  reg({ id: 'quantize', keys: 'Q', group: t('单轨工具与选区'), label: t('量化选区 / 整轨'), ctx: 'single', run: () => tools.doQuantize() });
+  reg({ id: 'nudge_left', keys: 'ArrowLeft', group: t('单轨工具与选区'), label: t('左微推一格'), ctx: 'single', run: () => tools.nudge(-tools.gridStepSec()) });
+  reg({ id: 'nudge_right', keys: 'ArrowRight', group: t('单轨工具与选区'), label: t('右微推一格'), ctx: 'single', run: () => tools.nudge(tools.gridStepSec()) });
+  reg({ id: 'nudge_bar_left', keys: 'Shift+ArrowLeft', group: t('单轨工具与选区'), label: t('左微推一小节'), ctx: 'single', run: () => tools.nudge(-(60 / tempo()) * beatsPerBar()) });
+  reg({ id: 'nudge_bar_right', keys: 'Shift+ArrowRight', group: t('单轨工具与选区'), label: t('右微推一小节'), ctx: 'single', run: () => tools.nudge((60 / tempo()) * beatsPerBar()) });
+  reg({ id: 'transpose_up', keys: 'ArrowUp', group: t('单轨工具与选区'), label: t('选中音升 1 半音'), ctx: 'selection', when: (c) => c.selCount > 0, run: () => applySelectionOp('pitch+1') });
+  reg({ id: 'transpose_down', keys: 'ArrowDown', group: t('单轨工具与选区'), label: t('选中音降 1 半音'), ctx: 'selection', when: (c) => c.selCount > 0, run: () => applySelectionOp('pitch-1') });
+  reg({ id: 'transpose_oct_up', keys: 'Shift+ArrowUp', group: t('单轨工具与选区'), label: t('选中音升八度 (+12)'), ctx: 'selection', when: (c) => c.selCount > 0, run: () => applySelectionOp('oct+1') });
+  reg({ id: 'transpose_oct_down', keys: 'Shift+ArrowDown', group: t('单轨工具与选区'), label: t('选中音降八度 (-12)'), ctx: 'selection', when: (c) => c.selCount > 0, run: () => applySelectionOp('oct-1') });
+  reg({ id: 'velocity_up', keys: 'Alt+ArrowUp', group: t('单轨工具与选区'), label: t('选中音力度 +0.1'), ctx: 'selection', when: (c) => c.selCount > 0, run: () => applySelectionOp('vel+') });
+  reg({ id: 'velocity_down', keys: 'Alt+ArrowDown', group: t('单轨工具与选区'), label: t('选中音力度 -0.1'), ctx: 'selection', when: (c) => c.selCount > 0, run: () => applySelectionOp('vel-') });
+  reg({ id: 'delete', keys: ['Delete', 'Backspace'], displayKeys: 'Delete / Backspace', group: t('单轨工具与选区'), label: t('删除选中音符或选中片段'), ctx: 'selection', run: async () => {
+    if (store.selection && store.selection.indices && store.selection.indices.length) return applySelectionOp('delete');
+    if (store.partSel) return deleteSelectedPart();
+    return false;
+  }});
+  reg({ id: 'copy', keys: 'Ctrl+C', group: t('单轨工具与选区'), label: t('复制选区音符'), ctx: 'single', run: () => tools.copySel() });
+  reg({ id: 'cut', keys: 'Ctrl+X', group: t('单轨工具与选区'), label: t('剪切选区音符'), ctx: 'single', run: () => tools.cutSel() });
+  reg({ id: 'paste', keys: 'Ctrl+V', group: t('单轨工具与选区'), label: t('粘贴到播放头'), ctx: 'single', run: () => tools.pasteTo(store.playhead) });
+  reg({ id: 'duplicate', keys: 'Ctrl+D', group: t('单轨工具与选区'), label: t('紧跟选区再制'), ctx: 'single', run: () => tools.duplicateSel() });
+
+  initKeymap({
+    getContext: () => ({
+      hasProject: !!store.project,
+      viewMode: store.viewMode,
+      selCount: (store.selection && store.selection.indices) ? store.selection.indices.length : 0,
+      hasPartSel: !!store.partSel,
+      modalOpen: isDialogOpen() || !dlgKeys.hidden || !$('dlg-export').hidden || !$('dlg-fav').hidden || !$('dlg-del').hidden,
+    }),
+    isDialogOpen: () => isDialogOpen() || !dlgKeys.hidden || !$('dlg-export').hidden || !$('dlg-fav').hidden || !$('dlg-del').hidden,
+    onAltDown: () => tools.setAltTempScissors(),
+    onToggleKeys: toggleKeys,
+  });
+  renderKeysDialog($('keys-body'), dlgKeys);
 
   /* ---- 导出弹窗（三级；接 host export_matrix） ---- */
   const dlgExport = $('dlg-export');
@@ -832,7 +900,15 @@ function boot() {
   async function doFavorite() {
     if (!store.project) { setError(t('先打开一个工程')); return; }
     let label = '';
-    try { label = (window.prompt(t('收藏命名（可留空 = 默认）：'), '') || '').trim(); } catch (e) { label = ''; }
+    try {
+      const r0 = await askDialog({
+        title: t('收藏当前版本 ★'),
+        label: t('收藏命名（可留空 = 默认）：'),
+        value: '',
+      });
+      if (r0 === null) return;
+      label = r0.trim();
+    } catch (e) { label = ''; }
     /* v0.2 批D（P15）：留空/取消 = 原行为（不带尾标） */
     try {
       const r = await api.favorite(store.project, label || null);
@@ -867,7 +943,7 @@ function boot() {
         del.title = t('删除该收藏（只删标签，不影响版本内容）');
         del.addEventListener('click', async (ev) => {
           ev.stopPropagation();
-          if (!confirm(t('删除收藏 ') + f.tag + ' ？')) return;
+          if (!await confirmDialog({ title: t('删除收藏'), message: t('删除收藏 ') + f.tag + ' ？', danger: true })) return;
           try {
             await api.deleteFavorite(store.project, f.tag);
             toast(t('已删除 ') + f.tag);
@@ -1163,7 +1239,7 @@ function boot() {
       const n = tr.notes[i];
       if (!n) continue;
       if (op === 'pitch-1' || op === 'pitch+1' || op === 'oct-1' || op === 'oct+1') {
-        const d = op === 'pitch-1' ? -1 : op === 'pitch+1' ? 1 : op === 'oct-1' ? -8 : 8;
+        const d = op === 'pitch-1' ? -1 : op === 'pitch+1' ? 1 : op === 'oct-1' ? -12 : 12;
         const base = pendingBase(i, 'pitch', sel.track);
         const cur = (base === null) ? n.pitch_midi : base;
         out.push({ index: i, track: sel.track, action: 'pitch', value: Math.max(0, Math.min(127, cur + d)) });
@@ -1181,38 +1257,35 @@ function boot() {
     return out;
   }
 
-  selBar.addEventListener('click', async (e) => {
-    const btn = e.target.closest('button[data-op]');
-    if (!btn) return;
-    const op = btn.dataset.op;
-    if (op === 'close') { refreshSelBar(); selBar.hidden = true; return; }
-    if (!store.project) return;
-    if ($('ann-mode').checked) {
+  async function applySelectionOp(op) {
+    if (op === 'close') { refreshSelBar(); selBar.hidden = true; return true; }
+    if (!store.project) return false;
+    if ($('ann-mode') && $('ann-mode').checked) {
       const anns = makeAnnotations(op, store.selection);
-      if (!anns) { setError(t('先点选音符')); return; }
-      if (!anns.length) { toast(t('已存在相同标注（未重复挂起）')); return; }
+      if (!anns) { setError(t('先点选音符')); return false; }
+      if (!anns.length) { toast(t('已存在相同标注（未重复挂起）')); return false; }
       const keys = new Set(anns.map((a) => (a.track || 0) + '|' + a.index + '|' + a.action));
       const kept = store.pendingAnnotations.filter((it) => !keys.has((it.ann.track || 0) + '|' + it.ann.index + '|' + it.ann.action));
       setAnnotations(kept.concat(anns.map((a) => ({ ann: a, label: ANN_LABELS[op] || op }))));
       toast(t('已挂起 ') + anns.length + t(' 条标注（') + (ANN_LABELS[op] || op) + t('），随下条对话发送'));
-      return;
+      return true;
     }
     let commands = null, label = '';
+    const count = (store.selection && store.selection.indices) ? store.selection.indices.length : 0;
     if (op === 'delete') {
       commands = selCommands((t, i) => ({ op: 'remove', track: t, index: i }));
       commands = commands ? commands.slice().sort((a, b) => b.index - a.index) : null;  // 降序删，索引不漂移
       label = t('删除选中音');
     } else if (op === 'pitch-1') { commands = selCommands((t, i) => ({ op: 'set_pitch', track: t, index: i, value: '@pitch-1' })); label = t('-1 半音');
     } else if (op === 'pitch+1') { commands = selCommands((t, i) => ({ op: 'set_pitch', track: t, index: i, value: '@pitch+1' })); label = t('+1 半音');
-    } else if (op === 'oct-1') { commands = selCommands((t, i) => ({ op: 'set_pitch', track: t, index: i, value: '@pitch-8' })); label = '-8';
-    } else if (op === 'oct+1') { commands = selCommands((t, i) => ({ op: 'set_pitch', track: t, index: i, value: '@pitch+8' })); label = '+8';
+    } else if (op === 'oct-1') { commands = selCommands((t, i) => ({ op: 'set_pitch', track: t, index: i, value: '@pitch-12' })); label = t('-12 半音');
+    } else if (op === 'oct+1') { commands = selCommands((t, i) => ({ op: 'set_pitch', track: t, index: i, value: '@pitch+12' })); label = t('+12 半音');
     } else if (op === 'vel-') { commands = selCommands((t, i) => ({ op: 'set_velocity', track: t, index: i, value: '@vel-0.1' })); label = t('力度 -0.1');
     } else if (op === 'vel+') { commands = selCommands((t, i) => ({ op: 'set_velocity', track: t, index: i, value: '@vel+0.1' })); label = t('力度 +0.1');
     }
-    if (!commands) return;
-    /* 占位 value 在服务端不可用——先换算成绝对值（读当前谱） */
+    if (!commands) return false;
     const tr = store.score ? store.score.tracks[commands[0].track] : null;
-    if (!tr) return;
+    if (!tr) return false;
     commands.forEach((c) => {
       const n = tr.notes[c.index];
       if (!n) return;
@@ -1225,9 +1298,26 @@ function boot() {
     });
     try {
       const r = await api.postBatch(store.project, label, commands, t('标注：') + label);
-      if (r.applied) toast(t('已执行 ') + label + ' ' + refTag(r));
-      else setError(t('被拒：') + (r.errors || []).join('；'));
-    } catch (err) { setError(err.message); }
+      if (r.applied) {
+        if (op === 'delete') {
+          notifyOk(t('已删除 ') + count + t(' 个音符'), { action: { label: t('撤销'), onClick: () => api.undo(store.project) } });
+        } else {
+          toast(t('已执行 ') + label + ' ' + refTag(r));
+        }
+        return true;
+      } else {
+        setError(t('被拒：') + (r.errors || []).join('；'));
+        return false;
+      }
+    } catch (err) { setError(err.message); return false; }
+  }
+
+  if ($('btn-fav-now')) $('btn-fav-now').addEventListener('click', () => doFavorite());
+
+  selBar.addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-op]');
+    if (!btn) return;
+    await applySelectionOp(btn.dataset.op);
   });
 
   /* M-V3：待发送标注队列（输入框上方） */
@@ -1483,7 +1573,7 @@ function boot() {
       del.title = t('删除书签');
       del.addEventListener('click', async (e) => {
         e.stopPropagation();
-        if (!confirm(t('删除书签「') + (b.label || t('（未命名）')) + '」？')) return;
+        if (!await confirmDialog({ title: t('删除书签'), message: t('删除书签「') + (b.label || t('（未命名）')) + '」？', danger: true })) return;
         try {
           const r = await api.postBatch(store.project, t('删除书签'), [{ op: 'remove_bookmark', track: 0, index: i }], null);
           if (!r.applied) setError(t('被拒：') + (r.errors || []).join('；'));

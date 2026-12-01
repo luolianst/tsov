@@ -6,7 +6,7 @@
 import { t } from './i18n.js';
 
 import { bus } from './events.js';
-import { store, tempo, beatsPerBar, setSelection, toggleRef, setView, bookmarks, setSelBookmark, setError, audioClipsOf } from './state.js';
+import { store, tempo, beatsPerBar, setSelection, setSelectedTracks, toggleSelectedTrack, selectTrackRange, setView, bookmarks, setSelBookmark, setError, audioClipsOf, pauseFollow } from './state.js';
 import { pal, trackColorFor } from './theme.js';
 import { seekTo } from './playback.js';
 import { api } from './api.js';
@@ -155,7 +155,7 @@ export function draw() {
     if (y0 > H) break;
     const trkObj = sc.tracks[ti];
     const trkCol = trackColorFor(trkObj, ti);
-    const selected = store.selection.track === ti;
+    const selected = (store.selectedTracks && store.selectedTracks.has(ti)) || store.selection.track === ti;
     const ref = store.refs.has(ti);   /* v0.2 C2：参照层（空心线框叠加；仅总谱渲染） */
     const touched = store.agentTracks.has(ti);   // 批B B1-3：本轮 agent 改动过
     ctx.fillStyle = ref ? p.rowBlack : p.rollBg;
@@ -271,7 +271,7 @@ export function draw() {
     }
     if (!notes.length) continue;
     const ref = store.refs.has(ti);   /* v0.2 C2：参照层（旧灰叠加） */
-    const selected = store.selection.track === ti;
+    const selected = (store.selectedTracks && store.selectedTracks.has(ti)) || store.selection.track === ti;
     let lo = 127, hi = 0;
     for (const n of notes) { if (n.pitch_midi < lo) lo = n.pitch_midi; if (n.pitch_midi > hi) hi = n.pitch_midi; }
     if (hi <= lo) hi = lo + 1;
@@ -369,6 +369,7 @@ export function init(el, opts) {
       const px = Math.min(600, Math.max(8, store.view.pxPerSec * f));
       setView({ pxPerSec: px, scrollSec: Math.max(0, anchorT - (e.offsetX - KEYS) / px) });
     } else {
+      if (store.playing) pauseFollow();
       setView({ scrollSec: Math.max(0, store.view.scrollSec + e.deltaY * 0.02) });
     }
   }, { passive: false });
@@ -380,8 +381,9 @@ export function init(el, opts) {
     if (fl) { setSelBookmark(fl.i); seekTo(fl.b.start); return; }
     const ti = laneAt(e.offsetY);
     if (ti < 0) return;
-    /* E3 段1 / v0.2 C2：参照层（Ctrl/Shift 单击）——灰显示仅总谱面用；单轨副区改走左栏手势族 */
-    if (e.ctrlKey || e.shiftKey || e.metaKey) { toggleRef(ti); return; }
+    /* D6=A：总谱 Ctrl+单击 = 切换多选，Shift+单击 = 范围多选（参照层改走轨头右键与三态按钮） */
+    if (e.ctrlKey || e.metaKey) { toggleSelectedTrack(ti); return; }
+    if (e.shiftKey) { selectTrackRange(ti); return; }
     const trk = store.score && store.score.tracks[ti];
     /* S3.3：Part 整块命中（总谱内不可编辑音符，整块都可拖） */
     if (trk && trk.kind !== 'audio' && !isPartDragging()) {
@@ -408,9 +410,11 @@ export function init(el, opts) {
         return;
       }
       clearSel();
+      setSelectedTracks([ti]);
       setSelection(ti, []);
       return;
     }
+    setSelectedTracks([ti]);
     setSelection(ti, []);
     clearPartSel();
   });

@@ -11,7 +11,7 @@ import { t } from './i18n.js';
 
 import { bus } from './events.js';
 import { api } from './api.js';
-import { store, setError } from './state.js';
+import { store, setError, clearDiff, toast, favSource } from './state.js';
 import { itemCard, refreshStaging } from './staging.js';   // D 件：配器/链/已处置 → 复用完整操作区；E 件：数据订阅保活
 
 const VIEW_KEY = 'tsov-rail-view';            // 切换态记忆（C 件 §5）
@@ -24,6 +24,8 @@ const TUNE_KIND_TEXT = { level: t('电平'), pan: t('声像'), effect: t('效果
 
 let panelEl = null;
 let viewEl = null;
+let histEl = null;
+let histListEl = null;
 let feedEl = null;
 let badgeEl = null;
 let cache = { rounds: [], entries: [], items: [] };
@@ -382,17 +384,88 @@ export function isStepsVisible() {
   return !!(panelEl && panelEl.classList.contains('view-steps'));
 }
 
+let histGen = 0;
+async function refreshHistoryList() {
+  if (!histListEl) return;
+  const gen = ++histGen;
+  histListEl.innerHTML = '';
+  if (!store.project) {
+    histListEl.appendChild(el('div', 'step-empty', t('打开工程后可查看版本时间线')));
+    return;
+  }
+  const rows = [];
+  try {
+    const w = await api.getWindow(store.project);
+    if (gen !== histGen) return;
+    for (const ent of (w.entries || []).slice().reverse()) {
+      rows.push({ kind: 'win', seq: ent.seq, label: ent.label || ('#' + ent.seq), meta: t('快照窗口') });
+    }
+  } catch (e) { /* 忽略 */ }
+  try {
+    const rf = await api.favorites(store.project);
+    if (gen !== histGen) return;
+    for (const f of (rf.favorites || [])) {
+      rows.push({ kind: 'fav', rev: f.tag, label: '★ ' + favSource(f.tag) + ' · ' + String(f.tag).replace(/^fav\//, ''), meta: f.info || t('收藏') });
+    }
+  } catch (e) { /* 忽略 */ }
+  for (const line of (store.gitLog || [])) {
+    const parts = line.split(' ');
+    rows.push({ kind: 'git', rev: parts[0], label: line, meta: t('git 版本') });
+  }
+  if (!rows.length) {
+    histListEl.appendChild(el('div', 'step-empty', t('（暂无历史版本）')));
+    return;
+  }
+  for (const r of rows.slice(0, 60)) {
+    const row = el('div', 'hist-item');
+    const info = el('div', 'hist-info');
+    info.appendChild(el('div', 'hist-title', r.label));
+    info.appendChild(el('div', 'hist-meta', r.meta));
+    row.appendChild(info);
+    if (r.rev) {
+      const listen = el('button', 'ac-btn', t('试听'));
+      listen.onclick = () => {
+        const a = new Audio();
+        a.src = api.wavUrlRev(store.project, r.rev) + '&v=' + Date.now();
+        a.play().catch((err) => setError(t('听旧版失败：') + err.message));
+      };
+      row.appendChild(listen);
+    }
+    const rst = el('button', 'ac-btn', t('恢复'));
+    rst.onclick = async () => {
+      try {
+        if (r.kind === 'win') {
+          await api.restoreWindow(store.project, r.seq);
+          clearDiff();
+          toast(t('已恢复到快照 #') + r.seq);
+        } else {
+          await api.rollback(store.project, r.rev);
+          clearDiff();
+          toast(t('已回滚到 ') + r.rev);
+        }
+      } catch (err) { setError(err.message); }
+    };
+    row.appendChild(rst);
+    histListEl.appendChild(row);
+  }
+}
+
 export function switchView(v) {
   if (!panelEl) return;
-  const steps = v === 'steps';
-  panelEl.classList.toggle('view-steps', steps);
-  if (viewEl) viewEl.hidden = false;   // 首切揭幕（初始 hidden 防首屏闪烁）
+  const mode = (v === 'steps' || v === 'history') ? v : 'chat';
+  panelEl.classList.toggle('view-steps', mode === 'steps');
+  panelEl.classList.toggle('view-history', mode === 'history');
+  if (viewEl) viewEl.hidden = mode !== 'steps';
+  if (histEl) histEl.hidden = mode !== 'history';
   document.querySelectorAll('#sp-tabs .sp-tab').forEach((b) => {
-    b.classList.toggle('active', b.dataset.view === (steps ? 'steps' : 'chat'));
+    b.classList.toggle('active', b.dataset.view === mode);
   });
-  try { localStorage.setItem(VIEW_KEY, steps ? 'steps' : 'chat'); } catch (e) { /* 隐私模式忽略 */ }
-  if (steps) refreshSteps();
-  else refreshBadge();
+  try { localStorage.setItem(VIEW_KEY, mode); } catch (e) { /* 隐私模式忽略 */ }
+  if (mode === 'steps') refreshSteps();
+  else {
+    refreshBadge();
+    if (mode === 'history') refreshHistoryList();
+  }
 }
 
 function syncSnapshot() {
@@ -409,6 +482,8 @@ function syncSnapshot() {
 export function initStepsPanel() {
   panelEl = document.getElementById('chat-panel');
   viewEl = document.getElementById('steps-view');
+  histEl = document.getElementById('history-view');
+  histListEl = document.getElementById('history-list');
   badgeEl = document.getElementById('sp-badge');
   if (!panelEl || !viewEl) return;
   feedEl = el('div', 'steps-feed');
@@ -420,7 +495,8 @@ export function initStepsPanel() {
   bus.on('agent_answer', scheduleRefresh);
   bus.on('action_undone', scheduleRefresh);   // E 件：撤销本轮 → 全链置灰刷新
   bus.on('staging', scheduleRefresh);
-  bus.on('state', scheduleRefresh);
+  bus.on('state', () => { scheduleRefresh(); if (panelEl.classList.contains('view-history')) refreshHistoryList(); });
+  bus.on('state_updated', () => { if (panelEl.classList.contains('view-history')) refreshHistoryList(); });
   /* E 件：接管原「AI」页签的数据订阅（initStaging 裁撤后的语义迁移） */
   bus.on('chain', () => { if (store.project) { scheduleRefresh(); refreshStaging(); } });        // 链跑完 → 新产物
   bus.on('tune_updated', () => { if (store.project) { scheduleRefresh(); refreshStaging(); } });  // 他通道（agent/REST）调参
@@ -430,6 +506,9 @@ export function initStepsPanel() {
     if (((ev && ev.owner) || '') !== 'steps' && chipAudio) { try { chipAudio.pause(); } catch (e) { /* */ } chipAudio = null; }
   });
   let saved = 'chat';
-  try { saved = localStorage.getItem(VIEW_KEY) === 'steps' ? 'steps' : 'chat'; } catch (e) { /* */ }
+  try {
+    const raw = localStorage.getItem(VIEW_KEY);
+    if (raw === 'steps' || raw === 'history') saved = raw;
+  } catch (e) { /* */ }
   switchView(saved);
 }

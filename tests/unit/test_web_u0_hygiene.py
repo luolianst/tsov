@@ -21,10 +21,10 @@ def test_tools_js_has_no_hardcoded_sample_rate_chip():
 
 def test_index_html_play_tooltips_and_single_snap_control():
     html = (_STATIC / "index.html").read_text(encoding="utf-8")
-    m_wav = re.search(r'id="btn-play-wav"[^>]*title="([^"]+)"', html)
-    m_host = re.search(r'id="btn-play-host"[^>]*title="([^"]+)"', html)
-    assert m_wav is not None and "Space" not in m_wav.group(1)
-    assert m_host is not None and "Space" in m_host.group(1)
+    m_play = re.search(r'id="btn-play"[^>]*title="([^"]+)"', html)
+    m_eng = re.search(r'id="btn-engine"', html)
+    assert m_play is not None and "Space" in m_play.group(1)
+    assert m_eng is not None
     assert 'id="snap-sel"' not in html
     assert 'id="tl-snap"' in html and 'id="tl-grid"' in html
 

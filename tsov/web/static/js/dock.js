@@ -8,6 +8,7 @@ import { store, setError, refTag } from './state.js';
 import { themeName, trackColorFor } from './theme.js';
 import { initChain, enterChain } from './chain.js';
 import { openPluginEditor } from './warnings.js';
+import { askDialog } from './dialog.js';
 
 let dockEl = null, chanPane = null, fxPane = null, srcPane = null, mixPane = null, hintEl = null;
 let recPane = null;
@@ -160,8 +161,11 @@ function renderFx() {
   add.onclick = async () => {
     const v = Object.assign({}, tbase, { type: kindSel.value });
     if (kindSel.value === 'vst3') {
-      const p = window.prompt(t('vst3 效果：内层二进制路径（相对仓库或绝对路径）'),
-        'vendor/vst3/TAL-Chorus-LX.vst3/Contents/x86_64-win/TAL-Chorus-LX.vst3');
+      const p = await askDialog({
+        title: t('添加 VST3 效果器'),
+        label: t('vst3 效果：内层二进制路径（相对仓库或绝对路径）'),
+        value: 'vendor/vst3/TAL-Chorus-LX.vst3/Contents/x86_64-win/TAL-Chorus-LX.vst3',
+      });
       if (!p || !p.trim()) return;
       v.params = { path: p.trim() };
     }
@@ -316,8 +320,12 @@ async function loadTemplates() {
 
 async function saveCurrentTemplate() {
   if (!store.project) return;
-  const name = prompt(t('模板名称（只存轨布局，不存音符）'), tplName || (store.project + '-layout'));
-  if (!name) return;
+  const name = await askDialog({
+    title: t('保存轨道模板'),
+    label: t('模板名称（只存轨布局，不存音符）'),
+    value: tplName || (store.project + '-layout'),
+  });
+  if (!name || !name.trim()) return;
   try {
     const r = await api.saveTemplate(store.project, { name, title: name, overwrite: false });
     tplName = name;
@@ -568,10 +576,14 @@ function _sourceRowEl(s, listEl) {
       const rl = document.createElement('button');
       rl.textContent = t('重链');
       rl.onclick = async () => {
-        const p = prompt(t('输入新路径（VST3 bundle / SFZ / SF2）'), s.path);
-        if (!p) return;
+        const p = await askDialog({
+          title: t('重链音源'),
+          label: t('输入新路径（VST3 bundle / SFZ / SF2）'),
+          value: s.path,
+        });
+        if (!p || !p.trim()) return;
         try {
-          await api.relinkSource(s.id, p);
+          await api.relinkSource(s.id, p.trim());
           bus.dispatch('toast', t('已重链：') + s.name);
           await loadSourceLibrary();
         } catch (e) { setError(t('重链：') + e.message); }

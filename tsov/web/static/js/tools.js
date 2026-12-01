@@ -7,6 +7,7 @@ import { t } from './i18n.js';
 import { bus } from './events.js';
 import { api } from './api.js';
 import { store, setTool, setClipboard, setSnap, setError, refTag, toast, tempo, beatsPerBar, scoreBounds, timeSig, setAutoLane, trackLanes } from './state.js';
+import { notifyOk } from './notify.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -76,7 +77,7 @@ export function init(els) {
   fillAutoParamOptions();
   for (const topic of ['meta', 'viewmode', 'batch_applied', 'state']) bus.on(topic, fillAutoParamOptions);
 
-  document.addEventListener('keydown', onKeydown);
+  /* Alt 临时剪刀的松键恢复由 tools 保留；所有 keydown 统一交 keymap.js 分发 */
   document.addEventListener('keyup', (e) => {
     if (e.key === 'Alt' && altTemp) { altTemp = false; setTool(prevTool || 'smart'); }
   });
@@ -221,7 +222,17 @@ function copySel() {
   return s;
 }
 
-async function cutSel() {
+export function setAltTempScissors() {
+  if (store.viewMode === 'single' && !altTemp) {
+    altTemp = true;
+    prevTool = store.tool;
+    if (store.tool !== 'scissors') setTool('scissors');
+    return true;
+  }
+  return false;
+}
+
+export async function cutSel() {
   const s = copySel();
   if (!s) return;
   const idxs = s.indices.slice().sort((a, b) => b - a);   // 降序：索引不漂移
@@ -229,8 +240,11 @@ async function cutSel() {
     const r = await api.postBatch(store.project, t('剪切 ') + idxs.length + t(' 音'),
       idxs.map((i) => ({ op: 'remove', track: s.track, index: i })), t('剪切：') + idxs.length + t(' 音'));
     if (!r.applied) setError(t('被拒：') + (r.errors || []).join('；'));
+    else notifyOk(t('已剪切 ') + idxs.length + t(' 音'), { action: { label: t('撤销'), onClick: () => api.undo(store.project) } });
   } catch (e) { setError(e.message); }
 }
+
+export { setTool, doQuantize, nudge, copySel, pasteTo, duplicateSel, gridStepSec };
 
 async function duplicateSel() {
   const s = selNotes();
@@ -261,49 +275,4 @@ async function pasteTo(t0) {
   } catch (e) { setError(e.message); }
 }
 
-/* ---- 键盘 ---- */
-function onKeydown(e) {
-  /* 按住 Alt = 临时剪刀（松回原工具） */
-  if (e.key === 'Alt' && !e.ctrlKey && !e.metaKey) {
-    if (store.viewMode === 'single' && !isInput(e.target) && !altTemp) {
-      altTemp = true;
-      prevTool = store.tool;
-      if (store.tool !== 'scissors') setTool('scissors');
-      e.preventDefault();
-    }
-    return;
-  }
-  if (isInput(e.target)) return;
-
-  /* Ctrl 组合：剪贴板（仅卷帘视图） */
-  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
-    if (!e.shiftKey && store.viewMode === 'single' && store.score && store.project) {
-      const k = String(e.key || '').toLowerCase();
-      if (k === 'c' || k === 'x' || k === 'v' || k === 'd') {
-        e.preventDefault();
-        if (k === 'c') copySel();
-        else if (k === 'x') cutSel();
-        else if (k === 'v') pasteTo(store.playhead);
-        else duplicateSel();
-      }
-    }
-    return;
-  }
-  if (e.altKey || e.metaKey) return;
-  if (!store.project || !store.score) return;
-  if (store.viewMode !== 'single') return;   // 工具键仅卷帘生效
-
-  /* 1-5 切换工具 */
-  if (e.key >= '1' && e.key <= '5' && !e.shiftKey) {
-    e.preventDefault();
-    setTool(TOOLS[Number(e.key) - 1][0]);
-    return;
-  }
-  /* 微推：←/→ 一格 · Shift+←/→ 一小节 */
-  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-    e.preventDefault();
-    const dt = (e.key === 'ArrowLeft' ? -1 : 1) *
-      (e.shiftKey ? (60 / tempo()) * beatsPerBar() : gridStepSec());
-    nudge(dt);
-  }
-}
+/* 所有全局快捷键已迁至 keymap.js；此处仅保留供 keymap 与 UI 调用的工具方法 */

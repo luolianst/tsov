@@ -3,10 +3,11 @@ import { t } from './i18n.js';
 
 import { bus } from './events.js';
 import { api } from './api.js';
-import { KEYS_W, store, tempo, beatsPerBar, segments, scoreBounds, setSelection, setError, partnerOf, setPartner, swapMainPartner, toggleRef, setPartnerLane, setAutoLane, trackLanes, refTag, paramLabel, hasVelocityLane, toggleVelocityLane, bookmarks, folderTracks, setLoop, setLoopOn, setSelBookmark, setSelFolder, toggleFolderCollapse, setSingleTrack } from './state.js';
+import { KEYS_W, store, tempo, beatsPerBar, segments, scoreBounds, setSelection, setSelectedTracks, toggleSelectedTrack, selectTrackRange, setError, partnerOf, setPartner, swapMainPartner, toggleRef, cycleTrackVis, setPartnerLane, setAutoLane, trackLanes, refTag, paramLabel, hasVelocityLane, toggleVelocityLane, bookmarks, folderTracks, setLoop, setLoopOn, setSelBookmark, setSelFolder, toggleFolderCollapse, setSingleTrack } from './state.js';
 import { pal, trackColors, trackColorFor } from './theme.js';
 import { seekTo } from './playback.js';
 import { xOf, tOf } from './geom.js';   /* v0.2 批C 前段（R2 地基件）：时间↔x 几何共享 */
+import { askDialog, confirmDialog } from './dialog.js';
 
 let canvas, ctx, W = 0, H = 0, dpr = 1;
 
@@ -500,9 +501,11 @@ function renderTracks(el) {
     }
     const item = document.createElement('div');
     item.className = 'track-item' + (store.hiddenTracks.has(ti) ? ' hidden-track' : '') +
+      (store.refs.has(ti) ? ' ref-track' : '') +
       (tr.folder && store.collapsedFolders.has(tr.folder) ? ' fold-hidden' : '') +
       (isMain ? ' main-track' : '') + (isPartner ? ' is-overlay' : '') +
       (store.agentTracks.has(ti) ? ' agent-touched' : '') +          // 批B B1-3：agent 改动标记
+      (store.selectedTracks && store.selectedTracks.has(ti) ? ' multi-sel' : '') +
       (store.selection.track === ti ? ' selected' : '');
     item.dataset.track = String(ti);
     /* v0.2 批C 后段（P4）：轨拖拽重排 / 拖入文件夹 */
@@ -558,15 +561,16 @@ function renderTracks(el) {
     name.className = 'track-name';
     name.textContent = tr.name || ('track ' + ti);
     const eye = document.createElement('button');
-    eye.className = 'track-eye';
-    eye.textContent = store.hiddenTracks.has(ti) ? '🚫' : '👁';
-    eye.title = t('显示/隐藏该轨');
+    const isHidden = store.hiddenTracks.has(ti);
+    const isRefTr = store.refs.has(ti);
+    eye.className = 'track-eye' + (isRefTr ? ' is-ref' : '') + (isHidden ? ' is-hidden' : '');
+    const eyeIcon = isHidden ? 'eye-off' : (isRefTr ? 'layers' : 'eye');
+    eye.innerHTML = '<svg class="ic" aria-hidden="true"><use href="icons.svg#' + eyeIcon + '"/></svg>';
+    eye.title = isHidden ? t('当前：隐藏（点击显示）') : (isRefTr ? t('当前：参照层（点击隐藏）') : t('当前：正常显示（点击设为参照层）'));
     eye.onclick = (e) => {
       e.stopPropagation();
-      if (store.hiddenTracks.has(ti)) store.hiddenTracks.delete(ti);
-      else store.hiddenTracks.add(ti);
+      cycleTrackVis(ti);
       renderTracks(el);
-      bus.dispatch('view');
     };
     /* v0.2 C2（F4）：道列表展开钮（有道的轨才显示） */
     if (lanesOfTr.length) {
@@ -627,14 +631,16 @@ function renderTracks(el) {
     item.appendChild(body);
     item.addEventListener('click', (e) => {
       if (e.target.closest('button')) return;
-      /* v0.2 C2 手势族：单轨 = 单击留而不切（副位）/ Ctrl+单击切且留（升主降副）；总谱 = Ctrl/Shift 参照层 */
+      /* D6=A：总谱 Ctrl/Shift+单击 = 多选轨；单轨 = 单击留而不切（副位）/ Ctrl+单击切主降副 */
       if (single) {
         if (ti === store.singleTrack) { setSelection(ti, []); return; }
         if (e.ctrlKey || e.metaKey) { swapMainPartner(ti); return; }
         setPartner(ti);
         return;
       }
-      if (e.ctrlKey || e.metaKey || e.shiftKey) { toggleRef(ti); return; }
+      if (e.ctrlKey || e.metaKey) { toggleSelectedTrack(ti); return; }
+      if (e.shiftKey) { selectTrackRange(ti); return; }
+      setSelectedTracks([ti]);
       setSelection(ti, []);
     });
     item.addEventListener('dblclick', (e) => {
@@ -662,8 +668,12 @@ function renderTracks(el) {
         ]) : []),
         {
           label: t('文件夹归属…'),
-          fn: () => {
-            const v0 = prompt(t('归入文件夹（留空 = 移出；单层，不嵌套）：'), cur);
+          fn: async () => {
+            const v0 = await askDialog({
+              title: t('文件夹归属'),
+              label: t('归入文件夹（留空 = 移出；单层，不嵌套）：'),
+              value: cur,
+            });
             if (v0 === null) return;
             const v = v0.trim();
             if (v === cur) return;
@@ -676,13 +686,28 @@ function renderTracks(el) {
           },
         },
         {
+          label: store.refs.has(ti) ? t('取消参照层') : t('设为参照层'),
+          fn: () => toggleRef(ti),
+        },
+        {
+          label: t('在副区打开'),
+          fn: () => {
+            if (store.viewMode !== 'single' && onEnter) onEnter(store.singleTrack);
+            setPartner(ti);
+          },
+        },
+        {
           label: t('添加自动化道…'),
           fn: () => openBmMenu(e.clientX, e.clientY, lanePickerItems(ti, tr)),
         },
         {
           label: t('重命名…'),
-          fn: () => {
-            const v0 = prompt(t('新轨道名：'), tr.name || '');
+          fn: async () => {
+            const v0 = await askDialog({
+              title: t('重命名轨道'),
+              label: t('新轨道名：'),
+              value: tr.name || '',
+            });
             if (v0 === null) return;
             const v = v0.trim();
             if (!v || v === tr.name) return;
@@ -696,9 +721,14 @@ function renderTracks(el) {
         },
         {
           label: t('删除轨道'),
-          fn: () => {
-            if (!confirm(t('删除轨道「') + tname + '」？' + (nTracks <= 1 ? t('（最后一条音轨，工程将变空！）') : '') +
-                         t('（书签引用一并清理；可 Ctrl+Z 撤销）'))) return;
+          fn: async () => {
+            const ok = await confirmDialog({
+              title: t('删除轨道'),
+              message: t('删除轨道「') + tname + '」？' + (nTracks <= 1 ? t('（最后一条音轨，工程将变空！）') : '') +
+                       t('（书签引用一并清理；可 Ctrl+Z 撤销）'),
+              danger: true,
+            });
+            if (!ok) return;
             api.postBatch(store.project, t('删除轨道'), [{ op: 'remove_track', track: ti }], null)
               .then((r) => {
                 if (!r.applied) { setError(t('被拒：') + (r.errors || []).join('；')); return; }
@@ -1061,7 +1091,7 @@ async function patchBookmark(i, value) {
 async function removeBookmarkAt(i) {
   const bms = bookmarks();
   if (!(i >= 0 && i < bms.length)) return;
-  if (!confirm(t('删除书签「') + (bms[i].label || t('（未命名）')) + '」？')) return;
+  if (!await confirmDialog({ title: t('删除书签'), message: t('删除书签「') + (bms[i].label || t('（未命名）')) + '」？', danger: true })) return;
   try {
     const r = await api.postBatch(store.project, t('删除书签'), [{ op: 'remove_bookmark', track: 0, index: i }], null);
     if (!r.applied) setError(t('被拒：') + (r.errors || []).join('；'));
@@ -1104,7 +1134,6 @@ export function initMarkers(markersCanvas) {
   for (const topic of ['state', 'view', 'playhead', 'markers']) bus.on(topic, drawMarkers);
 
   document.addEventListener('mousedown', (e) => { if (menuEl && !menuEl.contains(e.target)) closeBmMenu(); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeBmMenu(); });
 
   let mdrag = null;
 

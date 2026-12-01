@@ -3,7 +3,7 @@ import { t } from './i18n.js';
 
 import { bus } from './events.js';
 import { api } from './api.js';
-import { KEYS_W, store, scoreBounds, tempo, beatsPerBar, setSelection, setView, refTag, setRange, splitPartner, setSplitRatio, setSingleTrack, fitViewTrack, audioClipsOf, setFocus, swapMainPartner, paramRange, paramLabel } from './state.js';
+import { KEYS_W, store, scoreBounds, tempo, beatsPerBar, setSelection, setView, refTag, setRange, splitPartner, setSplitRatio, setSingleTrack, fitViewTrack, audioClipsOf, setFocus, swapMainPartner, paramRange, paramLabel, pauseFollow } from './state.js';
 import { peaksGet } from './peaks.js';   /* E3 段1：单轨波形峰值（公共管线） */
 import { xOf, tOf } from './geom.js';   /* v0.2 批C 前段（R2 地基件）：时间↔x 几何共享 */
 import { clipHitBand, beginAudioDrag, updateAudioDrag, finishAudioDrag, isDragging, dragPreviewOf, selOf, clearSel, splitClipAt, drawClipBlocks } from './audio_edit.js';   /* E6 段1 补：音频 clip 手势引擎（单轨/总谱共用） */
@@ -906,6 +906,7 @@ export function init(rollCanvas) {
       setView({ pxPerSemi: ps, midiTop: anchorM + e.offsetY / ps });
     } else {
       const dx = e.deltaY !== 0 ? e.deltaY : e.deltaX;   /* 横向拨轮/触控板横滑（deltaX）同义支持 */
+      if (store.playing) pauseFollow();
       setView({ scrollSec: Math.max(0, store.view.scrollSec + dx * 0.02) });
     }
   }, { passive: false });
@@ -914,6 +915,7 @@ export function init(rollCanvas) {
     /* 中键拖动 = 平移视图（DAW 习惯；与滚轮平移同语义；preventDefault 抑制浏览器自动滚动） */
     if (e.button === 1) {
       e.preventDefault();
+      if (store.playing) pauseFollow();
       const startX = e.clientX;
       const startScroll = store.view.scrollSec;
       const move = (ev) => {
