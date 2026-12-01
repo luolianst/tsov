@@ -3,7 +3,9 @@
 import { t, initI18n, getLang, setLang } from './i18n.js';
 import { api } from './api.js';
 import { bus, connectEvents } from './events.js';
-import { store, setState, setError, toast, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, setSelection, splitPartner, setPartner, clearPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs, tempo, beatsPerBar, cycleFollowMode } from './state.js';
+import { KEYS_W, store, setState, setError, toast, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, setSelection, splitPartner, setPartner, clearPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs, tempo, beatsPerBar, cycleFollowMode } from './state.js';
+import { xOf } from './geom.js';
+import { bumpPlayheadMove } from './render/scheduler.js';
 import * as roll from './roll.js';
 import * as timeline from './timeline.js';
 import * as dock from './dock.js';
@@ -1621,7 +1623,25 @@ function boot() {
   bus.on('error', showError);
   bus.on('toast', showToast);
 
-  initStepsPanel();   // 对话产物流 C 件：右栏双 tab（对话|步骤）+ 步骤视图
+  initStepsPanel();   // 对话产物流 C 件：右栏 tab + 步骤/历史视图
+
+  /* U3-1：GPU DOM 播放头同步（只更新 transform，零重绘底布） */
+  const phEl = $('stage-playhead');
+  function syncPlayheadDom() {
+    if (!phEl) return;
+    if (!store.score) { phEl.hidden = true; return; }
+    const stage = $('stage-body');
+    const sw = stage ? stage.getBoundingClientRect().width : 0;
+    const px = xOf(store.playhead || 0);
+    if (!Number.isFinite(px) || px < KEYS_W || (sw > 0 && px > sw)) {
+      phEl.hidden = true;
+      return;
+    }
+    phEl.hidden = false;
+    phEl.style.transform = `translate3d(${Math.round(px)}px, 0, 0)`;
+    bumpPlayheadMove();
+  }
+  for (const topic of ['playhead', 'view', 'viewmode', 'playing', 'state']) bus.on(topic, syncPlayheadDom);
 
   initWarnings($('warn-card'));   // P62a（10-14）：插件静音警告卡
 

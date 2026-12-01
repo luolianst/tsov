@@ -114,6 +114,7 @@ function startEditorWatch(isSettled) {
   stopEditorWatch();
   const t0 = Date.now();
   watchTimer = setInterval(async () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     if (!store.project || Date.now() - t0 > 15 * 60 * 1000) { stopEditorWatch(); return; }
     try {
       const r = await api.editorStatus(store.project);

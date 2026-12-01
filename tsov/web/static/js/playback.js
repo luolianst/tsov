@@ -277,8 +277,10 @@ function tick() {
     setPlayhead(loopedPos((performance.now() - hostT0) / 1000));
   }
   followStep();
-  if (store.playing) metroTick();
-  meterTick();                      // E5 段2：电平表（试听通路；停止时自然衰减到 0）
+  if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+    if (store.playing) metroTick();
+    meterTick();                    // E5 段2：电平表（试听通路；后台标签页节流跳过）
+  }
   rafId = requestAnimationFrame(tick);
 }
 

@@ -3,7 +3,8 @@ import { t } from './i18n.js';
 
 import { bus } from './events.js';
 import { api } from './api.js';
-import { KEYS_W, store, scoreBounds, tempo, beatsPerBar, setSelection, setView, refTag, setRange, splitPartner, setSplitRatio, setSingleTrack, fitViewTrack, audioClipsOf, setFocus, swapMainPartner, paramRange, paramLabel, pauseFollow } from './state.js';
+import { KEYS_W, store, scoreBounds, tempo, beatsPerBar, setSelection, setView, refTag, setRange, splitPartner, setSplitRatio, setSingleTrack, fitViewTrack, audioClipsOf, setFocus, swapMainPartner, paramRange, paramLabel, pauseFollow, lowerBoundStart } from './state.js';
+import { createScheduler, bumpBaseDraw } from './render/scheduler.js';
 import { peaksGet } from './peaks.js';   /* E3 段1：单轨波形峰值（公共管线） */
 import { xOf, tOf } from './geom.js';   /* v0.2 批C 前段（R2 地基件）：时间↔x 几何共享 */
 import { clipHitBand, beginAudioDrag, updateAudioDrag, finishAudioDrag, isDragging, dragPreviewOf, selOf, clearSel, splitClipAt, drawClipBlocks } from './audio_edit.js';   /* E6 段1 补：音频 clip 手势引擎（单轨/总谱共用） */
@@ -16,6 +17,7 @@ const BLACK = new Set([1, 3, 6, 8, 10]);
 const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
 let canvas, ctx, W = 0, H = 0, dpr = 1;
+const sched = createScheduler();
 
 /* v0.2 批C 前段（R2 地基件）：几何实现抽至 geom.js（单一来源）；下方 re-export 兼容既有外部引用 */
 export { xOf, tOf };
@@ -46,6 +48,7 @@ function rowsVisible() { return Math.ceil(H / store.view.pxPerSemi) + 1; }
 
 export function draw() {
   if (!ctx) return;
+  bumpBaseDraw();
   ctx.clearRect(0, 0, W, H);
 
   const v = store.view;
@@ -117,15 +120,55 @@ export function draw() {
     }
   }
 
-  /* ---- 音符 ---- */
+  /* ---- 音符（U3 二分裁剪 + Path2D 合批） ---- */
   const sel = store.selection;
   if (store.score) {
+    const visT0 = Math.max(0, tOf(KEYS_W));
+    const visT1 = tOf(W);
     store.score.tracks.forEach((tr, ti) => {
       if (store.hiddenTracks.has(ti)) return;
       if (single && ti !== store.singleTrack) return;   /* v0.2 批C2：单轨只画主轨（副区在下区单独绘制） */
       const color = trackColorFor(tr, ti);
-      for (let ni = 0; ni < tr.notes.length; ni++) {
-        const n = tr.notes[ni];
+      const dt = (store.derived && store.derived.perTrack && store.derived.perTrack[ti]) || null;
+      const byStart = dt ? dt.byStart : null;
+      const startIdx = byStart ? lowerBoundStart(byStart, visT0 - dt.maxDur) : 0;
+      const endLen = byStart ? byStart.length : tr.notes.length;
+      const selSet = (sel.track === ti && sel.indices.length) ? new Set(sel.indices) : null;
+
+      if (typeof Path2D !== 'undefined' && !(layers && ti === 0)) {
+        const batchPath = new Path2D();
+        const selPath = selSet ? new Path2D() : null;
+        for (let k = startIdx; k < endLen; k++) {
+          const item = byStart ? byStart[k] : null;
+          const n = item ? item.n : tr.notes[k];
+          const ni = item ? item.idx : k;
+          if (byStart && n.start > visT1) break;
+          const x = xOf(n.start), y = yOf(n.pitch_midi);
+          const w = Math.max(2, (n.end - n.start) * v.pxPerSec), h = v.pxPerSemi - 1;
+          if (x + w < KEYS_W || x > W || y + h < 0 || y > H) continue;
+          batchPath.rect(x, y + 0.5, w, h);
+          if (selSet && selSet.has(ni)) selPath.rect(x + 1, y + 1, Math.max(1, w - 1), Math.max(1, h - 1));
+        }
+        ctx.fillStyle = color;
+        ctx.globalAlpha = 0.92;
+        ctx.fill(batchPath);
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = p.noteStroke;
+        ctx.stroke(batchPath);
+        if (selPath) {
+          ctx.strokeStyle = p.selStroke;
+          ctx.lineWidth = 2;
+          ctx.stroke(selPath);
+          ctx.lineWidth = 1;
+        }
+        return;
+      }
+
+      for (let k = startIdx; k < endLen; k++) {
+        const item = byStart ? byStart[k] : null;
+        const n = item ? item.n : tr.notes[k];
+        const ni = item ? item.idx : k;
+        if (byStart && n.start > visT1) break;
         const x = xOf(n.start), y = yOf(n.pitch_midi);
         const w = Math.max(2, (n.end - n.start) * v.pxPerSec), h = v.pxPerSemi - 1;
         if (x + w < KEYS_W || x > W || y + h < 0 || y > H) continue;
@@ -168,7 +211,7 @@ export function draw() {
         ctx.strokeRect(x + 0.5, y + 0.5, w, h);
 
         /* 选中高亮 */
-        if (sel.track === ti && sel.indices.includes(ni)) {
+        if (selSet && selSet.has(ni)) {
           ctx.strokeStyle = p.selStroke;
           ctx.lineWidth = 2;
           ctx.strokeRect(x + 1, y + 1, w - 1, h - 1);
@@ -404,7 +447,7 @@ function drawRegion(y0, h, ti, trk, role) {
   ctx.restore();
 }
 
-/* E3 段1 / v0.2 C2：分屏尾部（下区 → 分界线 → 全高播放头）；卷帘分支与音频主轨分支共用 */
+/* E3 段1 / v0.2 C2：分屏尾部（播放头移由 GPU DOM #stage-playhead 渲染） */
 function drawSplitTail(single, sp) {
   if (single && sp && store.score) {
     if (sp.kind === 'lane') {
@@ -415,7 +458,6 @@ function drawSplitTail(single, sp) {
     }
     drawSplitBar();
   }
-  drawPlayheadLine();
 }
 
 /* v0.2 C2（F4）：道副区全宽渲染 + 编辑（点=加点 / 拖=移动 / 双击/右键=删点；同 lane_render 口径） */
@@ -883,7 +925,7 @@ export function init(rollCanvas) {
   canvas = rollCanvas;
   ctx = canvas.getContext('2d');
   resize();
-  new ResizeObserver(() => { resize(); draw(); }).observe(canvas);
+  new ResizeObserver(() => { resize(); sched.invalidate('roll', draw, canvas); }).observe(canvas);
 
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
@@ -1205,8 +1247,8 @@ export function init(rollCanvas) {
     if (noteMenu && !noteMenu.contains(e.target)) closeNoteMenu();
   });
 
-  for (const topic of ['state', 'view', 'selection', 'diff', 'playhead', 'playing', 'tool', 'peaks']) {
-    bus.on(topic, draw);
+  for (const topic of ['state', 'view', 'selection', 'diff', 'playing', 'tool', 'peaks']) {
+    bus.on(topic, () => sched.invalidate('roll', draw, canvas));
   }
   /* 修正轮2 / v0.2 C2：总谱 ↔ 单轨切换重绘 + 副区出现/消失时主区重适配 */
   let lastSplit = false;
@@ -1215,7 +1257,7 @@ export function init(rollCanvas) {
     const has = !!(single && splitPartner());
     if (single && has !== lastSplit) { lastSplit = has; refitSplit(); return; }
     lastSplit = has;
-    draw();
+    sched.invalidate('roll', draw, canvas);
   });
 }
 
@@ -1223,5 +1265,5 @@ export function init(rollCanvas) {
 export function resizeNow() {
   if (!canvas) return;
   resize();
-  draw();
+  sched.invalidate('roll', draw, canvas);
 }

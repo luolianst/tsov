@@ -11,6 +11,7 @@ export const store = {
   project: null,
   projects: [],
   score: null,                 // Score JSON（ADR-0005 schema）
+  derived: null,               // U3-2：派生索引缓存 {lo,hi,tEnd,totalNotes,perTrack:[{lo,hi,maxDur,byStart}]}
   summary: '',
   duration: 0,                 // M-V8 E6：总时长（含音频 clip 尾 +1s 释放；服务端 score_duration 口径）
   savedAt: null,               // M-V8 E6 段2：score.json 落盘时间（epoch 秒；顶栏保存徽章）
@@ -161,6 +162,7 @@ export function setState(s, opts) {
   store.score = s.score;
   store.summary = s.summary || '';
   store.duration = Number(s.duration) || 0;   /* M-V8 E6：含音频 clip 尾（fit/时长用） */
+  store.derived = computeDerived(store.score, store.duration);
   store.savedAt = Number(s.saved_at) || null; /* M-V8 E6 段2：保存徽章（服务端 score.json mtime） */
   store.gitLog = s.git_log || [];
   store.history = s.history || { can_undo: false, can_redo: false };
@@ -512,13 +514,6 @@ export function partnerOf() {
   return { kind: tr.kind === 'audio' ? 'audio' : 'midi', ti: p.ti };
 }
 
-/** 清空副区。 */
-export function clearPartner() {
-  if (!store.partner) return;
-  store.partner = null;
-  bus.dispatch('viewmode');
-}
-
 /** 单击（单轨）：留而不切——上副位 / 再点同一轨撤下 / 主轨无操作。 */
 export function setPartner(ti) {
   const t = Math.max(0, ti | 0);
@@ -725,22 +720,62 @@ export function clearRefs() {
 /* M-V3：写谱吸附（比例=拍；0 关 / 0.5 →1/8 / 0.25 →1/16） */
 export function setSnap(frac) { store.snapFrac = Number(frac) || 0; dispatchView(); }
 
-/* 音符域（全轨）：[minMidi, maxMidi] 与总时长 */
-export function scoreBounds() {
-  let lo = 127, hi = 0, tEnd = 0;
-  if (store.score) {
-    for (const tr of store.score.tracks) {
-      for (const n of tr.notes) {
-        if (n.pitch_midi < lo) lo = n.pitch_midi;
-        if (n.pitch_midi > hi) hi = n.pitch_midi;
+export function lowerBoundStart(byStart, targetSec) {
+  if (!byStart || !byStart.length) return 0;
+  let lo = 0;
+  let hi = byStart.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (byStart[mid].n.start < targetSec) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+export function computeDerived(score, duration = 0) {
+  let lo = 127;
+  let hi = 0;
+  let tEnd = 0;
+  let totalNotes = 0;
+  const perTrack = [];
+  if (score && Array.isArray(score.tracks)) {
+    for (const tr of score.tracks) {
+      const notes = Array.isArray(tr.notes) ? tr.notes : [];
+      let tLo = 127;
+      let tHi = 0;
+      let maxDur = 0;
+      const byStart = new Array(notes.length);
+      for (let i = 0; i < notes.length; i++) {
+        const n = notes[i];
+        byStart[i] = { n, idx: i };
+        if (n.pitch_midi < tLo) tLo = n.pitch_midi;
+        if (n.pitch_midi > tHi) tHi = n.pitch_midi;
         if (n.end > tEnd) tEnd = n.end;
+        const d = (n.end || 0) - (n.start || 0);
+        if (d > maxDur) maxDur = d;
       }
+      if (notes.length > 0) {
+        if (tLo < lo) lo = tLo;
+        if (tHi > hi) hi = tHi;
+      }
+      if (tHi <= tLo) {
+        tLo = notes.length ? tLo : 60;
+        tHi = Math.max(tLo + 1, notes.length ? tHi : 72);
+      }
+      byStart.sort((a, b) => a.n.start - b.n.start);
+      totalNotes += notes.length;
+      perTrack.push({ lo: tLo, hi: tHi, maxDur: Math.max(0, maxDur), byStart });
     }
   }
-  /* M-V8 E6：音频 clip 尾并入内容界（服务端 duration 含 +1s 释放尾 → 减回）——纯音频工程 fit/时长正确 */
-  if (store.duration > 1) tEnd = Math.max(tEnd, store.duration - 1.0);
+  if (duration > 1) tEnd = Math.max(tEnd, duration - 1.0);
   if (lo > hi) { lo = 60; hi = 72; }
-  return { lo, hi, tEnd };
+  return { lo, hi, tEnd, totalNotes, perTrack };
+}
+
+/* 音符域（全轨）：[minMidi, maxMidi] 与总时长（U3-2：O(1) 读派生缓存） */
+export function scoreBounds() {
+  const d = store.derived || computeDerived(store.score, store.duration);
+  return { lo: d.lo, hi: d.hi, tEnd: d.tEnd };
 }
 
 /* 适配整谱（调用方给画布尺寸） */
@@ -943,6 +978,10 @@ export function snapshot() {
     playEngine: store.playEngine,
     selectedTracks: Array.from(store.selectedTracks || []),
     refs: Array.from(store.refs || []),
+    perf: {
+      totalNotes: store.derived ? store.derived.totalNotes : 0,
+      hasDerived: !!store.derived,
+    },
     theme: {
       name: themeName(),
       scale: uiScale(),

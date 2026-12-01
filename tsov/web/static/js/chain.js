@@ -73,7 +73,10 @@ export async function refreshChain() {
 
 function ensurePoll() {
   if (pollTimer) return;
-  pollTimer = setInterval(() => { refreshChain(); }, 600);
+  pollTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    refreshChain();
+  }, 600);
 }
 
 function stopPoll() {

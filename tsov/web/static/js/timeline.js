@@ -10,6 +10,12 @@ import { xOf, tOf } from './geom.js';   /* v0.2 批C 前段（R2 地基件）：
 import { askDialog, confirmDialog } from './dialog.js';
 
 let canvas, ctx, W = 0, H = 0, dpr = 1;
+let cachedMonoFont = 'monospace';
+
+function refreshCssMetrics() {
+  if (typeof getComputedStyle === 'undefined') return;
+  cachedMonoFont = getComputedStyle(document.documentElement).getPropertyValue('--font-mono').trim() || 'monospace';
+}
 
 /* v0.2 批C 后段（P4/P5 轨管理）：拖拽状态（dragstart 记源；drop 端兼容 CDP 注入的 dataTransfer） */
 let dragTrack = -1;      // 正在拖的轨 index（-1 = 无）
@@ -119,8 +125,8 @@ export function draw() {
     ctx.fillRect(Math.round(xp), 0, 1, H);
   }
 
-  /* 小节刻度 + 编号；细拍刻度（小节长度按拍号算） */
-  ctx.font = '10px ' + getComputedStyle(document.documentElement).getPropertyValue('--font-mono');
+  /* 小节刻度 + 编号；细拍刻度（小节长度按拍号算；字体走缓存不打样式同步计算） */
+  ctx.font = '10px ' + cachedMonoFont;
   const barS = beat * beatsPerBar();
   let bar = Math.floor(t0 / barS);
   for (; bar * barS <= tMax; bar++) {
@@ -1233,6 +1239,11 @@ export function init(rulerCanvas, trackListEl, segmentsInfoEl, metaInfoEl, opts)
   canvas = rulerCanvas;
   ctx = canvas.getContext('2d');
   onEnter = (opts && opts.onEnter) || null;
+  refreshCssMetrics();
+  if (typeof window !== 'undefined') {
+    window.addEventListener('tsov-theme', refreshCssMetrics);
+    window.addEventListener('tsov-scale', refreshCssMetrics);
+  }
   resize();
   new ResizeObserver(() => { resize(); draw(); }).observe(canvas);
   for (const topic of ['state', 'view', 'playhead', 'markers']) bus.on(topic, draw);

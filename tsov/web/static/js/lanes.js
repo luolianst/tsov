@@ -6,11 +6,12 @@
 import { t } from './i18n.js';
 
 import { bus } from './events.js';
-import { store, tempo, beatsPerBar, setSelection, setSelectedTracks, toggleSelectedTrack, selectTrackRange, setView, bookmarks, setSelBookmark, setError, audioClipsOf, pauseFollow } from './state.js';
+import { store, tempo, beatsPerBar, setSelection, setSelectedTracks, toggleSelectedTrack, selectTrackRange, setView, bookmarks, setSelBookmark, setError, audioClipsOf, pauseFollow, lowerBoundStart } from './state.js';
 import { pal, trackColorFor } from './theme.js';
 import { seekTo } from './playback.js';
 import { api } from './api.js';
 import { xOf, tOf } from './geom.js';   /* v0.2 批C 前段（R2 地基件）：时间↔x 几何共享 */
+import { createScheduler, bumpBaseDraw } from './render/scheduler.js';
 import { clipHitBand, beginAudioDrag, updateAudioDrag, finishAudioDrag, isDragging, dragPreviewOf, setAudioDragTarget, selOf, clearSel, splitClipAt, drawClipBlocks } from './audio_edit.js';   /* E6 段1 补：音频 clip 手势引擎（总谱/单轨共用） */
 import { partsOf, partPreviewFor, partHitBand, beginPartDrag, updatePartDrag, isPartDragging, partSelOf, clearPartSel, drawPartBands, partStripH } from './parts_edit.js';   /* S3.3：Part 顶条手势（与单轨共用） */
 
@@ -20,10 +21,20 @@ const FONT_UI = '11px "Microsoft YaHei UI","PingFang SC","MiSans","HarmonyOS San
 let canvas, ctx, W = 0, H = 0, dpr = 1;
 let onEnter = null;   // 双击回调（main.js 注入）
 let onDropAudio = null;   // M-V8 E2：文件拖入回调（main.js 注入）
+const sched = createScheduler();
+
+let cachedRowH = 46;
+let cachedAgentColor = '#141414';
+
+function refreshCssMetrics() {
+  if (typeof getComputedStyle === 'undefined') return;
+  const st = getComputedStyle(document.documentElement);
+  cachedRowH = Math.max(24, parseInt(st.getPropertyValue('--row-h'), 10) || 46);
+  cachedAgentColor = st.getPropertyValue('--agent').trim() || '#141414';
+}
 
 function rowH() {
-  const v = getComputedStyle(document.documentElement).getPropertyValue('--row-h');
-  return Math.max(24, parseInt(v, 10) || 46);
+  return cachedRowH;
 }
 
 /* UI 修正轮3：纵向滚动偏移（由左栏 #tracks-scroll 驱动；卷帘自身滚轮语义不变）
@@ -131,6 +142,7 @@ function hideTip() { if (tipEl) tipEl.style.display = 'none'; }
 
 export function draw() {
   if (!ctx) return;
+  bumpBaseDraw();
   ctx.clearRect(0, 0, W, H);
   const p = pal();
   const sc = store.score;
@@ -194,8 +206,8 @@ export function draw() {
       ctx.fillRect(dotX, dotY - 1, 8, 2);
       ctx.globalAlpha = 1;
     }
-    if (touched) {   /* 批B B1-3：改动标记（标签槽右缘小方块，agent 语义色） */
-      ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--agent').trim() || trkCol;
+    if (touched) {   /* 批B B1-3：改动标记（标签槽右缘小方块，缓存 agent 语义色） */
+      ctx.fillStyle = cachedAgentColor || trkCol;
       ctx.fillRect(KEYS - 9, dotY - 3, 5, 6);
     }
     /* 行分隔线 */
@@ -270,38 +282,87 @@ export function draw() {
       });
     }
     if (!notes.length) continue;
-    const ref = store.refs.has(ti);   /* v0.2 C2：参照层（旧灰叠加） */
+    const ref = store.refs.has(ti);   /* v0.2 C2：参照层 */
     const selected = (store.selectedTracks && store.selectedTracks.has(ti)) || store.selection.track === ti;
-    let lo = 127, hi = 0;
-    for (const n of notes) { if (n.pitch_midi < lo) lo = n.pitch_midi; if (n.pitch_midi > hi) hi = n.pitch_midi; }
-    if (hi <= lo) hi = lo + 1;
+    const dt = (store.derived && store.derived.perTrack && store.derived.perTrack[ti]) || null;
+    let lo = dt ? dt.lo : 127;
+    let hi = dt ? dt.hi : 0;
+    if (!dt) {
+      for (const n of notes) { if (n.pitch_midi < lo) lo = n.pitch_midi; if (n.pitch_midi > hi) hi = n.pitch_midi; }
+      if (hi <= lo) hi = lo + 1;
+    }
     const yOfM = (m) => y0 + pad + (hi - m) / (hi - lo) * (inner - nh);
     const trkCol = trackColorFor(trk, ti);
     const baseAlpha = selected ? 0.52 : 0.40;
-    ctx.fillStyle = trkCol;
-    ctx.strokeStyle = trkCol;
-    ctx.lineWidth = 1;
-    for (const n of notes) {
-      const x = xOf(n.start);
-      const w = Math.max(2, (n.end - n.start) * v.pxPerSec);
-      if (x + w < KEYS || x > W) continue;
-      const y = yOfM(n.pitch_midi);
+    const visT0 = Math.max(0, tOf(KEYS));
+    const visT1 = tOf(W);
+    const byStart = dt ? dt.byStart : null;
+    const startIdx = byStart ? lowerBoundStart(byStart, visT0 - dt.maxDur) : 0;
+    const endLen = byStart ? byStart.length : notes.length;
+
+    if (typeof Path2D !== 'undefined') {
       if (ref) {
+        const refPath = new Path2D();
+        for (let k = startIdx; k < endLen; k++) {
+          const n = byStart ? byStart[k].n : notes[k];
+          if (byStart && n.start > visT1) break;
+          const x = xOf(n.start);
+          const w = Math.max(2, (n.end - n.start) * v.pxPerSec);
+          if (x + w < KEYS || x > W) continue;
+          const y = yOfM(n.pitch_midi);
+          refPath.rect(x + 0.5, y + 0.5, Math.max(1, w - 1), Math.max(1, nh - 1));
+        }
+        ctx.strokeStyle = trkCol;
+        ctx.lineWidth = 1;
         ctx.globalAlpha = 0.45;
-        ctx.strokeRect(x + 0.5, y + 0.5, Math.max(1, w - 1), Math.max(1, nh - 1));
+        ctx.stroke(refPath);
       } else {
-        const vel = (n.velocity != null) ? Math.max(0.15, Math.min(1, Number(n.velocity))) : 0.8;
-        ctx.globalAlpha = Math.max(0.45, Math.min(0.96, baseAlpha + vel * 0.46));
-        if (ctx.roundRect) {
-          ctx.beginPath();
-          ctx.roundRect(x, y, w, nh, 2);
-          ctx.fill();
+        const buckets = [new Path2D(), new Path2D(), new Path2D(), new Path2D()];
+        const alphas = [0.50, 0.65, 0.80, 0.94];
+        const hasRR = typeof Path2D.prototype.roundRect === 'function';
+        for (let k = startIdx; k < endLen; k++) {
+          const n = byStart ? byStart[k].n : notes[k];
+          if (byStart && n.start > visT1) break;
+          const x = xOf(n.start);
+          const w = Math.max(2, (n.end - n.start) * v.pxPerSec);
+          if (x + w < KEYS || x > W) continue;
+          const y = yOfM(n.pitch_midi);
+          const vel = (n.velocity != null) ? Math.max(0.15, Math.min(1, Number(n.velocity))) : 0.8;
+          const a = Math.max(0.45, Math.min(0.96, baseAlpha + vel * 0.46));
+          const bi = a < 0.58 ? 0 : (a < 0.72 ? 1 : (a < 0.87 ? 2 : 3));
+          const bp = buckets[bi];
+          if (w >= 4 && hasRR) bp.roundRect(x, y, w, nh, 2);
+          else bp.rect(x, y, w, nh);
+        }
+        ctx.fillStyle = trkCol;
+        for (let bi = 0; bi < 4; bi++) {
+          ctx.globalAlpha = alphas[bi];
+          ctx.fill(buckets[bi]);
+        }
+      }
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.fillStyle = trkCol;
+      ctx.strokeStyle = trkCol;
+      ctx.lineWidth = 1;
+      for (let k = startIdx; k < endLen; k++) {
+        const n = byStart ? byStart[k].n : notes[k];
+        if (byStart && n.start > visT1) break;
+        const x = xOf(n.start);
+        const w = Math.max(2, (n.end - n.start) * v.pxPerSec);
+        if (x + w < KEYS || x > W) continue;
+        const y = yOfM(n.pitch_midi);
+        if (ref) {
+          ctx.globalAlpha = 0.45;
+          ctx.strokeRect(x + 0.5, y + 0.5, Math.max(1, w - 1), Math.max(1, nh - 1));
         } else {
+          const vel = (n.velocity != null) ? Math.max(0.15, Math.min(1, Number(n.velocity))) : 0.8;
+          ctx.globalAlpha = Math.max(0.45, Math.min(0.96, baseAlpha + vel * 0.46));
           ctx.fillRect(x, y, w, nh);
         }
       }
+      ctx.globalAlpha = 1;
     }
-    ctx.globalAlpha = 1;
   }
 
   /* ---- M-V8 E1：循环区间淡色带 ---- */
@@ -343,14 +404,7 @@ export function draw() {
     }
   }
 
-  /* ---- 播放头 ---- */
-  const px = xOf(store.playhead);
-  if (px >= KEYS && px <= W) {
-    ctx.strokeStyle = p.playhead;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, H); ctx.stroke();
-    ctx.lineWidth = 1;
-  }
+  /* 播放头已由 GPU DOM 层 #stage-playhead 独立渲染，底布不再重绘播放头 */
 }
 
 export function init(el, opts) {
@@ -358,8 +412,13 @@ export function init(el, opts) {
   onEnter = (opts && opts.onEnter) || null;
   onDropAudio = (opts && opts.onDropAudio) || null;
   ctx = canvas.getContext('2d');
+  refreshCssMetrics();
   resize();
-  new ResizeObserver(() => { resize(); draw(); }).observe(canvas);
+  new ResizeObserver(() => { refreshCssMetrics(); resize(); sched.invalidate('lanes', draw, canvas); }).observe(canvas);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('tsov-theme', refreshCssMetrics);
+    window.addEventListener('tsov-scale', () => { refreshCssMetrics(); sched.invalidate('lanes', draw, canvas); });
+  }
 
   canvas.addEventListener('wheel', (e) => {
     e.preventDefault();
@@ -487,16 +546,17 @@ export function init(el, opts) {
     }
   });
 
-  for (const topic of ['state', 'view', 'selection', 'viewmode', 'playhead', 'playing', 'agenttracks', 'markers', 'peaks']) {
-    bus.on(topic, draw);
+  for (const topic of ['state', 'view', 'selection', 'viewmode', 'playing', 'agenttracks', 'markers', 'peaks']) {
+    bus.on(topic, () => sched.invalidate('lanes', draw, canvas));
   }
 }
 
 /* 修正轮2：外部（main.js 切换显隐后）主动重算尺寸 + 重绘 */
 export function resizeNow() {
   if (!canvas) return;
+  refreshCssMetrics();
   resize();
-  draw();
+  sched.invalidate('lanes', draw, canvas);
 }
 
 /* UI 修正轮3：总谱纵向滚动偏移（左栏轨道面板驱动；__tsovState 快照观测用）
@@ -509,12 +569,13 @@ export function setScrollY(y, maxOverride) {
   store.lanesScroll = v;
   if (v === scrollY) return;
   scrollY = v;
-  draw();
+  sched.invalidate('lanes', draw, canvas);
 }
 
 /* UI 修正轮3.2：左栏真实行布局（main.js 收集推送；文件夹行/折叠/行高差异 → 两栏逐行匹配） */
 export function setRowLayout(map) {
   rowMap = (map && typeof map === 'object') ? map : null;
   store.laneRows = rowMap;   /* __tsovState 快照观测用 */
-  draw();
+  refreshCssMetrics();
+  sched.invalidate('lanes', draw, canvas);
 }

@@ -1312,6 +1312,13 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .warn-card .warn-ft { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
 .warn-card .warn-ft button { font-size: var(--fs-sm); padding: 2px 10px; }
 
+/* ============ UI v2.1 U3：GPU DOM 播放头层 ============ */
+.stage-playhead {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 1.5px;
+  background: var(--accent); pointer-events: none; z-index: 12;
+  will-change: transform;
+}
+
 /* ============ UI v2.1 U2：统一传输 / 多选 / 弹窗 / 通知栈 ============ */
 #btn-play.playing { background: var(--text); color: var(--bg-elev); border-color: var(--text); }
 .engine-badge { font-family: var(--font-mono); font-size: var(--fs-xs); padding: 2px 8px; border-radius: var(--r-pill); color: var(--muted); }
