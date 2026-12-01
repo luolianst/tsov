@@ -1155,4 +1155,16 @@ export const EN = {
   '试听可能无声：存在未处理的插件静音警告（见卡片）': 'Playback may be silent — unhandled plugin silence warning(s) are active (see the card)',
   '打开插件界面失败：': 'Failed to open plugin editor: ',
   '已有插件界面打开中 —— 请先完成该窗口的操作并关闭（一次只能开一个）': 'A plugin editor is already open — finish and close it first (one at a time)',
+  /* UI v2.1 U1：图标按钮去 emoji + 界面缩放 */
+  '文件': 'File',
+  '停止': 'Stop',
+  '总谱': 'Full score',
+  '清空': 'Clear',
+  '智能': 'Smart',
+  '范围': 'Range',
+  '剪刀': 'Scissors',
+  '胶水': 'Glue',
+  '橡皮': 'Eraser',
+  '界面缩放': 'UI scale',
+  '100%（默认）': '100% (default)',
 };

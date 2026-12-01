@@ -8,7 +8,7 @@ import * as roll from './roll.js';
 import * as timeline from './timeline.js';
 import * as dock from './dock.js';
 import * as lanes from './lanes.js';
-import { initTheme, setTheme, themeName, trackColors } from './theme.js';
+import { initTheme, setTheme, themeName, initUiScale, setUiScale, uiScale, trackColorFor } from './theme.js';
 import { initDiffBadge } from './diff.js';
 import * as chat from './chat.js';
 import * as playback from './playback.js';
@@ -375,6 +375,7 @@ function boot() {
     langSel.addEventListener('change', () => { setLang(langSel.value); location.reload(); });
   }
   initTheme();   // UI 批A：浅色默认（?theme= / localStorage 可覆盖）
+  initUiScale(); // UI v2.1：界面缩放（?scale= / localStorage 可覆盖）
   roll.init($('roll'));
   lanes.init($('lanes'), { onEnter: enterSingle, onDropAudio: importAudioFile });
   /* UI 修正轮3.2：把左栏真实行布局（文件夹行/折叠/行高差异）推给卷帘——两栏逐行匹配 */
@@ -475,13 +476,24 @@ function boot() {
   $('mi-fav-restore').addEventListener('click', () => { closeMenus(null); openFavDlg(); });
   $('mi-settings').addEventListener('click', () => { closeMenus(null); menuSet.hidden = false; loadRetentionSet(); loadLlmSet(); });
 
-  /* ---- 主题（◐ 与设置菜单同步） ---- */
+  /* ---- 主题（◐ 与设置菜单同步） + UI 缩放 ---- */
   $('btn-theme').addEventListener('click', () => { setTheme(themeName() === 'dark' ? 'light' : 'dark'); closeMenus(null); });
   const setThemeSel = $('set-theme');
   function syncThemeSel() { if (setThemeSel) setThemeSel.value = (themeName() === 'dark') ? 'dark' : 'light'; }
   if (setThemeSel) setThemeSel.addEventListener('change', () => setTheme(setThemeSel.value));
   window.addEventListener('tsov-theme', () => { syncThemeSel(); bus.dispatch('view'); });
   syncThemeSel();
+
+  const setScaleSel = $('set-ui-scale');
+  function syncScaleSel() { if (setScaleSel) setScaleSel.value = String(uiScale()); }
+  if (setScaleSel) setScaleSel.addEventListener('change', () => setUiScale(setScaleSel.value));
+  window.addEventListener('tsov-scale', () => {
+    syncScaleSel();
+    bus.dispatch('view');
+    bus.dispatch('rowlayout');
+    requestAnimationFrame(() => { roll.resizeNow(); lanes.resizeNow(); });
+  });
+  syncScaleSel();
 
   /* ---- 音符循环开关（默认关；只影响 Part 右缘延伸的重复音符） ---- */
   const setNoteLoop = $('set-note-loop');
@@ -513,9 +525,8 @@ function boot() {
   function renderSingleHead() {
     const ti = store.singleTrack;
     const tr = store.score && store.score.tracks[ti];
-    const tc = trackColors();
     $('single-name').textContent = tr ? (tr.name || ('track ' + ti)) : '—';
-    $('single-chip').style.background = tc[ti % tc.length];
+    $('single-chip').style.background = trackColorFor(tr, ti);
     const inst = (tr && tr.instrument) || {};
     let info = '';
     if (tr) {

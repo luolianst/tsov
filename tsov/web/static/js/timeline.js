@@ -4,7 +4,7 @@ import { t } from './i18n.js';
 import { bus } from './events.js';
 import { api } from './api.js';
 import { KEYS_W, store, tempo, beatsPerBar, segments, scoreBounds, setSelection, setError, partnerOf, setPartner, swapMainPartner, toggleRef, setPartnerLane, setAutoLane, trackLanes, refTag, paramLabel, hasVelocityLane, toggleVelocityLane, bookmarks, folderTracks, setLoop, setLoopOn, setSelBookmark, setSelFolder, toggleFolderCollapse, setSingleTrack } from './state.js';
-import { pal, trackColors } from './theme.js';
+import { pal, trackColors, trackColorFor } from './theme.js';
 import { seekTo } from './playback.js';
 import { xOf, tOf } from './geom.js';   /* v0.2 批C 前段（R2 地基件）：时间↔x 几何共享 */
 
@@ -91,15 +91,16 @@ export function draw() {
     ctx.fillRect(x0, H - 6, x1 - x0, 6);
   }
 
-  /* M-V8 E1：循环区间（整高淡色带 + 左右把手；开启时加深） */
+  /* M-V8 E1：循环区间（整高淡色带 + 左右把手；开启时加深；UI v2.1 中性石墨不抢红） */
   const L = store.loop;
   if (L) {
     const xa = Math.max(KEYS_W, xOf(L.start)), xb = Math.min(W, xOf(L.end));
     if (xb > xa) {
-      ctx.globalAlpha = store.loopOn ? 0.16 : 0.07;
-      ctx.fillStyle = p.playhead;
+      ctx.globalAlpha = store.loopOn ? 0.14 : 0.06;
+      ctx.fillStyle = p.loopFill;
       ctx.fillRect(xa, 0, xb - xa, H);
-      ctx.globalAlpha = store.loopOn ? 0.9 : 0.4;
+      ctx.globalAlpha = store.loopOn ? 0.85 : 0.35;
+      ctx.fillStyle = p.loopBar;
       ctx.fillRect(xa, 0, 2, H);
       ctx.fillRect(xb - 2, 0, 2, H);
       ctx.fillRect(xa, 0, xb - xa, 3);
@@ -408,7 +409,6 @@ function renderTracks(el) {
     el.appendChild(trackAddBtn());
     return;
   }
-  const tc = trackColors();
   const single = store.viewMode === 'single';
   /* M-V8 E1：文件夹分组——记录每个文件夹的首个轨道下标（分组行插在那之前） */
   const firstOf = {};
@@ -547,7 +547,7 @@ function renderTracks(el) {
 
     const chip = document.createElement('span');
     chip.className = 'track-chip';
-    chip.style.background = tc[ti % tc.length];
+    chip.style.background = trackColorFor(tr, ti);
 
     const body = document.createElement('div');
     body.className = 'track-body';

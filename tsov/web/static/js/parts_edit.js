@@ -181,9 +181,9 @@ export function drawPartBands(ctx, o) {
     const isPreview = String(part.id || '').startsWith('__');
     const isSel = o.selId && part.id === o.selId;
 
-    /* 单层浅色 Part 背景（在音符下面；整个块都可拖） */
+    /* 单层极浅 Part 背景（在音符下面，让位给音符前景） */
     ctx.fillStyle = o.col;
-    ctx.globalAlpha = isPreview ? 0.16 : (o.inDrag ? 0.26 : (isSel ? 0.24 : 0.20));
+    ctx.globalAlpha = isPreview ? 0.14 : (o.inDrag ? 0.14 : (isSel ? 0.12 : 0.07));
     if (ctx.roundRect) {
       ctx.beginPath();
       ctx.roundRect(g.x0, bodyY, g.w, bodyH, 4);
@@ -191,6 +191,10 @@ export function drawPartBands(ctx, o) {
     } else {
       ctx.fillRect(g.x0, bodyY, g.w, bodyH);
     }
+    /* 3px 顶部彩条 */
+    ctx.fillStyle = isPreview ? p.playhead : o.col;
+    ctx.globalAlpha = 0.82;
+    ctx.fillRect(g.x0, bodyY, g.w, 3);
     ctx.globalAlpha = 1;
     ctx.strokeStyle = isPreview ? p.playhead : (isSel ? p.selStroke : o.col);
     ctx.globalAlpha = isPreview ? 0.55 : (isSel ? 0.9 : 0.55);
@@ -203,12 +207,14 @@ export function drawPartBands(ctx, o) {
     }
     ctx.globalAlpha = 1;
 
-    /* 左右缘把手（整高） */
-    ctx.fillStyle = isPreview ? p.playhead : o.col;
-    ctx.globalAlpha = 0.70;
-    ctx.fillRect(g.x0, bodyY, 3, bodyH);
-    ctx.fillRect(Math.max(g.x0 + 3, g.x1 - 3), bodyY, 3, bodyH);
-    ctx.globalAlpha = 1;
+    /* 左右缘把手（仅选中 / 拖拽 / 预览时显露，静态降噪） */
+    if (isPreview || o.inDrag || isSel) {
+      ctx.fillStyle = isPreview ? p.playhead : o.col;
+      ctx.globalAlpha = 0.70;
+      ctx.fillRect(g.x0, bodyY, 3, bodyH);
+      ctx.fillRect(Math.max(g.x0 + 3, g.x1 - 3), bodyY, 3, bodyH);
+      ctx.globalAlpha = 1;
+    }
 
     if (g.w > 24 && !isPreview) {
       ctx.fillStyle = p.laneLabel;

@@ -5,7 +5,7 @@ import { t } from './i18n.js';
 import { bus } from './events.js';
 import { api } from './api.js';
 import { store, setError, refTag } from './state.js';
-import { themeName, trackColors } from './theme.js';
+import { themeName, trackColorFor } from './theme.js';
 import { initChain, enterChain } from './chain.js';
 import { openPluginEditor } from './warnings.js';
 
@@ -752,13 +752,12 @@ function renderChan() {
   const cur = selectedTrack();
   if (!cur) { chanPane.innerHTML = t('<div class="fx-none">（先选一条轨道）</div>'); return; }
   const inst = cur.track.instrument || {};
-  const tc = trackColors();
 
   const nm = document.createElement('span');
   nm.className = 'ch-name';
   const chip = document.createElement('span');
   chip.className = 'track-chip';
-  chip.style.background = tc[cur.index % tc.length];
+  chip.style.background = trackColorFor(cur.track, cur.index);
   chip.style.width = '4px'; chip.style.height = '16px'; chip.style.flex = 'none';
   const nameB = document.createElement('b');
   nameB.textContent = cur.track.name || ('track ' + cur.index);

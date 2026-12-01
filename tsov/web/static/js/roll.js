@@ -9,9 +9,9 @@ import { xOf, tOf } from './geom.js';   /* v0.2 批C 前段（R2 地基件）：
 import { clipHitBand, beginAudioDrag, updateAudioDrag, finishAudioDrag, isDragging, dragPreviewOf, selOf, clearSel, splitClipAt, drawClipBlocks } from './audio_edit.js';   /* E6 段1 补：音频 clip 手势引擎（单轨/总谱共用） */
 import { partPreviewOf, partHitBand, beginPartDrag, updatePartDrag, isPartDragging, partSelOf, drawPartBands, partStripH } from './parts_edit.js';   /* S3.3：Part 顶条手势（与总谱共用） */
 import { diffLayers } from './diff.js';
-import { pal, trackColors } from './theme.js';
+import { pal, trackColors, trackColorFor } from './theme.js';
 
-export { trackColors };
+export { trackColors, trackColorFor };
 const BLACK = new Set([1, 3, 6, 8, 10]);
 const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
@@ -123,8 +123,7 @@ export function draw() {
     store.score.tracks.forEach((tr, ti) => {
       if (store.hiddenTracks.has(ti)) return;
       if (single && ti !== store.singleTrack) return;   /* v0.2 批C2：单轨只画主轨（副区在下区单独绘制） */
-      const tc = trackColors();
-      const color = tc[ti % tc.length];
+      const color = trackColorFor(tr, ti);
       for (let ni = 0; ni < tr.notes.length; ni++) {
         const n = tr.notes[ni];
         const x = xOf(n.start), y = yOf(n.pitch_midi);
@@ -185,7 +184,7 @@ export function draw() {
     const list = prev || (mainTrk.parts || []);
     if (list.length) {
       drawPartBands(ctx, {
-        list, col: trackColors()[store.singleTrack % trackColors().length],
+        list, col: trackColorFor(mainTrk, store.singleTrack),
         yTop: 0, h: partStripH(),
         selId: (partSelOf() && partSelOf().ti === store.singleTrack) ? partSelOf().id : null,
         inDrag: !!prev, p, v, xLo: KEYS_W, xHi: W,
@@ -318,8 +317,7 @@ function regionTrack(mx, my) {
 function drawRegion(y0, h, ti, trk, role) {
   if (h <= 8 || !trk) return;
   const p = pal();
-  const tc = trackColors();
-  const col = tc[ti % tc.length];
+  const col = trackColorFor(trk, ti);
   const v = store.view;
 
   /* 底色 + 左侧标签槽 */

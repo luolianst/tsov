@@ -7,7 +7,7 @@ import { t } from './i18n.js';
 
 import { bus } from './events.js';
 import { store, tempo, beatsPerBar, setSelection, toggleRef, setView, bookmarks, setSelBookmark, setError, audioClipsOf } from './state.js';
-import { pal, trackColors } from './theme.js';
+import { pal, trackColorFor } from './theme.js';
 import { seekTo } from './playback.js';
 import { api } from './api.js';
 import { xOf, tOf } from './geom.js';   /* v0.2 批C 前段（R2 地基件）：时间↔x 几何共享 */
@@ -143,7 +143,6 @@ export function draw() {
     return;
   }
 
-  const tc = trackColors();
   const v = store.view;
   const beat = 60 / tempo();
   const bq = beatsPerBar();
@@ -154,26 +153,50 @@ export function draw() {
     const y0 = rowY(ti) - scrollY;   /* UI 修正轮3.2：行布局 y（文件夹行/行高差异已计入） */
     if (y0 + rh < 0) continue;
     if (y0 > H) break;
+    const trkObj = sc.tracks[ti];
+    const trkCol = trackColorFor(trkObj, ti);
     const selected = store.selection.track === ti;
-    const ref = store.refs.has(ti);   /* v0.2 C2：参照层（旧灰叠加；仅总谱渲染） */
+    const ref = store.refs.has(ti);   /* v0.2 C2：参照层（空心线框叠加；仅总谱渲染） */
     const touched = store.agentTracks.has(ti);   // 批B B1-3：本轮 agent 改动过
-    ctx.fillStyle = selected ? p.selSoft : (ref ? p.rowBlack : p.rollBg);
+    ctx.fillStyle = ref ? p.rowBlack : p.rollBg;
     ctx.fillRect(0, y0, W, rh);
-    /* 标签槽 */
+    if (selected) {
+      ctx.fillStyle = trkCol;
+      ctx.fillRect(KEYS, y0, W - KEYS, 1);
+      ctx.fillRect(KEYS, y0 + rh - 1, W - KEYS, 1);
+    }
+    /* 标签槽：6px 轨色带 + M/S/隐/参照紧凑状态点（不再截断重复写轨名；左栏已展示完整轨名） */
     ctx.fillStyle = p.panelBg;
     ctx.fillRect(0, y0, KEYS, rh);
-    ctx.fillStyle = tc[ti % tc.length];
-    ctx.fillRect(0, y0, 4, rh);
-    ctx.fillStyle = p.laneLabel;
-    ctx.font = FONT_UI;
-    const nm = sc.tracks[ti].name || ('track ' + ti);
-    ctx.globalAlpha = trackVisible(ti) ? 1 : 0.4;   // M-V8 E1：隐藏/折叠行减淡
-    ctx.fillText((sc.tracks[ti].folder ? '📁' : '') + (nm.length > 8 ? nm.slice(0, 8) + '…' : nm), 9, y0 + Math.min(rh - 8, rh / 2 + 4));
-    ctx.globalAlpha = 1;
-    if (ref) ctx.fillText(t('参照'), 9, y0 + rh - 8);
+    ctx.fillStyle = trkCol;
+    ctx.fillRect(0, y0, selected ? 6 : 4, rh);
+    const dotY = y0 + Math.round(rh / 2);
+    let dotX = 14;
+    if (trkObj.mute) {
+      ctx.fillStyle = p.diffModStroke;
+      ctx.fillRect(dotX, dotY - 4, 8, 8);
+      dotX += 11;
+    }
+    if (trkObj.solo) {
+      ctx.fillStyle = p.playhead;
+      ctx.fillRect(dotX, dotY - 4, 8, 8);
+      dotX += 11;
+    }
+    if (ref) {
+      ctx.strokeStyle = p.laneLabel;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(dotX + 0.5, dotY - 4.5, 7, 7);
+      dotX += 11;
+    }
+    if (!trackVisible(ti)) {
+      ctx.fillStyle = p.laneLabel;
+      ctx.globalAlpha = 0.4;
+      ctx.fillRect(dotX, dotY - 1, 8, 2);
+      ctx.globalAlpha = 1;
+    }
     if (touched) {   /* 批B B1-3：改动标记（标签槽右缘小方块，agent 语义色） */
-      ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--agent').trim() || '#141414';
-      ctx.fillRect(KEYS - 9, y0 + rh / 2 - 3, 5, 6);
+      ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--agent').trim() || trkCol;
+      ctx.fillRect(KEYS - 9, dotY - 3, 5, 6);
     }
     /* 行分隔线 */
     ctx.strokeStyle = p.beatLine;
@@ -222,7 +245,7 @@ export function draw() {
       const sel = selOf();
       drawClipBlocks(ctx, {
         list: prev || audioClipsOf(trk),
-        col: tc[ti % tc.length],
+        col: trackColorFor(trk, ti),
         yTop: y0 + pad,
         hh: inner,
         selIdx: (sel && sel.ti === ti) ? sel.idx : null,
@@ -240,7 +263,7 @@ export function draw() {
     if (partList.length) {
       const pb = partBandOf(ti);
       drawPartBands(ctx, {
-        list: partList, col: tc[ti % tc.length], yTop: pb.yTop, h: partStripH(),
+        list: partList, col: trackColorFor(trk, ti), yTop: pb.yTop, h: partStripH(),
         bodyY: pb.yTop, bodyH: pb.hh,
         selId: (partSelOf() && partSelOf().ti === ti) ? partSelOf().id : null,
         inDrag: !!partPrev, p, v, xLo: KEYS, xHi: W,
@@ -253,31 +276,42 @@ export function draw() {
     for (const n of notes) { if (n.pitch_midi < lo) lo = n.pitch_midi; if (n.pitch_midi > hi) hi = n.pitch_midi; }
     if (hi <= lo) hi = lo + 1;
     const yOfM = (m) => y0 + pad + (hi - m) / (hi - lo) * (inner - nh);
-    ctx.fillStyle = tc[ti % tc.length];
-    ctx.globalAlpha = ref ? 0.32 : (selected ? 0.95 : 0.78);
+    const trkCol = trackColorFor(trk, ti);
+    const baseAlpha = selected ? 0.52 : 0.40;
+    ctx.fillStyle = trkCol;
+    ctx.strokeStyle = trkCol;
+    ctx.lineWidth = 1;
     for (const n of notes) {
       const x = xOf(n.start);
       const w = Math.max(2, (n.end - n.start) * v.pxPerSec);
       if (x + w < KEYS || x > W) continue;
       const y = yOfM(n.pitch_midi);
-      if (ctx.roundRect) {
-        ctx.beginPath();
-        ctx.roundRect(x, y, w, nh, 2);
-        ctx.fill();
+      if (ref) {
+        ctx.globalAlpha = 0.45;
+        ctx.strokeRect(x + 0.5, y + 0.5, Math.max(1, w - 1), Math.max(1, nh - 1));
       } else {
-        ctx.fillRect(x, y, w, nh);
+        const vel = (n.velocity != null) ? Math.max(0.15, Math.min(1, Number(n.velocity))) : 0.8;
+        ctx.globalAlpha = Math.max(0.45, Math.min(0.96, baseAlpha + vel * 0.46));
+        if (ctx.roundRect) {
+          ctx.beginPath();
+          ctx.roundRect(x, y, w, nh, 2);
+          ctx.fill();
+        } else {
+          ctx.fillRect(x, y, w, nh);
+        }
       }
     }
     ctx.globalAlpha = 1;
   }
 
   /* ---- M-V8 E1：循环区间淡色带 ---- */
+  /* M-V8 E1：循环区间（整高淡色带；UI v2.1 中性石墨不抢红） */
   const L = store.loop;
   if (L) {
     const xa = Math.max(KEYS, xOf(L.start)), xb = Math.min(W, xOf(L.end));
     if (xb > xa) {
-      ctx.globalAlpha = store.loopOn ? 0.10 : 0.05;
-      ctx.fillStyle = p.playhead;
+      ctx.globalAlpha = store.loopOn ? 0.08 : 0.04;
+      ctx.fillStyle = p.loopFill;
       ctx.fillRect(xa, 0, xb - xa, H);
       ctx.globalAlpha = 1;
     }
@@ -297,7 +331,7 @@ export function draw() {
       if (x < KEYS - 4 || x > W) continue;
       const y0 = rowY(host) - scrollY;   /* UI 修正轮3.2：随行布局 */
       const isFolder = b.scope === 'folder';
-      ctx.fillStyle = isFolder ? p.rulerText : tc[host % tc.length];
+      ctx.fillStyle = isFolder ? p.rulerText : trackColorFor(sc.tracks[host], host);
       ctx.fillRect(x, y0 + 2, 1, 10);
       if (isFolder) {
         ctx.fillRect(x + 1, y0 + 2, 7, 6);

@@ -2,6 +2,7 @@
 
 import { t } from './i18n.js';
 import { bus } from './events.js';
+import { themeName, uiScale, trackColors } from './theme.js';
 
 export const KEYS_W = 56;   // 卷帘左侧钢琴键盘列宽（roll/timeline 共用）
 
@@ -832,6 +833,14 @@ export function snapshot() {
     /* P62a（10-14）：插件静音警告面（CDP / 外部 agent 观测） */
     warnings: (store.warnings || []).slice(),
     error: store.error,
+    theme: {
+      name: themeName(),
+      scale: uiScale(),
+      accent: (typeof getComputedStyle !== 'undefined')
+        ? (getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '')
+        : '',
+      trackColors: trackColors(),
+    },
   };
 }
 
