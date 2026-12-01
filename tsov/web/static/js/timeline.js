@@ -375,6 +375,27 @@ function wireSourceDropList(el) {
   };
 }
 
+function formatProgramShort(program) {
+  const raw = String(program || '').trim();
+  if (!raw) return 'default';
+  const stripExt = (s, ext) => (s.toLowerCase().endsWith(ext) ? s.slice(0, -ext.length) : s);
+  const baseName = (p) => {
+    const parts = String(p).split(/[\\/]/).filter(Boolean);
+    return parts.length ? parts[parts.length - 1] : String(p);
+  };
+  if (raw.startsWith('sfz:')) {
+    return stripExt(baseName(raw.slice(4)), '.sfz') + ' · sfz';
+  }
+  if (raw.startsWith('vst3:')) {
+    return stripExt(baseName(raw.slice(5)), '.vst3') + ' · vst3';
+  }
+  if (raw.startsWith('vst2:')) {
+    const b = baseName(raw.slice(5));
+    return stripExt(stripExt(b, '.dll'), '.vst2') + ' · vst2';
+  }
+  return raw;
+}
+
 function renderTracks(el) {
   el.innerHTML = '';
   wireSourceDropList(el);
@@ -591,10 +612,11 @@ function renderTracks(el) {
     const sub = document.createElement('div');
     sub.className = 'track-sub';
     const inst = tr.instrument || {};
-    sub.textContent = (inst.program || 'default') + ' · ' + tr.notes.length + t(' 音') +
-      (tr.bus && tr.bus !== 'master' ? ' · ' + tr.bus : '');
+    const busTail = (tr.bus && tr.bus !== 'master' ? ' · ' + tr.bus : '');
+    sub.textContent = formatProgramShort(inst.program) + ' · ' + tr.notes.length + t(' 音') + busTail;
+    const fullProgText = (inst.program || 'default') + ' · ' + tr.notes.length + t(' 音') + busTail;
     /* 窄档小字行会隐藏（CSS）→ 信息并进 tooltip */
-    item.title = (tr.name || ('track ' + ti)) + ' · ' + sub.textContent +
+    item.title = (tr.name || ('track ' + ti)) + ' · ' + fullProgText +
       (isMain ? t(' ｜ 主轨（单轨写谱中）') : '') + (isPartner ? t(' ｜ 副区') : '') +
       t(' ｜ 单击：') + (single ? t('上/下副区') : t('选中')) + t(' ｜ Ctrl+单击：') + (single ? t('切主（原主降副）') : t('参照层')) +
       t(' ｜ 双击：') + (single ? t('独立打开') : t('进入单轨写谱')) + t(' ｜ 右键：轨道菜单');

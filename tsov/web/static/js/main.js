@@ -22,8 +22,26 @@ const $ = (id) => document.getElementById(id);
 /* ---------------- 状态栏 / 工具栏 ---------------- */
 
 function refreshStatusBar() {
-  const first = (store.summary || '').split('\n')[0] || t('（无摘要）');
-  $('status-summary').textContent = store.project ? (store.project + ' · ' + first) : t('未打开工程');
+  if (!store.project) {
+    $('status-summary').textContent = t('未打开工程');
+    return;
+  }
+  if (!store.score) {
+    const first = (store.summary || '').split('\n')[0] || t('（无摘要）');
+    $('status-summary').textContent = store.project + ' · ' + first;
+    return;
+  }
+  const tracks = store.score.tracks || [];
+  let noteCount = 0;
+  for (const tr of tracks) noteCount += (tr.notes ? tr.notes.length : 0);
+  const parts = [store.project];
+  if (store.score.title && store.score.title !== store.project) parts.push(store.score.title);
+  const bpm = Math.round(Number(store.score.tempo || 120) * 10) / 10;
+  parts.push('♩' + bpm);
+  const kc = store.score.key_candidates && store.score.key_candidates[0];
+  if (kc && kc.key) parts.push(kc.key);
+  parts.push(tracks.length + t(' 轨 / ') + noteCount + t(' 音'));
+  $('status-summary').textContent = parts.join(' · ');
 }
 
 function refreshToolbar() {
@@ -35,7 +53,7 @@ function refreshToolbar() {
     /* M-V6 批1：空列表引导（不再是无信息的空下拉） */
     const opt = document.createElement('option');
     opt.value = '';
-    opt.textContent = t('（无工程——「＋ 新建」或「📥 导入」）');
+    opt.textContent = t('（无工程——点 ☰ 文件 → 新建 / 导入）');
     sel.appendChild(opt);
     return;
   }
@@ -51,9 +69,38 @@ function refreshToolbar() {
 }
 
 let toastTimer = 0;
+let errTimer = 0;
+let errHover = false;
+function clearErrorBar() {
+  clearTimeout(errTimer);
+  errTimer = 0;
+  const el = $('status-error');
+  if (el) {
+    el.textContent = '';
+    el.title = '';
+    el.style.cursor = '';
+  }
+}
+function scheduleErrorClear() {
+  clearTimeout(errTimer);
+  const el = $('status-error');
+  if (!el || !el.textContent || errHover) return;
+  errTimer = setTimeout(() => {
+    if (!errHover) clearErrorBar();
+  }, 8000);
+}
 function showError(msg) {
-  $('status-error').textContent = msg || '';
-  if (msg) console.warn('[tsov]', msg);
+  const el = $('status-error');
+  if (!el) return;
+  el.textContent = msg || '';
+  if (msg) {
+    console.warn('[tsov]', msg);
+    el.style.cursor = 'pointer';
+    el.title = t('点击复制错误信息（8 秒后自动淡出）');
+    scheduleErrorClear();
+  } else {
+    clearErrorBar();
+  }
 }
 function showToast(msg) {
   if (!msg) return;
@@ -1312,11 +1359,19 @@ function boot() {
     });
   }
 
-  /* M-V3：写谱吸附 */
-  $('snap-sel').addEventListener('change', (e) => {
-    setSnap(e.target.value);
-    toast(t('吸附：') + e.target.selectedOptions[0].textContent);
-  });
+  /* U0-5：吸附控件统一归工具条 #tl-snap + #tl-grid；U0-8：报错栏悬停保活与点击复制 */
+  const errEl = $('status-error');
+  if (errEl) {
+    errEl.addEventListener('mouseenter', () => { errHover = true; clearTimeout(errTimer); });
+    errEl.addEventListener('mouseleave', () => { errHover = false; scheduleErrorClear(); });
+    errEl.addEventListener('click', () => {
+      const txt = errEl.textContent;
+      if (!txt) return;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(() => showToast(t('已复制错误信息'))).catch(() => {});
+      }
+    });
+  }
 
   /* UI 批A：速度 / 拍号（命令层 set_tempo；只在此处编辑——段轨与顶栏不重复） */
   /* M-V8 小修包（Q47）：改速度默认「跟速重排」——同事务追加 scale_time（全谱时间等比缩放）；复选可关（记忆） */

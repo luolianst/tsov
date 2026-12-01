@@ -140,7 +140,7 @@ function fillAutoParamOptions() {
   }
 }
 
-/* ---- 状态栏 chips：44.1kHz · 16-bit · 拍号 · 调号 · 时长 ---- */
+/* ---- 状态栏 chips：拍号 · 调号 · 时长 ---- */
 export function renderChips() {
   if (!chipsEl) return;
   if (!store.score) { chipsEl.textContent = ''; return; }
@@ -150,7 +150,9 @@ export function renderChips() {
   const key = (kc && kc.key) || '—';
   const secs = Math.max(0, Math.round(b.tEnd));
   const dur = Math.floor(secs / 60) + ':' + String(secs % 60).padStart(2, '0');
-  chipsEl.textContent = '44.1kHz · 16-bit · ' + n + '/' + d + ' · ' + key + ' · ' + dur;
+  const sr = store.audioMeta && store.audioMeta.sampleRate;
+  const srTxt = sr ? (Math.round(sr / 100) / 10 + 'kHz · ') : '';
+  chipsEl.textContent = srTxt + n + '/' + d + ' · ' + key + ' · ' + dur;
 }
 
 /* ---- Esc 回位（main.js 的 Esc 分支先问这里） ---- */

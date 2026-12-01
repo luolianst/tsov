@@ -148,20 +148,19 @@ select:hover, input:hover, textarea:hover { border-color: var(--border-strong); 
 .dlg-row { display: flex; align-items: center; gap: 8px; }
 .dlg-row label { color: var(--muted); font-size: var(--fs-sm); }
 /* M-V8 E6 段3：删除工程（危险项）/ 快捷键浮层 */
-.mi.mi-danger { color: #C0392B; }
-.dlg-ft .danger { background: #C0392B; border-color: #C0392B; color: #fff; }
+.mi.mi-danger { color: var(--err); }
+.dlg-ft .danger { background: var(--err); border-color: var(--err); color: var(--on-accent); }
 .dlg-ft .danger:hover { filter: brightness(1.08); }
-.dlg-ft .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.dlg-ft .primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .dlg-keys .dlg-body { min-width: 430px; max-height: 70vh; }
 .k-group { margin: 10px 0 4px; font-size: var(--fs-xs); letter-spacing: .08em; color: var(--muted); border-bottom: 1px solid var(--border); padding-bottom: 3px; }
 .k-group:first-child { margin-top: 0; }
 .k-row { display: flex; align-items: baseline; gap: 12px; padding: 3px 0; }
-.k-row kbd { flex: none; min-width: 150px; font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--foreground); background: var(--bg-hover); border: 1px solid var(--border); border-radius: 4px; padding: 2px 6px; text-align: center; }
+.k-row kbd { flex: none; min-width: 150px; font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text); background: var(--bg-hover); border: 1px solid var(--border); border-radius: 4px; padding: 2px 6px; text-align: center; }
 .k-row span { font-size: var(--fs-sm); }
 #topbar button { white-space: nowrap; }
 #project-select { max-width: 300px; }
 #cmp-base { max-width: 240px; }
-#snap-sel { max-width: 92px; }
 
 /* 速度 / 拍号（可编辑，命令层 set_tempo；与段轨去重——只在顶栏出现） */
 .metro-group { gap: 10px; }
@@ -569,7 +568,7 @@ body.chat-folded #rail-chat { display: flex; }
 .step-earlier-body { display: flex; flex-direction: column; gap: 5px; }
 
 /* ---- 对话产物流 D 件：chips / 工程上下文折叠条 / 产物卡操作区 ---- */
-#chat-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 7px 10px; border-top: 1px solid var(--border); }
+#chat-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 6px 10px; border-top: 1px solid var(--border); }
 .chip {
   font: inherit; font-size: var(--fs-sm); padding: 2px 9px;
   border: 1px solid var(--border); background: transparent; color: var(--muted);
@@ -599,7 +598,6 @@ body.chat-folded #rail-chat { display: flex; }
   overflow-wrap: anywhere;
 }
 
-#chat-chips { display: flex; gap: 6px; align-items: center; padding: 6px 10px; border-top: 1px solid var(--border); }
 #quick-cmd { flex: 1; min-width: 0; font-size: var(--fs-md); padding: 3px 8px; max-width: 240px; }
 #btn-quick-run { font-size: var(--fs-md); padding: 3px 10px; }
 #chat-input-row { display: flex; gap: 6px; padding: 8px 10px; border-top: 1px solid var(--border); align-items: flex-end; }
@@ -712,7 +710,7 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .src-search { width: 100%; font-family: var(--font-mono); }
 .src-lib-list { display: flex; flex-direction: column; gap: 3px; max-height: 160px; overflow-y: auto; }
 .src-lib-item { display: flex; align-items: center; gap: 6px; padding: 3px 4px; border-radius: 3px; }
-.src-lib-item:hover { background: var(--hover); }
+.src-lib-item:hover { background: var(--bg-hover); }
 .src-lib-item.missing { opacity: 0.55; }
 .src-fav { border: 0; background: transparent; color: var(--faint); cursor: pointer; padding: 0 2px; }
 .src-fav.on { color: var(--accent); }
@@ -729,7 +727,7 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .src-group-head, .src-fam-head { display: flex; align-items: center; gap: 5px; width: 100%; text-align: left; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; padding: 2px 4px; border-radius: 3px; }
 .src-group-head { font-weight: 600; font-size: var(--fs-sm); }
 .src-fam-head { padding-left: 16px; font-size: var(--fs-sm); color: var(--muted); }
-.src-group-head:hover, .src-fam-head:hover { background: var(--hover); }
+.src-group-head:hover, .src-fam-head:hover { background: var(--bg-hover); }
 .src-caret { flex: none; width: 10px; color: var(--faint); font-size: 10px; }
 .src-cnt { flex: none; color: var(--faint); font-size: var(--fs-xs); }
 .src-group-body { display: flex; flex-direction: column; gap: 2px; padding-left: 8px; }
@@ -921,7 +919,7 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 /* M-V7 D3：收藏来源标注 / 删除；版本留存设置行 */
 .fav-src { flex: none; font-size: var(--fs-xs); color: var(--accent); border: 1px solid var(--border); border-radius: 3px; padding: 1px 5px; }
 .fav-del { margin-left: auto; border: 0; background: transparent; color: var(--faint); cursor: pointer; padding: 2px 6px; border-radius: 4px; font-size: var(--fs-sm); }
-.fav-del:hover { background: var(--bg-hover); color: #c0392b; }
+.fav-del:hover { background: var(--bg-hover); color: var(--err); }
 .set-row input[type="number"] { width: 64px; }
 .set-row input[type="checkbox"] { flex: none; }
 /* E2：对话 / LLM 设置行（文本输入占满 + 按钮组） */
@@ -972,7 +970,6 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
   #project-select { max-width: 150px; }
   .metro-group { gap: 6px; }
   .metro input { width: 42px; }
-  #snap-sel { max-width: 70px; }
   #chat-actions button { font-size: var(--fs-sm); }
   /* 窄档轨道行：隐去小字行 + 缩小按钮（名字占满一行，行高仍 = --row-h，与 lane 保持对齐） */
   .track-item .track-sub { display: none; }
@@ -1065,7 +1062,7 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .rec-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
 .rec-row label { color: var(--muted); }
 .rec-row select { background: var(--bg-sunken); color: inherit; border: 1px solid var(--bg-hover); border-radius: 4px; padding: 3px 6px; max-width: 260px; }
-.rec-btn { background: var(--accent); color: #fff; border: none; border-radius: 4px; padding: 6px 18px; cursor: pointer; font-size: 13px; }
+.rec-btn { background: var(--accent); color: var(--on-accent); border: none; border-radius: 4px; padding: 6px 18px; cursor: pointer; font-size: 13px; }
 .rec-btn:hover { filter: brightness(1.08); }
 .rec-btn.recording { animation: rec-blink 1s infinite; }
 .rec-btn:disabled { opacity: .6; cursor: default; }
@@ -1109,7 +1106,7 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .chain-btn:disabled { opacity: .5; cursor: default; }
 .chain-btn.chain-run { background: var(--accent); color: var(--on-accent); border: none; padding: 2px 12px; }
 .chain-btn.chain-mute.on { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
-.chain-btn.chain-apply { background: var(--warn); color: #fff; border: none; }
+.chain-btn.chain-apply { background: var(--warn); color: var(--on-accent); border: none; }
 .chain-btn.chain-to-proj { background: var(--accent); color: var(--on-accent); border: none; padding: 2px 12px; }
 .chain-art { font-size: var(--fs-xs, 11px); color: var(--accent); text-decoration: none; }
 .chain-art:hover { text-decoration: underline; }
