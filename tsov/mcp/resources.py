@@ -14,6 +14,8 @@ from .sessions import McpError, ProjectStore
 
 PROJECTS_URI = "tsov://projects"
 _PROJ_PREFIX = "tsov://projects/"
+EFFECTS_KINDS_URI = "tsov://effects/kinds"
+_EFFECT_SRC_PREFIX = "tsov://effects/source/"
 
 
 class ResourceHub:
@@ -31,7 +33,13 @@ class ResourceHub:
                 uri=PROJECTS_URI,
                 mime_type="application/json",
                 description="tsov 工程列表（name/title/tracks/notes/mtime）",
-            )
+            ),
+            types.Resource(
+                name="effects-kinds",
+                uri=EFFECTS_KINDS_URI,
+                mime_type="application/json",
+                description="内置效果器种类、参数范围与默认值清单（含 vst3 挂载说明）",
+            ),
         ]
 
     def list_templates(self) -> list[types.ResourceTemplate]:
@@ -49,10 +57,22 @@ class ResourceHub:
                 description="score.json 全文（大谱注意体量）",
             ),
             types.ResourceTemplate(
+                name="project-effects",
+                uri_template=_PROJ_PREFIX + "{name}/effects",
+                mime_type="application/json",
+                description="工程各轨 / 总线 / master 当前效果链清单",
+            ),
+            types.ResourceTemplate(
                 name="project-render-png",
                 uri_template=_PROJ_PREFIX + "{name}/render.png",
                 mime_type="image/png",
                 description="钢琴卷帘 PNG（服务端渲染；给外部 agent 看谱面）",
+            ),
+            types.ResourceTemplate(
+                name="effect-source-params",
+                uri_template=_EFFECT_SRC_PREFIX + "{source_id}",
+                mime_type="application/json",
+                description="按需自省 VST3 效果插件的真实参数名、物理单位与范围",
             ),
         ]
 
@@ -61,6 +81,29 @@ class ResourceHub:
     def read(self, uri: str) -> types.ReadResourceResult:
         if uri == PROJECTS_URI:
             return self._text(uri, self.store.list_projects())
+        if uri == EFFECTS_KINDS_URI:
+            from ..host.effect import effect_kinds, param_defaults, param_spec
+
+            defaults = param_defaults()
+            kinds = {
+                k: {"params": param_spec(k), "defaults": defaults.get(k, {})}
+                for k in effect_kinds() if k != "vst3"
+            }
+            return self._text(uri, {"kinds": kinds, "supports_vst3": True})
+        if uri.startswith(_EFFECT_SRC_PREFIX):
+            from ..core.score import Effect
+            from ..host.effect import inspect_effect_params, resolve_vst3_binary
+            from ..sources import SourceError, load_library
+
+            sid = unquote(uri[len(_EFFECT_SRC_PREFIX):]).strip()
+            try:
+                src = load_library().get(sid)
+            except SourceError as exc:
+                raise McpError(str(exc)) from exc
+            if src.kind != "vst3":
+                raise McpError(f"source_id 须为 vst3 效果插件：{sid}")
+            eff = Effect(type="vst3", params={"path": resolve_vst3_binary(src.path)})
+            return self._text(uri, inspect_effect_params(eff, limit=100))
         if uri.startswith(_PROJ_PREFIX):
             rest = uri[len(_PROJ_PREFIX):]
             name_part, sep, kind = rest.rpartition("/")
@@ -71,6 +114,33 @@ class ResourceHub:
                 if kind == "score":
                     proj = self.store.get_project(name)
                     return self._text(uri, proj.score.to_dict())
+                if kind == "effects":
+                    proj = self.store.get_project(name)
+                    sc = proj.score
+                    return self._text(uri, {
+                        "project": name,
+                        "tracks": [
+                            {
+                                "index": i,
+                                "name": tr.name,
+                                "effects": [{"index": j, "type": e.type, "params": e.params}
+                                            for j, e in enumerate(tr.instrument.effects)],
+                            }
+                            for i, tr in enumerate(sc.tracks) if tr.instrument.effects
+                        ],
+                        "buses": [
+                            {
+                                "name": b.name,
+                                "effects": [{"index": j, "type": e.type, "params": e.params}
+                                            for j, e in enumerate(b.effects)],
+                            }
+                            for b in (getattr(sc, "buses", []) or []) if b.effects
+                        ],
+                        "master": [
+                            {"index": j, "type": e.type, "params": e.params}
+                            for j, e in enumerate(sc.master.effects)
+                        ],
+                    })
                 if kind == "render.png":
                     import base64
 

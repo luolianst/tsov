@@ -29,6 +29,16 @@ class ProjectStore:
         self._projects: dict[str, Project] = {}
         self._sig: dict[str, tuple[int, int]] = {}   # 工程名 → score.json (mtime_ns, size)
         self._lock = threading.Lock()
+        self._proj_locks: dict[str, threading.Lock] = {}
+
+    def _inproc_lock(self, name: str) -> threading.Lock:
+        """同进程多线程对同一工程串行化（防止同 PID 线程互相把 .tsov-lock 当陈旧锁删掉）。"""
+        with self._lock:
+            lock = self._proj_locks.get(name)
+            if lock is None:
+                lock = threading.Lock()
+                self._proj_locks[name] = lock
+            return lock
 
     # ---- 名称 → 路径（防穿越） ----
 
@@ -192,11 +202,14 @@ class ProjectStore:
                 rel_out = src.resolve().relative_to(self.repo_root.resolve()).as_posix()
             except ValueError:
                 rel_out = str(src)
-        proj = Project.create(nm, score, parent=self.output_dir)
-        st = (proj.root / "score.json").stat()
-        with self._lock:
-            self._projects[nm] = proj
-            self._sig[nm] = (st.st_mtime_ns, st.st_size)
+        with self._inproc_lock(nm):
+            if (root / "score.json").is_file():
+                raise McpError(f"工程已存在：{nm}")
+            proj = Project.create(nm, score, parent=self.output_dir)
+            st = (proj.root / "score.json").stat()
+            with self._lock:
+                self._projects[nm] = proj
+                self._sig[nm] = (st.st_mtime_ns, st.st_size)
         return {
             "ok": True,
             "name": nm,
@@ -214,49 +227,51 @@ class ProjectStore:
         root = self.project_root(name)
         lf = root / ".tsov-lock"
         me = os.getpid()
+        proc_lock = self._inproc_lock(name)
 
         @contextmanager
         def _hold():
-            payload = json.dumps({"pid": me, "ts": time.time(), "source": "mcp"},
-                                 ensure_ascii=False).encode("utf-8")
-            acquired = False
-            for _ in range(2):
+            with proc_lock:
+                payload = json.dumps({"pid": me, "ts": time.time(), "source": "mcp"},
+                                     ensure_ascii=False).encode("utf-8")
+                acquired = False
+                for _ in range(2):
+                    try:
+                        fd = os.open(str(lf), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    except FileExistsError:
+                        try:
+                            info = json.loads(lf.read_text(encoding="utf-8"))
+                        except Exception:  # noqa: BLE001 坏锁文件 → 当陈旧处理
+                            info = {}
+                        pid = int(info.get("pid") or 0)
+                        if pid and pid != me and _pid_alive(pid):
+                            raise McpError(
+                                f"工程被占用：锁 pid={pid}（source={info.get('source', '?')}，"
+                                f"自 {info.get('ts', '?')}）——稍后重试或待其退出"
+                            )
+                        try:
+                            lf.unlink()   # 陈旧锁 → 清掉重抢
+                        except OSError:
+                            pass
+                        continue
+                    else:
+                        try:
+                            os.write(fd, payload)
+                        finally:
+                            os.close(fd)
+                        acquired = True
+                        break
+                if not acquired:
+                    raise McpError("工程写锁竞争：请稍后重试")
                 try:
-                    fd = os.open(str(lf), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                except FileExistsError:
+                    yield
+                finally:
                     try:
-                        info = json.loads(lf.read_text(encoding="utf-8"))
-                    except Exception:  # noqa: BLE001 坏锁文件 → 当陈旧处理
-                        info = {}
-                    pid = int(info.get("pid") or 0)
-                    if pid and pid != me and _pid_alive(pid):
-                        raise McpError(
-                            f"工程被占用：锁 pid={pid}（source={info.get('source', '?')}，"
-                            f"自 {info.get('ts', '?')}）——稍后重试或待其退出"
-                        )
-                    try:
-                        lf.unlink()   # 陈旧锁 → 清掉重抢
-                    except OSError:
+                        cur = json.loads(lf.read_text(encoding="utf-8"))
+                        if int(cur.get("pid") or 0) == me:
+                            lf.unlink()
+                    except Exception:  # noqa: BLE001 收尾失败不掩业务结果
                         pass
-                    continue
-                else:
-                    try:
-                        os.write(fd, payload)
-                    finally:
-                        os.close(fd)
-                    acquired = True
-                    break
-            if not acquired:
-                raise McpError("工程写锁竞争：请稍后重试")
-            try:
-                yield
-            finally:
-                try:
-                    cur = json.loads(lf.read_text(encoding="utf-8"))
-                    if int(cur.get("pid") or 0) == me:
-                        lf.unlink()
-                except Exception:  # noqa: BLE001 收尾失败不掩业务结果
-                    pass
 
         return _hold()
 

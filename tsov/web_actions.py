@@ -40,6 +40,8 @@ TOOL_LABELS: dict[str, str] = {
     "remove_track": "删除轨",
     "rename_track": "重命名轨",
     "apply_effect": "加效果",
+    "fx": "管理效果链",
+    "inspect_fx": "查看效果参数",
     "apply_pattern": "鼓型铺底",
     "analyze_levels": "电平分析",
     "export_audio": "导出音频",
@@ -53,13 +55,13 @@ TOOL_LABELS: dict[str, str] = {
 
 READ_TOOLS: frozenset[str] = frozenset({
     "load_score", "list_dir", "detect_key", "read_text", "use_skill", "understand",
-    "list_instrument_params", "list_sources",
+    "list_instrument_params", "list_sources", "inspect_fx",
 })
 
 # 会写 score（产生新 JSON 落盘）的工具——动作级撤销的适用范围
 SCORE_WRITING_TOOLS: frozenset[str] = frozenset({
     "edit_score", "set_tempo", "voice_to_score", "create_track", "write_notes",
-    "duplicate_bars", "set_track_mix", "mount_source", "remove_track", "rename_track", "apply_effect", "apply_pattern",
+    "duplicate_bars", "set_track_mix", "mount_source", "remove_track", "rename_track", "apply_effect", "fx", "apply_pattern",
     "freeze_track", "unfreeze_track",
     "set_instrument_param", "load_instrument_preset",
 })
@@ -123,6 +125,14 @@ def summarize_args(tool: str, args: dict | None) -> str:
             return f"轨 {a.get('track', '?')} → {_short(a.get('name'), 24)}"
         if tool == "apply_effect":
             return f"轨 {a.get('track', 0)} · {_short(a.get('preset'), 24)}"
+        if tool == "fx":
+            tgt = a.get("target") or "track"
+            who = f"轨 {a.get('track', 0)}" if tgt == "track" else (f"总线 {a.get('ref')}" if tgt == "bus" else "master")
+            act = a.get("action") or "?"
+            what = a.get("preset") or a.get("type") or _short(a.get("source_id"), 20) or f"槽 {a.get('index', '?')}"
+            return f"{who} · {act} · {what}"
+        if tool == "inspect_fx":
+            return _short(a.get("source_id") or a.get("kind") or a.get("project") or "效果概览", 32)
         if tool == "apply_pattern":
             bits = [_short(a.get("pattern"), 30)]
             if a.get("start_bar") is not None:
@@ -306,7 +316,7 @@ def tool_stats(tool: str, args: dict | None, impact: dict | None = None) -> dict
                 bump("param")
             if a.get("pan") is not None:
                 bump("param")
-        elif tool == "apply_effect":
+        elif tool in ("apply_effect", "fx"):
             bump("fx")
         elif tool == "create_track":
             bump("track_add")

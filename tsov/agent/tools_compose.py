@@ -16,6 +16,7 @@ list_instrument_params / set_instrument_param / load_instrument_preset（批L VS
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -165,6 +166,23 @@ def tool_create_track(args: dict) -> str:
     return f"已新增 track[{len(score.tracks) - 1}] name={name!r} program={program}；现有：{_track_line(score)} ｜ 写回：{out}"
 
 
+def _resolve_velocity_scale(parsed: list[tuple[int, int, int, dict]]) -> float:
+    """判定整批音符力度刻度：任一显式值 > 1.0 → 按 MIDI 0..127 归一化（/127.0）；否则维持 0..1。"""
+    explicit: list[float] = []
+    for idx, (_bar, _grid, _ln, spec) in enumerate(parsed):
+        raw = spec.get("velocity")
+        if raw is None:
+            continue
+        try:
+            v = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"第 {idx} 音 velocity 非法：{raw!r}") from exc
+        if not math.isfinite(v) or v < 0.0 or v > 127.0:
+            raise ValueError(f"第 {idx} 音 velocity 越界：{raw!r}（支持 0.0–1.0 或 MIDI 0–127）")
+        explicit.append(v)
+    return 127.0 if any(v > 1.0 for v in explicit) else 1.0
+
+
 def tool_write_notes(args: dict) -> str:
     """按「小节+16分格」写音符（bar/grid/len → 秒），mode=append|replace。
 
@@ -197,6 +215,7 @@ def tool_write_notes(args: dict) -> str:
         parsed.append((bar, grid, ln, spec))
         bar_lo = bar if bar_lo is None else min(bar_lo, bar)
         bar_hi = bar if bar_hi is None else max(bar_hi, bar)
+    vel_div = _resolve_velocity_scale(parsed)
     removed = 0
     if mode == "replace":
         lo = (bar_lo - 1) * bar_sec - 1e-6
@@ -208,16 +227,19 @@ def tool_write_notes(args: dict) -> str:
     for bar, grid, ln, spec in parsed:
         pm = _pitch_of(spec)
         start = (bar - 1) * bar_sec + (grid - 1) * grid_sec
-        tr.notes.append(_make_note(pm, start, start + ln * grid_sec, spec.get("velocity", 0.8)))
+        raw_vel = spec.get("velocity")
+        vel = 0.8 if raw_vel is None else float(raw_vel) / vel_div
+        tr.notes.append(_make_note(pm, start, start + ln * grid_sec, vel))
         added += 1
     tr.notes.sort(key=lambda n: (n.start, n.pitch_midi))
     tr.sync_default_part_length()
     out = _save(score, _out_path(args, args["score_path"]))
+    vel_note = "（velocity 已按 MIDI 0-127 自动归一化）" if vel_div > 1.0 else ""
     if mode == "replace":
         return (f"已重写 {added} 音 → track[{ti}] {tr.name}（覆盖小节 {bar_lo}-{bar_hi}，替换原 {removed} 音；"
-                f"范围外保留）；该轨共 {len(tr.notes)} 音 ｜ 写回：{out}")
+                f"范围外保留{vel_note}）；该轨共 {len(tr.notes)} 音 ｜ 写回：{out}")
     return (f"已追加 {added} 音 → track[{ti}] {tr.name}；"
-            f"覆盖小节 {bar_lo}-{bar_hi}（{gpb} 格/小节）；该轨共 {len(tr.notes)} 音 ｜ 写回：{out}")
+            f"覆盖小节 {bar_lo}-{bar_hi}（{gpb} 格/小节{vel_note}）；该轨共 {len(tr.notes)} 音 ｜ 写回：{out}")
 
 
 def tool_duplicate_bars(args: dict) -> str:
@@ -280,15 +302,20 @@ def tool_set_track_mix(args: dict) -> str:
 
 
 def tool_list_sources(args: dict) -> str:
-    """检索本机全局音源库（VST3 / SFZ / SF2），返回稳定 source_id 与汇总。"""
-    from ..sources import load_library
+    """检索本机全局音源库（VST3 / SFZ / SF2），支持 role 划分与陷阱过滤（P97）。"""
+    from ..host import plugin_maps
+    from ..sources import infer_source_role, infer_source_trap, load_library
 
     query = str(args.get("query") or "").strip()
     kind = str(args.get("kind") or "").strip().lower()
     if kind and kind not in ("vst3", "sfz", "sf2"):
         raise ValueError(f"kind 非法：{kind!r}（仅支持 vst3 / sfz / sf2）")
+    role = str(args.get("role") or "all").strip().lower()
+    if role not in ("all", "instrument", "effect"):
+        raise ValueError(f"role 非法：{role!r}（仅支持 all / instrument / effect）")
     favorites_only = bool(args.get("favorites_only", False))
     include_missing = bool(args.get("include_missing", False))
+    include_traps = bool(args.get("include_traps", False))
     try:
         limit = int(args.get("limit", 50))
     except (TypeError, ValueError) as exc:
@@ -301,12 +328,46 @@ def tool_list_sources(args: dict) -> str:
         kind=kind or None,
         favorites_only=favorites_only,
         limit=max(len(lib.sources), 1),
+        role=role,
+        include_traps=True,
     )
     if not include_missing:
         all_hits = [s for s in all_hits if not s.missing]
+    filtered_traps = 0
+    if not include_traps:
+        kept = []
+        for s in all_hits:
+            if infer_source_trap(s) is not None:
+                filtered_traps += 1
+            else:
+                kept.append(s)
+        all_hits = kept
     shown = all_hits[:limit]
     summary = lib.summary()
-    payload = {
+    items = []
+    has_map_synth = False
+    for s in shown:
+        s_role = infer_source_role(s)
+        row: dict = {
+            "id": s.id,
+            "name": s.name,
+            "kind": s.kind,
+            "role": s_role,
+            "favorite": s.favorite,
+            "missing": s.missing,
+            "tags": list(s.tags),
+            "path": s.path,
+        }
+        trap = infer_source_trap(s)
+        if trap is not None:
+            row["trap"] = trap[0]
+            row["hint"] = trap[1]
+        if s.kind == "vst3" and s_role == "instrument" and plugin_maps.load_map(s.path) is not None:
+            row["has_param_map"] = True
+            has_map_synth = True
+        items.append(row)
+
+    payload: dict = {
         "summary": {
             "total": summary["total"],
             "counts": summary["counts"],
@@ -314,21 +375,19 @@ def tool_list_sources(args: dict) -> str:
         },
         "query": query,
         "kind": kind or None,
+        "role": role,
         "matched": len(all_hits),
         "returned": len(shown),
-        "items": [
-            {
-                "id": s.id,
-                "name": s.name,
-                "kind": s.kind,
-                "favorite": s.favorite,
-                "missing": s.missing,
-                "tags": list(s.tags),
-                "path": s.path,
-            }
-            for s in shown
-        ],
+        "filtered_traps": filtered_traps,
+        "items": items,
     }
+    tips: list[str] = []
+    if filtered_traps:
+        tips.append(f"已自动过滤 {filtered_traps} 条 KS/ModWheel/冷挂静音陷阱（传 include_traps=true 可查看）")
+    if has_map_synth:
+        tips.append("has_param_map=true 的 VST3 乐器可用 list_instrument_params 查看策展音色参数与音域提示")
+    if tips:
+        payload["tip"] = "；".join(tips)
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -434,6 +493,62 @@ def tool_rename_track(args: dict) -> str:
     return f"轨道已改名：{old_name!r} → {new_name!r}（书签引用已同步）｜ 写回：{out}"
 
 
+def _resolve_fx_target(score: Score, args: dict):
+    """解析效果操作目标（track/bus/master）：返回 (target, ti, ref, effects_list, target_label)。"""
+    target = str(args.get("target") or "track").strip() or "track"
+    ref = args.get("ref")
+    ti = None
+    if target == "track":
+        if args.get("track") is None:
+            raise ValueError("track 必填（轨索引或轨名）——效果钉在哪条轨上必须明确；"
+                             "挂 master/总线请给 target=master / target=bus + ref")
+        ti = _resolve_track(score, args.get("track"))
+        tr = score.tracks[ti]
+        return target, ti, None, tr.instrument.effects, f"track[{ti}] {tr.name}"
+    if target == "bus":
+        name = str(ref or "").strip()
+        for b in getattr(score, "buses", []) or []:
+            if b.name == name:
+                return target, None, name, b.effects, f"总线 {name}"
+        known = sorted({b.name for b in getattr(score, "buses", []) or []} | {"master"})
+        raise ValueError(f"找不到总线 {name!r}（可用：{', '.join(known)}；master 请用 target=\"master\"）")
+    if target == "master":
+        return target, None, None, score.master.effects, "master"
+    raise ValueError(f"未知 target：{target!r}（仅支持 track / bus / master）")
+
+
+def _format_fx_params_text(info: dict) -> str:
+    """将 inspect_effect_params 结构格式化为精简按需上下文文本。"""
+    total = int(info.get("total") or 0)
+    params = list(info.get("params") or [])
+    header = f"可调参数（{info.get('plugin_name') or info.get('kind')}，共 {total} 项，展示 {len(params)} 项）："
+    if not params:
+        return header + "\n  （无公开可调参数）"
+    lines = [header]
+    for p in params:
+        bits = [f"{p['name']}"]
+        lbl = str(p.get("label") or "").strip()
+        if lbl and lbl.lower() != str(p["name"]).lower():
+            bits[0] += f"（{lbl}）"
+        val = p.get("value")
+        units = str(p.get("units") or "").strip()
+        u_sfx = f" {units}" if units else ""
+        bits.append(f"当前={val}{u_sfx}")
+        if p.get("range"):
+            lo, hi = p["range"][:2]
+            bits.append(f"范围=[{lo}, {hi}]{u_sfx}")
+        elif p.get("valid_values"):
+            vals = ", ".join(map(str, p["valid_values"][:8]))
+            more_v = "…" if len(p["valid_values"]) > 8 else ""
+            bits.append(f"可选=[{vals}{more_v}]")
+        if p.get("default") is not None:
+            bits.append(f"默认={p['default']}")
+        lines.append("  · " + " ｜ ".join(bits))
+    if total > len(params):
+        lines.append(f"  …… 还有 {total - len(params)} 项，可用 inspect_fx(query=...) 按需检索")
+    return "\n".join(lines)
+
+
 def tool_apply_effect(args: dict) -> str:
     """给轨/总线/master 应用效果预设（混响、限幅等；目标效果链整体替换为该预设链）。
 
@@ -470,6 +585,168 @@ def tool_apply_effect(args: dict) -> str:
         return f"master 已应用效果链：{chain} ｜ 写回：{out}"
     chain = " → ".join(e.type for e in new_score.tracks[ti].instrument.effects) or "（空）"
     return f"track[{ti}] {new_score.tracks[ti].name} 已应用效果链：{chain} ｜ 写回：{out}"
+
+
+def tool_fx(args: dict) -> str:
+    """聚合效果链管理入口（add / set_params / remove / preset），经命令层落定并按需注入参数上下文。"""
+    from ..host.command import EditBatch
+    from ..host.effect import inspect_effect_params
+
+    action = str(args.get("action") or "").strip().lower()
+    if action not in ("add", "set_params", "remove", "preset"):
+        raise ValueError(f"fx action 非法：{action!r}（支持 add / set_params / remove / preset）")
+    if action == "preset":
+        if not args.get("preset"):
+            raise ValueError("fx action='preset' 需要 preset（效果预设名）")
+        return tool_apply_effect(args)
+
+    score = _load(args["score_path"])
+    target, ti, ref, effects_before, label = _resolve_fx_target(score, args)
+    batch = EditBatch(label=f"fx_{action}")
+
+    if action == "add":
+        val: dict = {"target": target}
+        if ref is not None:
+            val["ref"] = ref
+        if args.get("type"):
+            val["type"] = str(args["type"]).strip()
+        if args.get("source_id"):
+            val["source_id"] = str(args["source_id"]).strip()
+        if args.get("params") is not None:
+            val["params"] = args["params"]
+        if not val.get("type") and not val.get("source_id"):
+            raise ValueError("fx action='add' 需要 type（内置效果名或 'vst3'）或 source_id")
+        batch.add("add_effect", track=ti if target == "track" else None, value=val)
+        new_score, result = batch.apply(score)
+        if not result.ok:
+            raise ValueError("；".join(result.errors))
+        out = _save(new_score, _out_path(args, args["score_path"]))
+        _, _, _, effects_after, _ = _resolve_fx_target(new_score, args)
+        slot = len(effects_after) - 1
+        new_eff = effects_after[slot]
+        info_txt = _format_fx_params_text(inspect_effect_params(new_eff, limit=30))
+        return (
+            f"{label} 已追加效果 [{slot}] {new_eff.type}（链长 {len(effects_after)}）｜ 写回：{out}\n"
+            + info_txt
+        )
+
+    if args.get("index") is None:
+        raise ValueError(f"fx action={action!r} 需要 index（效果槽下标，可用 inspect_fx 查看）")
+    try:
+        idx = int(args["index"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"index 非法：{args.get('index')!r}") from exc
+
+    if action == "set_params":
+        params = args.get("params")
+        if not isinstance(params, dict) or not params:
+            raise ValueError("fx action='set_params' 需要非空 params 对象")
+        val = {"index": idx, "params": params, "target": target}
+        if ref is not None:
+            val["ref"] = ref
+        batch.add("set_effect_params", track=ti if target == "track" else None, value=val)
+        new_score, result = batch.apply(score)
+        if not result.ok:
+            err_msg = "；".join(result.errors)
+            if 0 <= idx < len(effects_before):
+                try:
+                    info = inspect_effect_params(effects_before[idx], limit=15)
+                    err_msg += "\n" + _format_fx_params_text(info)
+                except Exception:  # noqa: BLE001
+                    pass
+            raise ValueError(err_msg)
+        out = _save(new_score, _out_path(args, args["score_path"]))
+        _, _, _, effects_after, _ = _resolve_fx_target(new_score, args)
+        eff = effects_after[idx]
+        shown_params = {k: v for k, v in (eff.params or {}).items() if k != "path"}
+        return f"{label} 效果槽 [{idx}] {eff.type} 已更新参数：{shown_params} ｜ 写回：{out}"
+
+    # remove
+    val = {"index": idx, "target": target}
+    if ref is not None:
+        val["ref"] = ref
+    batch.add("remove_effect", track=ti if target == "track" else None, value=val)
+    new_score, result = batch.apply(score)
+    if not result.ok:
+        raise ValueError("；".join(result.errors))
+    out = _save(new_score, _out_path(args, args["score_path"]))
+    _, _, _, effects_after, _ = _resolve_fx_target(new_score, args)
+    chain = " → ".join(f"[{i}]{e.type}" for i, e in enumerate(effects_after)) or "（空）"
+    return f"{label} 已移除效果槽 [{idx}] ｜ 现链：{chain} ｜ 写回：{out}"
+
+
+def tool_inspect_fx(args: dict) -> str:
+    """只读按需查效果器：工程效果链、指定槽位参数、内置效果范围或指定 VST3 source_id 参数。"""
+    from ..core.score import Effect
+    from ..host.effect import effect_kinds, inspect_effect_params, resolve_vst3_binary
+    from ..presets import load_library
+    from ..sources import load_library as load_source_library
+
+    query = str(args.get("query") or "").strip()
+    try:
+        limit = max(1, min(int(args.get("limit") or 30), 100))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"limit 非法：{args.get('limit')!r}") from exc
+
+    if args.get("source_id"):
+        sid = str(args["source_id"]).strip()
+        src = load_source_library().get(sid)
+        if src.kind != "vst3":
+            raise ValueError(f"source_id 须为 vst3 效果插件，收到 {src.kind}")
+        eff = Effect(type="vst3", params={"path": resolve_vst3_binary(src.path)})
+        info = inspect_effect_params(eff, query=query, limit=limit)
+        return _format_fx_params_text(info)
+
+    if args.get("kind"):
+        kind = str(args["kind"]).strip()
+        if kind == "vst3":
+            return "vst3 需传 source_id 或指定已挂载工程的 target+index 查看对应插件参数"
+        info = inspect_effect_params(Effect(type=kind, params={}), query=query, limit=limit)
+        return _format_fx_params_text(info)
+
+    if args.get("score_path"):
+        score = _load(args["score_path"])
+        if args.get("target") or args.get("track") is not None or args.get("ref") is not None or args.get("index") is not None:
+            _, _, _, effects, label = _resolve_fx_target(score, args)
+            if args.get("index") is not None:
+                idx = int(args["index"])
+                if not (0 <= idx < len(effects)):
+                    raise ValueError(f"{label} 效果槽越界：index {idx}（共 {len(effects)} 个效果）")
+                info = inspect_effect_params(effects[idx], query=query, limit=limit)
+                return f"{label} 效果槽 [{idx}]：\n" + _format_fx_params_text(info)
+            if not effects:
+                return f"{label} 当前效果链为空。"
+            rows = [f"{label} 效果链（共 {len(effects)} 个）："]
+            for i, e in enumerate(effects):
+                shown = {k: v for k, v in (e.params or {}).items() if k != "path"}
+                name = Path(str((e.params or {}).get("path") or "")).stem if e.type == "vst3" else e.type
+                rows.append(f"  [{i}] {e.type}（{name}）params={shown or '{}'}")
+            return "\n".join(rows)
+
+        # 未指定 target/track 时，汇总全工程效果链概览
+        lines: list[str] = ["工程效果链概览："]
+        for i, tr in enumerate(score.tracks):
+            if tr.instrument.effects:
+                ch = " → ".join(f"[{j}]{e.type}" for j, e in enumerate(tr.instrument.effects))
+                lines.append(f"  track[{i}] {tr.name}: {ch}")
+        for b in getattr(score, "buses", []) or []:
+            if b.effects:
+                ch = " → ".join(f"[{j}]{e.type}" for j, e in enumerate(b.effects))
+                lines.append(f"  bus[{b.name}]: {ch}")
+        if score.master.effects:
+            ch = " → ".join(f"[{j}]{e.type}" for j, e in enumerate(score.master.effects))
+            lines.append(f"  master: {ch}")
+        if len(lines) == 1:
+            lines.append("  （当前所有轨 / 总线 / master 均无效果）")
+        return "\n".join(lines)
+
+    kinds = [k for k in effect_kinds() if k != "vst3"]
+    presets = load_library().list_names("effects")
+    return (
+        f"内置效果类型（{len(kinds)} 种）：{', '.join(kinds)}（及第三方 vst3，用 list_sources(role=\"effect\") 查找）\n"
+        f"内置效果预设（{len(presets)} 个）：{', '.join(presets)}\n"
+        "提示：传 kind=<内置名>、source_id=<vst3:...> 或 project/score_path 查看具体参数与当前槽位。"
+    )
 
 
 # 6/8 高速术力口鼓型模板（源自 presets/arrangements/wotaiko-fast-6-8.json 的经验格位；
@@ -523,13 +800,17 @@ def tool_apply_pattern(args: dict) -> str:
 
 def tool_analyze_levels(args: dict) -> str:
     """渲染各轨 stem 测 RMS（整段 + 最响窗口）+ 混音峰值——多轨音量平衡的判断依据。"""
+    import tempfile
+
     import numpy as np
 
     from ..host import HostEngine
+    from ..host.cache import StemStore, project_stem_store
     from ..host.mix import render_buses
 
+    score_path = args["score_path"]
     engine = HostEngine()
-    session = engine.load_score(args["score_path"])  # base_dir=score 所在目录（工程根）——
+    session = engine.load_score(score_path)  # base_dir=score 所在目录（工程根）——
     # 工程内相对路径（音频轨文件 / VST3 preset）须按工程根解析；裸 load(score) 会落到 CWD（假 File-not-found）
     score = session.score
     win = float(args.get("window_sec", 4.0))
@@ -537,28 +818,31 @@ def tool_analyze_levels(args: dict) -> str:
     solo_names = [f"track[{i}] {t.name}" for i, t in enumerate(score.tracks) if bool(getattr(t, "solo", False))]
     try:
         sr = session.samplerate
-        mix = render_buses(session, stereo=False, auto_scale=False)
-        mix_peak = float(np.max(np.abs(mix))) if mix.size else 0.0
-        rows = []   # (i, name, rms_all, rms_win, n, reason)；reason ∈ empty/mute/solo/silent（批A P25b）
-        for i, tr in enumerate(score.tracks):
-            if not tr.notes:
-                rows.append((i, tr.name, None, None, 0, "empty"))
-                continue
-            buf = render_buses(session, stereo=False, only_track=i, auto_scale=False)
-            if buf.size == 0 or float(np.max(np.abs(buf))) <= 1e-12:
-                if bool(getattr(tr, "mute", False)):
-                    reason = "mute"
-                elif any_solo and not bool(getattr(tr, "solo", False)):
-                    reason = "solo"
-                else:
-                    reason = "silent"
-                rows.append((i, tr.name, None, None, len(tr.notes), reason))
-                continue
-            rms_all = float(np.sqrt(np.mean(buf ** 2)))
-            w = max(1, int(win * sr))
-            n_win = max(1, len(buf) // w)
-            rms_win = max(float(np.sqrt(np.mean(buf[k * w:(k + 1) * w] ** 2))) for k in range(n_win))
-            rows.append((i, tr.name, rms_all, rms_win, len(tr.notes), None))
+        proj_cache = project_stem_store(score_path)
+        with tempfile.TemporaryDirectory(prefix="tsov-levels-") as tmp_dir:
+            cache = proj_cache if proj_cache is not None else StemStore(tmp_dir)
+            mix = render_buses(session, stereo=False, auto_scale=False, cache=cache)
+            mix_peak = float(np.max(np.abs(mix))) if mix.size else 0.0
+            rows = []   # (i, name, rms_all, rms_win, n, reason)；reason ∈ empty/mute/solo/silent（批A P25b）
+            for i, tr in enumerate(score.tracks):
+                if not tr.notes:
+                    rows.append((i, tr.name, None, None, 0, "empty"))
+                    continue
+                buf = render_buses(session, stereo=False, only_track=i, auto_scale=False, cache=cache)
+                if buf.size == 0 or float(np.max(np.abs(buf))) <= 1e-12:
+                    if bool(getattr(tr, "mute", False)):
+                        reason = "mute"
+                    elif any_solo and not bool(getattr(tr, "solo", False)):
+                        reason = "solo"
+                    else:
+                        reason = "silent"
+                    rows.append((i, tr.name, None, None, len(tr.notes), reason))
+                    continue
+                rms_all = float(np.sqrt(np.mean(buf ** 2)))
+                w = max(1, int(win * sr))
+                n_win = max(1, len(buf) // w)
+                rms_win = max(float(np.sqrt(np.mean(buf[k * w:(k + 1) * w] ** 2))) for k in range(n_win))
+                rows.append((i, tr.name, rms_all, rms_win, len(tr.notes), None))
     finally:
         session.close()
 
@@ -593,6 +877,7 @@ def tool_export_audio(args: dict) -> str:
     P62a（10-14）：渲染后静音体检——「有音符但无输出」的 VST3 轨以警告附在返回值里。
     """
     from ..host import HostEngine
+    from ..host.cache import project_stem_store
     from ..host.diagnostics import format_warnings_text, scan_silent_instruments
 
     score_path = args["score_path"]
@@ -602,11 +887,12 @@ def tool_export_audio(args: dict) -> str:
         raise ValueError(f"format 只支持 mp3/wav：{fmt!r}")
     engine = HostEngine()
     session = engine.load_score(score_path)
+    cache = project_stem_store(score_path)
     stats: dict = {}
     try:
         if fmt == "wav":
             wav_path = out if out.suffix.lower() == ".wav" else out.with_suffix(".wav")
-            audio = engine.render(session, out_wav=wav_path, stereo=True, stats=stats)
+            audio = engine.render(session, out_wav=wav_path, stereo=True, cache=cache, stats=stats)
             peak = float(max(abs(float(audio.min())), abs(float(audio.max())))) if audio.size else 0.0
             text = f"已导出 WAV：{wav_path}（{len(audio) / engine.samplerate:.2f}s，峰值 {peak:.3f}）"
         else:
@@ -614,7 +900,7 @@ def tool_export_audio(args: dict) -> str:
             if not ffmpeg:
                 raise RuntimeError("找不到 ffmpeg（导出 mp3 需要）")
             wav_path = out.with_suffix(".wav")
-            audio = engine.render(session, out_wav=wav_path, stereo=True, stats=stats)
+            audio = engine.render(session, out_wav=wav_path, stereo=True, cache=cache, stats=stats)
             peak = float(max(abs(float(audio.min())), abs(float(audio.max())))) if audio.size else 0.0
             out.parent.mkdir(parents=True, exist_ok=True)
             proc = subprocess.run([ffmpeg, "-y", "-i", str(wav_path), "-codec:a", "libmp3lame",
@@ -791,6 +1077,14 @@ def tool_list_instrument_params(args: dict) -> str:
 
     lines = [f"插件 {Path(plugin).name or plugin}：共 {len(entries)} 参数（策展 {len(curated)}）"
              f"｜范围：{scope}｜表源：{source}"]
+    if isinstance(m, dict):
+        meta = m.get("meta")
+        if isinstance(meta, dict):
+            lo, hi = meta.get("playable_midi_min"), meta.get("playable_midi_max")
+            rng_txt = f"可发声 MIDI [{lo if lo is not None else 0}..{hi if hi is not None else 127}]" if (lo is not None or hi is not None) else ""
+            note_txt = str(meta.get("notes") or "").strip()
+            if rng_txt or note_txt:
+                lines.append(f"  [插件提示] {'；'.join(x for x in (rng_txt, note_txt) if x)}")
     for e in sel[:limit]:
         bits = [f"[{e.get('index')}] {e.get('name')}"]
         if e.get("alias_zh"):
@@ -917,6 +1211,7 @@ def register_compose_tools(registry: ToolRegistry) -> None:
     registry.register(ToolSpec(
         name="write_notes",
         description=("按「小节+16分格」写音符：note={bar,grid,len,note|pitch_midi,velocity?}；"
+                     "velocity 默认 0.8（支持 0.0–1.0；若批内含 >1.0 自动按 MIDI 0–127 除以 127 归一化）；"
                      "6/8 每小节 12 格（八分格 n = 16分格 2n-1），4/4 每小节 16 格；"
                      "音名 C4=60（如 E4 / f#3）；mode=append 追加｜replace 覆盖写入"
                      "（只重写本次涉及的小节范围、范围外保留；无「清空」模式）"),
@@ -955,13 +1250,15 @@ def register_compose_tools(registry: ToolRegistry) -> None:
 
     registry.register(ToolSpec(
         name="list_sources",
-        description=("检索本机全局音源库（VST3 / SFZ / SF2）：按关键字/类型/收藏过滤并返回稳定 source_id 与库汇总，"
-                     "配合 mount_source 挂载真实音色（默认跳过缺失项，limit 缺省 50 封顶 200）"),
+        description=("检索本机全局音源/插件库（VST3 / SFZ / SF2）：按关键字/类型/角色过滤并返回稳定 source_id；"
+                     "找乐器推荐传 role=\"instrument\"（默认过滤 KS/mod-wheel/冷挂陷阱），找效果插件传 role=\"effect\""),
         parameters={"type": "object", "properties": {
             "query": {"type": "string", "description": "关键字（匹配名称/路径/标签/CID，如 cello、Vital、drum）"},
-            "kind": {"type": "string", "enum": ["vst3", "sfz", "sf2"], "description": "可选：按音源类型过滤"},
+            "kind": {"type": "string", "enum": ["vst3", "sfz", "sf2"], "description": "可选：按类型过滤"},
+            "role": {"type": "string", "enum": ["all", "instrument", "effect"], "description": "可选：按角色过滤（instrument 乐器 / effect 效果插件，默认 all）"},
             "favorites_only": {"type": "boolean", "description": "可选：仅返回收藏项"},
             "include_missing": {"type": "boolean", "description": "可选：是否包含已缺失条目（默认 false）"},
+            "include_traps": {"type": "boolean", "description": "可选：是否包含 KS/ModWheel/冷挂静音陷阱（默认 false）"},
             "limit": {"type": "integer", "description": "可选：最大返回条数（默认 50，范围 1..200）"},
         }},
         handler=tool_list_sources))
@@ -1033,6 +1330,42 @@ def register_compose_tools(registry: ToolRegistry) -> None:
             "ref": {"type": "string", "description": "总线名（target=bus 时必填）"},
         }, "required": ["score_path", "preset"]},
         handler=tool_apply_effect))
+
+    registry.register(ToolSpec(
+        name="fx",
+        description=("管理效果链（add/set_params/remove/preset）：支持内置效果与 VST3 source_id；"
+                     "add 成功时自动返回该效果器的真实可调参数表与范围（按需注入）"),
+        parameters={"type": "object", "properties": {
+            "score_path": {"type": "string"},
+            "action": {"type": "string", "enum": ["add", "set_params", "remove", "preset"]},
+            "target": {"type": "string", "enum": ["track", "bus", "master"], "description": "目标层（缺省 track）"},
+            "track": {"description": "轨索引或轨名（target=track 时必填）"},
+            "ref": {"type": "string", "description": "总线名（target=bus 时必填）"},
+            "type": {"type": "string", "description": "add 用：内置效果名（reverb/brickwall 等）或 vst3"},
+            "source_id": {"type": "string", "description": "add 用：VST3 效果插件 source_id（来自 list_sources role=effect）"},
+            "index": {"type": "integer", "description": "set_params / remove 用：效果槽下标"},
+            "params": {"type": "object", "description": "add 可选初始参数 / set_params 必填部分更新字典"},
+            "preset": {"type": "string", "description": "preset 用：效果预设名"},
+            "output": {"type": "string"},
+        }, "required": ["score_path", "action"]},
+        handler=tool_fx))
+
+    registry.register(ToolSpec(
+        name="inspect_fx",
+        description=("只读按需查询效果链与参数：查内置效果种类、工程效果链槽位、或检索 VST3 source_id 真实参数表"),
+        parameters={"type": "object", "properties": {
+            "project": {"type": "string", "description": "可选：工程名（MCP 场景）"},
+            "score_path": {"type": "string", "description": "可选：score json 路径"},
+            "target": {"type": "string", "enum": ["track", "bus", "master"]},
+            "track": {"description": "可选：轨索引或轨名"},
+            "ref": {"type": "string", "description": "可选：总线名"},
+            "index": {"type": "integer", "description": "可选：效果槽下标"},
+            "kind": {"type": "string", "description": "可选：内置效果类型名"},
+            "source_id": {"type": "string", "description": "可选：VST3 效果器 source_id"},
+            "query": {"type": "string", "description": "可选：参数名关键字筛选"},
+            "limit": {"type": "integer", "description": "可选：返回参数上限（默认 30）"},
+        }},
+        handler=tool_inspect_fx))
 
     registry.register(ToolSpec(
         name="apply_pattern",

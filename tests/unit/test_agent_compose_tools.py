@@ -343,7 +343,7 @@ def test_apply_effect_requires_track(tmp_path):
                                 "preset": "master-limiter", "target": "master"})
     assert "master" in msg
     fx = _load(sp)["master"]["effects"]
-    assert fx and "limiter" in {e["type"] for e in fx}
+    assert fx and "brickwall" in {e["type"] for e in fx}
     # bus 目标（不存在 → 明确报错）
     with pytest.raises(ValueError, match="找不到总线"):
         tc.tool_apply_effect({"score_path": str(sp), "output": str(sp),
@@ -384,3 +384,45 @@ def test_registry_has_compose_tools():
     reg = build_default_registry()
     names = {spec.name for spec in reg.specs()}
     assert NEW_TOOLS <= names
+
+
+def test_analyze_levels_and_render_wav_reuse_stem_cache(tmp_path, monkeypatch):
+    """工程内 analyze_levels 与 render_wav 共享 .stem-cache：
+    - analyze_levels 内先总混音再逐轨测 RMS，每轨只渲 1 次（不重渲第二遍）
+    - 随后 render_wav 与调推子后再跑 analyze_levels 均零重渲命中缓存
+    """
+    import numpy as np
+    import tsov.host.mix as host_mix
+    from tsov.agent.tools import tool_render_wav
+
+    (tmp_path / ".git").mkdir()
+    sp = _save_score(tmp_path / "score.json", _base([_melody(), _drums()]))
+    tc.tool_write_notes({"score_path": str(sp), "output": str(sp), "track": 0, "notes": [
+        {"bar": 1, "grid": 1, "len": 8, "note": "C5"},
+    ]})
+    tc.tool_write_notes({"score_path": str(sp), "output": str(sp), "track": 1, "notes": [
+        {"bar": 1, "grid": 1, "len": 4, "pitch_midi": 36},
+    ]})
+
+    calls: list[str] = []
+
+    def fake_render_track_source(ht, samplerate, n_frames):
+        calls.append(ht.track.name)
+        t = np.arange(n_frames, dtype=np.float32) / float(samplerate)
+        mono = (0.2 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+        return np.column_stack([mono, mono])
+
+    monkeypatch.setattr(host_mix, "render_track_source", fake_render_track_source)
+
+    msg = tc.tool_analyze_levels({"score_path": str(sp)})
+    assert "电平报告" in msg
+    assert calls == ["melody", "drums"], f"analyze_levels 不应逐轨重渲第二遍：{calls}"
+    assert (tmp_path / ".stem-cache").is_dir()
+
+    calls.clear()
+    tool_render_wav({"score_path": str(sp), "out_wav": str(tmp_path / "render.wav")})
+    assert calls == [], f"render_wav 应直接命中 .stem-cache：{calls}"
+
+    tc.tool_set_track_mix({"score_path": str(sp), "output": str(sp), "track": 0, "volume": 0.5})
+    tc.tool_analyze_levels({"score_path": str(sp)})
+    assert calls == [], f"只改推子后 analyze_levels 仍应命中缓存：{calls}"

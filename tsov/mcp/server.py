@@ -16,6 +16,7 @@ import json
 import tempfile
 from pathlib import Path
 
+import anyio
 import mcp_types as types
 from mcp.server.lowlevel import Server
 
@@ -89,11 +90,11 @@ SESSION_TOOL_DEFS = [
 # 注册表工具分级（契约 §2.2 / 附录 §8）
 READ_REGISTRY_TOOLS = (
     "load_score", "list_dir", "read_text", "detect_key",
-    "list_instrument_params", "list_sources",
+    "list_instrument_params", "list_sources", "inspect_fx",
 )
 WRITE_REGISTRY_TOOLS = (
     "edit_score", "set_tempo", "create_track", "write_notes", "duplicate_bars",
-    "set_track_mix", "apply_effect", "apply_pattern", "remove_track", "rename_track",
+    "set_track_mix", "apply_effect", "fx", "apply_pattern", "remove_track", "rename_track",
     "mount_source",
     "freeze_track", "unfreeze_track",
     "set_instrument_param", "load_instrument_preset", "open_instrument_editor",
@@ -260,7 +261,7 @@ def build_server(store: ProjectStore) -> Server:
                 hargs = {**args, "score_path": str(work_in), "output": str(work_out)}
                 if "path" not in _KEEP_PROPS.get(name, ()):
                     hargs.pop("path", None)
-                spec.handler(hargs)
+                handler_msg = spec.handler(hargs)
                 if name == "open_instrument_editor":
                     # 动作型工具：副作用在 worker 侧，不产谱、不判「新旧谱一致」失败
                     text = _dump({"project": proj_name, "tool": name, "ok": True,
@@ -285,6 +286,8 @@ def build_server(store: ProjectStore) -> Server:
             "seq": res.get("seq"),
             "diff": res.get("diff"),
         }
+        if isinstance(handler_msg, str) and handler_msg.strip():
+            payload["message"] = handler_msg
         text = _dump(payload)
         if note:
             text += "\n\n" + note
@@ -316,20 +319,24 @@ def build_server(store: ProjectStore) -> Server:
     async def on_call_tool(ctx, params):  # noqa: ARG001
         name = str(params.name)
         args = dict(params.arguments or {})
-        try:
+
+        def _dispatch() -> str:
             if name in session_names:
-                text = _call_session_tool(name, args)
-            elif name in WRITE_REGISTRY_TOOLS and name in enabled:
-                text = _call_write(name, args)
-            elif name in HEAVY_REGISTRY_TOOLS and name in enabled:
-                text = _call_heavy(name, args)
-            elif name in READ_REGISTRY_TOOLS:
+                return _call_session_tool(name, args)
+            if name in WRITE_REGISTRY_TOOLS and name in enabled:
+                return _call_write(name, args)
+            if name in HEAVY_REGISTRY_TOOLS and name in enabled:
+                return _call_heavy(name, args)
+            if name in READ_REGISTRY_TOOLS:
                 out = registry.get(name).handler(
                     _read_args_for_store(store, registry.get(name), args)
                 )
-                text = out if isinstance(out, str) else _dump(out)
-            else:
-                raise McpError(f"工具不可用：{name}（未注册——写/重操作需 --allow-write；见契约 §2）")
+                return out if isinstance(out, str) else _dump(out)
+            raise McpError(f"工具不可用：{name}（未注册——写/重操作需 --allow-write；见契约 §2）")
+
+        try:
+            # 释放 anyio 事件循环：重操作（render_wav / analyze_levels）不再卡死其他会话的只读/写调用
+            text = await anyio.to_thread.run_sync(_dispatch)
         except McpError as e:
             return types.CallToolResult(content=[types.TextContent(type="text", text=str(e))], is_error=True)
         except Exception as e:  # noqa: BLE001 工具异常 → isError（保类型与信息）

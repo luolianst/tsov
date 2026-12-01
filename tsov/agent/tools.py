@@ -160,9 +160,18 @@ def tool_render_wav(args: dict) -> str:
     """宿主离线渲染：Score JSON → WAV（ADR-0013 HostEngine）。
 
     P62a（10-14）：渲染后静音体检——「有音符但无输出」的 VST3 轨以警告附在返回值里（推给用户处理）。
+    2026-12-01：回显最终混音峰值 dB，超 -1.0 dB 时警告；附带音域越界诊断（P98）。
     """
+    import math
+    import numpy as np
+
     from ..host import HostEngine
-    from ..host.diagnostics import format_warnings_text, scan_silent_instruments
+    from ..host.cache import project_stem_store
+    from ..host.diagnostics import (
+        format_warnings_text,
+        scan_range_warnings,
+        scan_silent_instruments,
+    )
 
     score_path = args["score_path"]
     out_wav = args.get("out_wav") or "output/agent-render.wav"
@@ -170,13 +179,20 @@ def tool_render_wav(args: dict) -> str:
     stats: dict = {}
     session = engine.load_score(score_path)
     try:
-        engine.render(session, out_wav=out_wav, stats=stats)
+        audio = engine.render(session, out_wav=out_wav, cache=project_stem_store(score_path), stats=stats)
         warns = scan_silent_instruments(session.score, stats.get("stem_peaks") or {})
+        range_warns = scan_range_warnings(session.score)
     finally:
         session.close()
-    msg = f"已渲染：{out_wav}（{engine.samplerate}Hz，宿主 HostEngine/RF2 音源）"
-    if warns:
-        msg += "\n" + format_warnings_text(warns)
+    arr = np.asarray(audio, dtype=np.float32) if audio is not None else np.zeros(0, dtype=np.float32)
+    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+    peak_db = (20.0 * math.log10(peak)) if peak > 1e-9 else -180.0
+    msg = f"已渲染：{out_wav}（{engine.samplerate}Hz，宿主 HostEngine/RF2 音源；峰值={peak:.3f} / {peak_db:.1f} dB）"
+    if peak_db > -1.0:
+        msg += f"\n⚠ 混音峰值 {peak_db:.1f} dB 超过 -1.0 dB（有削波风险：建议挂载/检查 master-limiter 或下调轨音量）"
+    all_warns = warns + range_warns
+    if all_warns:
+        msg += "\n" + format_warnings_text(all_warns)
     return msg
 
 
