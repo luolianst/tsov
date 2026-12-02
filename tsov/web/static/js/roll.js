@@ -383,18 +383,24 @@ function drawRegion(y0, h, ti, trk, role) {
     const pad = bandPadOf(h);
     const prev = dragPreviewOf(ti);
     const sel = selOf();
-    drawClipBlocks(ctx, {
-      list: prev || audioClipsOf(trk),
-      col,
-      yTop: y0 + pad,
-      hh: Math.max(10, h - pad * 2),
-      selIdx: (sel && sel.ti === ti) ? sel.idx : null,
-      inDrag: !!prev,
-      dim: false,
-      label: (trk.name || t('素材')),
-      p, v,
-      xLo: KEYS_W, xHi: W,
-    });
+    ctx.save();
+    ctx.beginPath(); ctx.rect(KEYS_W, y0, Math.max(0, W - KEYS_W), h); ctx.clip();
+    try {
+      drawClipBlocks(ctx, {
+        list: prev || audioClipsOf(trk),
+        col,
+        yTop: y0 + pad,
+        hh: Math.max(10, h - pad * 2),
+        selIdx: (sel && sel.ti === ti) ? sel.idx : null,
+        inDrag: !!prev,
+        dim: false,
+        label: (trk.name || t('素材')),
+        p, v,
+        xLo: KEYS_W, xHi: W,
+      });
+    } finally {
+      ctx.restore();
+    }
     return;
   }
 
@@ -407,6 +413,8 @@ function drawRegion(y0, h, ti, trk, role) {
     const pad = Math.max(6, h * 0.12);
     const inner = Math.max(8, h - pad * 2);
     const nh = Math.max(3, Math.min(8, h * 0.09));
+    ctx.save();
+    ctx.beginPath(); ctx.rect(KEYS_W, y0, Math.max(0, W - KEYS_W), h); ctx.clip();
     ctx.fillStyle = col;
     ctx.globalAlpha = 0.8;
     for (const n of notes) {
@@ -416,6 +424,7 @@ function drawRegion(y0, h, ti, trk, role) {
       const y = y0 + pad + ((hi - n.pitch_midi) / Math.max(1, hi - lo)) * (inner - nh);
       ctx.fillRect(x, y, w, nh);
     }
+    ctx.restore();
     ctx.globalAlpha = 1;
     ctx.fillStyle = p.laneLabel;
     ctx.fillText(t('概览（只读）'), 8, y0 + h - 8);

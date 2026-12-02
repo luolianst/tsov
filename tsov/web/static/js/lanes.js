@@ -15,7 +15,8 @@ import { createScheduler, bumpBaseDraw } from './render/scheduler.js';
 import { clipHitBand, beginAudioDrag, updateAudioDrag, finishAudioDrag, isDragging, dragPreviewOf, setAudioDragTarget, selOf, clearSel, splitClipAt, drawClipBlocks } from './audio_edit.js';   /* E6 段1 补：音频 clip 手势引擎（总谱/单轨共用） */
 import { partsOf, partPreviewFor, partHitBand, beginPartDrag, updatePartDrag, isPartDragging, partSelOf, clearPartSel, drawPartBands, partStripH } from './parts_edit.js';   /* S3.3：Part 顶条手势（与单轨共用） */
 
-const KEYS = 56;   // 左侧标签槽（与卷帘 KEYS_W 对齐）
+const KEYS = 56;   // 左侧时间零点锚槽宽（与卷帘 KEYS_W 对齐）
+const CLIP_L = 6;  // 左侧轨道色条右缘（音符/Part/音频块统一裁剪与消失线）
 const FONT_UI = '11px "Microsoft YaHei UI","PingFang SC","MiSans","HarmonyOS Sans SC",system-ui,sans-serif';
 
 let canvas, ctx, W = 0, H = 0, dpr = 1;
@@ -159,7 +160,7 @@ export function draw() {
   const beat = 60 / tempo();
   const bq = beatsPerBar();
 
-  /* ---- 行背景 + 标签槽（第一遍） ---- */
+  /* ---- 行背景 + 选中上下边界（第一遍） ---- */
   for (let ti = 0; ti < sc.tracks.length; ti++) {
     if (rowHidden(ti)) continue;   /* UI 修正轮3.2：折叠/隐藏 → 与左栏一致不占行 */
     const y0 = rowY(ti) - scrollY;   /* UI 修正轮3.2：行布局 y（文件夹行/行高差异已计入） */
@@ -169,57 +170,26 @@ export function draw() {
     const trkCol = trackColorFor(trkObj, ti);
     const selected = (store.selectedTracks && store.selectedTracks.has(ti)) || store.selection.track === ti;
     const ref = store.refs.has(ti);   /* v0.2 C2：参照层（空心线框叠加；仅总谱渲染） */
-    const touched = store.agentTracks.has(ti);   // 批B B1-3：本轮 agent 改动过
     ctx.fillStyle = ref ? p.rowBlack : p.rollBg;
     ctx.fillRect(0, y0, W, rh);
     if (selected) {
       ctx.fillStyle = trkCol;
-      ctx.fillRect(KEYS, y0, W - KEYS, 1);
-      ctx.fillRect(KEYS, y0 + rh - 1, W - KEYS, 1);
-    }
-    /* 标签槽：6px 轨色带 + M/S/隐/参照紧凑状态点（不再截断重复写轨名；左栏已展示完整轨名） */
-    ctx.fillStyle = p.panelBg;
-    ctx.fillRect(0, y0, KEYS, rh);
-    ctx.fillStyle = trkCol;
-    ctx.fillRect(0, y0, selected ? 6 : 4, rh);
-    const dotY = y0 + Math.round(rh / 2);
-    let dotX = 14;
-    if (trkObj.mute) {
-      ctx.fillStyle = p.diffModStroke;
-      ctx.fillRect(dotX, dotY - 4, 8, 8);
-      dotX += 11;
-    }
-    if (trkObj.solo) {
-      ctx.fillStyle = p.playhead;
-      ctx.fillRect(dotX, dotY - 4, 8, 8);
-      dotX += 11;
-    }
-    if (ref) {
-      ctx.strokeStyle = p.laneLabel;
-      ctx.lineWidth = 1;
-      ctx.strokeRect(dotX + 0.5, dotY - 4.5, 7, 7);
-      dotX += 11;
-    }
-    if (!trackVisible(ti)) {
-      ctx.fillStyle = p.laneLabel;
-      ctx.globalAlpha = 0.4;
-      ctx.fillRect(dotX, dotY - 1, 8, 2);
-      ctx.globalAlpha = 1;
-    }
-    if (touched) {   /* 批B B1-3：改动标记（标签槽右缘小方块，缓存 agent 语义色） */
-      ctx.fillStyle = cachedAgentColor || trkCol;
-      ctx.fillRect(KEYS - 9, dotY - 3, 5, 6);
+      ctx.fillRect(CLIP_L, y0, W - CLIP_L, 1);
+      ctx.fillRect(CLIP_L, y0 + rh - 1, W - CLIP_L, 1);
     }
     /* 行分隔线 */
     ctx.strokeStyle = p.beatLine;
     ctx.beginPath(); ctx.moveTo(0, y0 + rh + 0.5); ctx.lineTo(W, y0 + rh + 0.5); ctx.stroke();
-    /* 标签槽右界 */
-    ctx.strokeStyle = p.keySep;
-    ctx.beginPath(); ctx.moveTo(KEYS - 3.5, y0); ctx.lineTo(KEYS - 3.5, y0 + rh); ctx.stroke();
   }
 
+  /* 统一左缘裁剪（CLIP_L = 轨道色条右缘）：网格 / 音符 / Part / 音频块平滑向左滑动至色条边后裁切消失 */
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(CLIP_L, 0, Math.max(0, W - CLIP_L), H);
+  ctx.clip();
+
   /* ---- 竖网格（第二遍，垫在音符下） ---- */
-  const t0 = Math.max(0, tOf(KEYS));
+  const t0 = Math.max(0, tOf(CLIP_L));
   const t1 = tOf(W);
   let tEnd = 0;
   for (const tr of sc.tracks) for (const n of tr.notes) if (n.end > tEnd) tEnd = n.end;
@@ -229,7 +199,7 @@ export function draw() {
   for (; k * beat <= tMax; k++) {
     const t = k * beat;
     const x = Math.round(xOf(t)) + 0.5;
-    if (x < KEYS) continue;
+    if (x < CLIP_L) continue;
     if (x > W) break;
     if (Math.abs(k / bq - Math.round(k / bq)) < 1e-6) {
       ctx.strokeStyle = p.barLine;
@@ -264,7 +234,7 @@ export function draw() {
         inDrag: !!prev,
         label: (trk.name || t('素材')),
         p, v,
-        xLo: KEYS, xHi: W,
+        xLo: CLIP_L, xHi: W,
       });
       continue;
     }
@@ -278,7 +248,7 @@ export function draw() {
         list: partList, col: trackColorFor(trk, ti), yTop: pb.yTop, h: partStripH(),
         bodyY: pb.yTop, bodyH: pb.hh,
         selId: (partSelOf() && partSelOf().ti === ti) ? partSelOf().id : null,
-        inDrag: !!partPrev, p, v, xLo: KEYS, xHi: W,
+        inDrag: !!partPrev, p, v, xLo: CLIP_L, xHi: W,
       });
     }
     if (!notes.length) continue;
@@ -294,7 +264,7 @@ export function draw() {
     const yOfM = (m) => y0 + pad + (hi - m) / (hi - lo) * (inner - nh);
     const trkCol = trackColorFor(trk, ti);
     const baseAlpha = selected ? 0.52 : 0.40;
-    const visT0 = Math.max(0, tOf(KEYS));
+    const visT0 = Math.max(0, tOf(CLIP_L));
     const visT1 = tOf(W);
     const byStart = dt ? dt.byStart : null;
     const startIdx = byStart ? lowerBoundStart(byStart, visT0 - dt.maxDur) : 0;
@@ -308,7 +278,7 @@ export function draw() {
           if (byStart && n.start > visT1) break;
           const x = xOf(n.start);
           const w = Math.max(2, (n.end - n.start) * v.pxPerSec);
-          if (x + w < KEYS || x > W) continue;
+          if (x + w < CLIP_L || x > W) continue;
           const y = yOfM(n.pitch_midi);
           refPath.rect(x + 0.5, y + 0.5, Math.max(1, w - 1), Math.max(1, nh - 1));
         }
@@ -325,7 +295,7 @@ export function draw() {
           if (byStart && n.start > visT1) break;
           const x = xOf(n.start);
           const w = Math.max(2, (n.end - n.start) * v.pxPerSec);
-          if (x + w < KEYS || x > W) continue;
+          if (x + w < CLIP_L || x > W) continue;
           const y = yOfM(n.pitch_midi);
           const vel = (n.velocity != null) ? Math.max(0.15, Math.min(1, Number(n.velocity))) : 0.8;
           const a = Math.max(0.45, Math.min(0.96, baseAlpha + vel * 0.46));
@@ -350,7 +320,7 @@ export function draw() {
         if (byStart && n.start > visT1) break;
         const x = xOf(n.start);
         const w = Math.max(2, (n.end - n.start) * v.pxPerSec);
-        if (x + w < KEYS || x > W) continue;
+        if (x + w < CLIP_L || x > W) continue;
         const y = yOfM(n.pitch_midi);
         if (ref) {
           ctx.globalAlpha = 0.45;
@@ -365,11 +335,10 @@ export function draw() {
     }
   }
 
-  /* ---- M-V8 E1：循环区间淡色带 ---- */
-  /* M-V8 E1：循环区间（整高淡色带；UI v2.1 中性石墨不抢红） */
+  /* ---- M-V8 E1：循环区间（整高淡色带；UI v2.1 中性石墨不抢红） ---- */
   const L = store.loop;
   if (L) {
-    const xa = Math.max(KEYS, xOf(L.start)), xb = Math.min(W, xOf(L.end));
+    const xa = Math.max(CLIP_L, xOf(L.start)), xb = Math.min(W, xOf(L.end));
     if (xb > xa) {
       ctx.globalAlpha = store.loopOn ? 0.08 : 0.04;
       ctx.fillStyle = p.loopFill;
@@ -389,7 +358,7 @@ export function draw() {
       else host = (folderHost[b.ref] !== undefined) ? folderHost[b.ref] : -1;
       if (host < 0 || rowHidden(host) || rowY(host) - scrollY > H || rowY(host) - scrollY + 16 < 0 || !trackVisible(host)) continue;
       const x = Math.round(xOf(b.start));
-      if (x < KEYS - 4 || x > W) continue;
+      if (x < CLIP_L || x > W) continue;
       const y0 = rowY(host) - scrollY;   /* UI 修正轮3.2：随行布局 */
       const isFolder = b.scope === 'folder';
       ctx.fillStyle = isFolder ? p.rulerText : trackColorFor(sc.tracks[host], host);
@@ -401,6 +370,53 @@ export function draw() {
         ctx.moveTo(x + 1, y0 + 2); ctx.lineTo(x + 9, y0 + 5); ctx.lineTo(x + 1, y0 + 8);
         ctx.closePath(); ctx.fill();
       }
+    }
+  }
+
+  ctx.restore();   /* 结束左缘裁剪 */
+
+  /* ---- 左侧轨道色条与紧凑状态点（第四遍：始终前景封口不遮字） ---- */
+  for (let ti = 0; ti < sc.tracks.length; ti++) {
+    if (rowHidden(ti)) continue;
+    const y0 = rowY(ti) - scrollY;
+    if (y0 + rh < 0) continue;
+    if (y0 > H) break;
+    const trkObj = sc.tracks[ti];
+    const trkCol = trackColorFor(trkObj, ti);
+    const selected = (store.selectedTracks && store.selectedTracks.has(ti)) || store.selection.track === ti;
+    const ref = store.refs.has(ti);
+    const touched = store.agentTracks.has(ti);
+    ctx.fillStyle = p.panelBg;
+    ctx.fillRect(0, y0, CLIP_L, rh);
+    ctx.fillStyle = trkCol;
+    ctx.fillRect(0, y0, selected ? 6 : 4, rh);
+    const dotY = y0 + Math.round(rh / 2);
+    let dotX = 14;
+    if (trkObj.mute) {
+      ctx.fillStyle = p.diffModStroke;
+      ctx.fillRect(dotX, dotY - 4, 8, 8);
+      dotX += 11;
+    }
+    if (trkObj.solo) {
+      ctx.fillStyle = p.playhead;
+      ctx.fillRect(dotX, dotY - 4, 8, 8);
+      dotX += 11;
+    }
+    if (ref) {
+      ctx.strokeStyle = p.laneLabel;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(dotX + 0.5, dotY - 4.5, 7, 7);
+      dotX += 11;
+    }
+    if (!trackVisible(ti)) {
+      ctx.fillStyle = p.laneLabel;
+      ctx.globalAlpha = 0.4;
+      ctx.fillRect(dotX, dotY - 1, 8, 2);
+      ctx.globalAlpha = 1;
+    }
+    if (touched) {
+      ctx.fillStyle = cachedAgentColor || trkCol;
+      ctx.fillRect(KEYS - 9, dotY - 3, 5, 6);
     }
   }
 

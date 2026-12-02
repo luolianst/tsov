@@ -167,3 +167,20 @@ globalThis.location = { search: '' };
     (out_dir / "u3-baseline.json").write_text(
         json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
+
+
+def test_lanes_left_clip_uniform_disappearance():
+    lanes_js = (JS_DIR / "lanes.js").read_text(encoding="utf-8")
+    assert "const CLIP_L = 6;" in lanes_js
+    assert "ctx.rect(CLIP_L, 0, Math.max(0, W - CLIP_L), H);" in lanes_js
+    assert "ctx.clip();" in lanes_js
+    assert "tOf(CLIP_L)" in lanes_js
+    assert "x + w < CLIP_L" in lanes_js
+    assert "xLo: CLIP_L, xHi: W" in lanes_js
+    assert "x + w < KEYS" not in lanes_js
+
+    roll_js = (JS_DIR / "roll.js").read_text(encoding="utf-8")
+    m_region = re.search(r"function drawRegion\([^\)]*\)\s*\{([\s\S]*?)^\}", roll_js, flags=re.M)
+    assert m_region is not None
+    assert m_region.group(1).count("ctx.clip()") >= 3
+
