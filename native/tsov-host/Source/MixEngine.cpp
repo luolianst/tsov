@@ -28,6 +28,15 @@ void addEvent(std::vector<tsov::MixTimedEvent>& events, int64_t sample, juce::Mi
 {
     events.push_back({ sample, std::move(message) });
 }
+
+// Worst-case panic = 2048 note-offs + 16 pedal resets + CC123, reserved
+// before renderBlock so the audio thread never has to grow MidiBuffer.
+constexpr size_t kMidiPanicReserveBytes = 32 * 1024;
+
+size_t midiCapacityFor(size_t eventCount)
+{
+    return juce::jmax<size_t>(kMidiPanicReserveBytes, eventCount * 64 + 256);
+}
 } // namespace
 
 namespace tsov
@@ -276,12 +285,30 @@ void MixEngine::releaseTracks()
         if (track->plugin != nullptr)
             track->plugin->releaseResources();
         for (auto& effect : track->effects)
+        {
             if (effect->plugin != nullptr)
                 effect->plugin->releaseResources();
+            if (effect->builtin != nullptr)
+                effect->builtin->reset();
+        }
+    }
+    for (auto& bus : buses)
+    {
+        for (auto& effect : bus->effects)
+        {
+            if (effect->plugin != nullptr)
+                effect->plugin->releaseResources();
+            if (effect->builtin != nullptr)
+                effect->builtin->reset();
+        }
     }
     for (auto& effect : masterEffects)
+    {
         if (effect->plugin != nullptr)
             effect->plugin->releaseResources();
+        if (effect->builtin != nullptr)
+            effect->builtin->reset();
+    }
 }
 
 int MixEngine::addTrack(std::unique_ptr<juce::AudioPluginInstance> instance,
@@ -301,6 +328,7 @@ int MixEngine::addTrack(std::unique_ptr<juce::AudioPluginInstance> instance,
     track->pan = juce::jlimit(-1.0f, 1.0f, pan);
     track->testPattern = testPattern;
     track->noteOffset = noteOffset;
+    track->midi.ensureSize(midiCapacityFor(0));
 
     const auto sampleRateNow = actualSampleRate.load();
     const auto blockSizeNow = actualBlockSize.load();
@@ -336,6 +364,7 @@ int MixEngine::addSf2Track(std::unique_ptr<SF2Synth> synth,
     track->testPattern = testPattern;
     track->noteOffset = noteOffset;
     track->buffer.setSize(2, 512);
+    track->midi.ensureSize(midiCapacityFor(0));
 
     const auto sampleRateNow = actualSampleRate.load();
     const auto blockSizeNow = actualBlockSize.load();
@@ -369,6 +398,7 @@ int MixEngine::addAudioTrack(std::unique_ptr<juce::AudioBuffer<float>> audio,
     track->gain = gain;
     track->pan = juce::jlimit(-1.0f, 1.0f, pan);
     track->buffer.setSize(2, 512);
+    track->midi.ensureSize(midiCapacityFor(0));
     preparedSampleRate = 0.0;
     preparedBlockSize = 0;
     tracks.push_back(std::move(track));
@@ -429,7 +459,9 @@ void MixEngine::setTrackMute(int index, bool mute)
         tracks[(size_t) index]->mute.store(mute);
 }
 
-void MixEngine::setNotes(int index, std::vector<MixNote> notes)
+void MixEngine::setNotes(int index,
+                         std::vector<MixNote> notes,
+                         std::vector<MixPerfEvent> perfEvents)
 {
     if (index < 0 || index >= (int) tracks.size())
         return;
@@ -442,6 +474,7 @@ void MixEngine::setNotes(int index, std::vector<MixNote> notes)
     track.testPattern = false;
     track.events.clear();
     track.eventCursor = 0;
+    track.events.reserve(track.notes.size() * 2 + perfEvents.size());
     for (const auto& note : track.notes)
     {
         if (note.endSample <= note.startSample)
@@ -451,6 +484,8 @@ void MixEngine::setNotes(int index, std::vector<MixNote> notes)
         addEvent(track.events, note.endSample,
                  juce::MidiMessage::noteOff(1, note.note));
     }
+    for (auto& perf : perfEvents)
+        addEvent(track.events, perf.sample, std::move(perf.message));
 
     std::stable_sort(track.events.begin(), track.events.end(), [](const MixTimedEvent& a, const MixTimedEvent& b)
     {
@@ -458,7 +493,11 @@ void MixEngine::setNotes(int index, std::vector<MixNote> notes)
             return a.sample < b.sample;
         return a.message.isNoteOff() && !b.message.isNoteOff();
     });
-    track.midi.ensureSize(track.events.size() * 64 + 256);
+    track.midi.ensureSize(midiCapacityFor(track.events.size()));
+
+    track.pendingAllNotesOff.store(true);
+    if (track.sf2 != nullptr)
+        track.sf2->allNotesOff();
 
     // Live edits only affect future triggers (N1): skip events already behind
     // the current playhead instead of replaying the whole track.
@@ -470,6 +509,212 @@ void MixEngine::setNotes(int index, std::vector<MixNote> notes)
                          {
                              return event.sample < value;
                          }));
+}
+
+MixEngine::MixTrackMixInfo MixEngine::trackMixInfo(int index) const
+{
+    MixTrackMixInfo info;
+    if (index < 0 || index >= (int) tracks.size())
+        return info;
+
+    const auto& track = *tracks[(size_t) index];
+    const juce::SpinLock::ScopedLockType mixGuard(track.mixLock);
+    info.busName = track.busName;
+    info.sends = track.sends;
+    info.automation = track.automation;
+    info.folderGain = track.folderGain;
+    info.folderAutomation = track.folderAutomation;
+    return info;
+}
+
+void MixEngine::resolveTrackRouting(Track& track)
+{
+    track.targetBusIndex = -1;
+    if (track.busName.isNotEmpty() && track.busName != "master")
+    {
+        for (int i = 0; i < (int) buses.size(); ++i)
+            if (buses[(size_t) i]->name == track.busName)
+            {
+                track.targetBusIndex = i;
+                break;
+            }
+    }
+
+    for (auto& send : track.sends)
+    {
+        send.busIndex = -1;
+        if (send.busName.isEmpty() || send.busName == "master")
+            continue;
+        for (int i = 0; i < (int) buses.size(); ++i)
+            if (buses[(size_t) i]->name == send.busName)
+            {
+                send.busIndex = i;
+                break;
+            }
+    }
+}
+
+int MixEngine::addBus(const juce::String& name, float gain, float pan, bool mute)
+{
+    const auto trimmed = name.trim();
+    if (trimmed.isEmpty() || trimmed == "master")
+        return -1;
+
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    for (const auto& existing : buses)
+        if (existing->name == trimmed)
+            return -1;
+
+    auto bus = std::make_unique<Bus>();
+    bus->name = trimmed;
+    bus->gain = juce::jlimit(0.0f, 2.0f, gain);
+    bus->pan = juce::jlimit(-1.0f, 1.0f, pan);
+    bus->mute = mute;
+    const auto blockSizeNow = actualBlockSize.load();
+    if (blockSizeNow > 0)
+    {
+        bus->buffer.setSize(2, blockSizeNow);
+        bus->effectsScratch.setSize(2, blockSizeNow);
+    }
+    buses.push_back(std::move(bus));
+    const auto index = (int) buses.size() - 1;
+
+    for (auto& track : tracks)
+    {
+        const juce::SpinLock::ScopedLockType mixGuard(track->mixLock);
+        resolveTrackRouting(*track);
+    }
+    return index;
+}
+
+void MixEngine::clearBuses()
+{
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    for (auto& bus : buses)
+    {
+        for (auto& effect : bus->effects)
+        {
+            if (effect->plugin != nullptr)
+                effect->plugin->releaseResources();
+            if (effect->builtin != nullptr)
+                effect->builtin->reset();
+        }
+    }
+    buses.clear();
+    for (auto& track : tracks)
+    {
+        const juce::SpinLock::ScopedLockType mixGuard(track->mixLock);
+        resolveTrackRouting(*track);
+    }
+}
+
+juce::String MixEngine::busName(int busIndex) const
+{
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    if (busIndex < 0 || busIndex >= (int) buses.size())
+        return {};
+    return buses[(size_t) busIndex]->name;
+}
+
+int MixEngine::busIndexForName(const juce::String& name) const
+{
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    for (int i = 0; i < (int) buses.size(); ++i)
+        if (buses[(size_t) i]->name == name)
+            return i;
+    return -1;
+}
+
+MixEngine::MixBusInfo MixEngine::busInfo(int busIndex) const
+{
+    MixBusInfo info;
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    if (busIndex < 0 || busIndex >= (int) buses.size())
+        return info;
+    const auto& bus = *buses[(size_t) busIndex];
+    const juce::SpinLock::ScopedLockType mixGuard(bus.mixLock);
+    info.name = bus.name;
+    info.gain = bus.gain.load();
+    info.pan = bus.pan.load();
+    info.mute = bus.mute.load();
+    return info;
+}
+
+MixEngine::MixBusInfo MixEngine::masterMixInfo() const
+{
+    MixBusInfo info;
+    info.name = "master";
+    const juce::SpinLock::ScopedLockType mixGuard(masterMixLock);
+    info.gain = masterGain.load();
+    info.pan = masterPan.load();
+    return info;
+}
+
+void MixEngine::setTrackRouting(int trackIndex,
+                                const juce::String& newBusName,
+                                std::vector<SendSlot> newSends)
+{
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    if (trackIndex < 0 || trackIndex >= (int) tracks.size())
+        return;
+
+    for (auto& send : newSends)
+        send.amount = juce::jlimit(0.0f, 2.0f, send.amount);
+
+    auto& track = *tracks[(size_t) trackIndex];
+    const juce::SpinLock::ScopedLockType mixGuard(track.mixLock);
+    track.busName = newBusName.isEmpty() ? juce::String("master") : newBusName;
+    track.sends = std::move(newSends);
+    resolveTrackRouting(track);
+}
+
+void MixEngine::setTrackAutomation(int trackIndex,
+                                   MixAutomation autoData,
+                                   float newFolderGain,
+                                   std::vector<MixCurvePoint> folderAuto)
+{
+    if (trackIndex < 0 || trackIndex >= (int) tracks.size())
+        return;
+
+    auto& track = *tracks[(size_t) trackIndex];
+    const juce::SpinLock::ScopedLockType mixGuard(track.mixLock);
+    track.automation = std::move(autoData);
+    track.folderGain = juce::jlimit(0.0f, 2.0f, newFolderGain);
+    track.folderAutomation = std::move(folderAuto);
+}
+
+void MixEngine::setBusMix(const juce::String& name,
+                          float gain,
+                          float pan,
+                          bool mute,
+                          const MixAutomation* autoData)
+{
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    Bus* target = nullptr;
+    for (auto& bus : buses)
+        if (bus->name == name)
+        {
+            target = bus.get();
+            break;
+        }
+    if (target == nullptr)
+        return;
+
+    const juce::SpinLock::ScopedLockType mixGuard(target->mixLock);
+    target->gain = juce::jlimit(0.0f, 2.0f, gain);
+    target->pan = juce::jlimit(-1.0f, 1.0f, pan);
+    target->mute = mute;
+    if (autoData != nullptr)
+        target->automation = *autoData;
+}
+
+void MixEngine::setMasterMix(float gain, float pan, const MixAutomation* autoData)
+{
+    const juce::SpinLock::ScopedLockType mixGuard(masterMixLock);
+    masterGain = juce::jlimit(0.0f, 2.0f, gain);
+    masterPan = juce::jlimit(-1.0f, 1.0f, pan);
+    if (autoData != nullptr)
+        masterAutomation = *autoData;
 }
 
 bool MixEngine::addTrackEffect(int trackIndex,
@@ -528,6 +773,183 @@ bool MixEngine::addMasterEffect(std::unique_ptr<juce::AudioPluginInstance> plugi
     return true;
 }
 
+bool MixEngine::addTrackBuiltinEffect(int trackIndex,
+                                      std::unique_ptr<BuiltinEffect> builtin,
+                                      const juce::String& name,
+                                      bool bypass)
+{
+    if (builtin == nullptr)
+        return false;
+
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    if (trackIndex < 0 || trackIndex >= (int) tracks.size())
+        return false;
+
+    const auto sampleRateNow = actualSampleRate.load();
+    const auto blockSizeNow = actualBlockSize.load();
+    if (sampleRateNow > 0.0 && blockSizeNow > 0)
+    {
+        builtin->prepare(sampleRateNow, blockSizeNow);
+        tracks[(size_t) trackIndex]->effectsScratch.setSize(2, blockSizeNow);
+    }
+
+    auto slot = std::make_unique<EffectSlot>();
+    slot->name = name.isEmpty() ? builtin->getKind() : name;
+    slot->pluginPath = builtin->getKind();
+    slot->builtin = std::move(builtin);
+    slot->bypass = bypass;
+    tracks[(size_t) trackIndex]->effects.push_back(std::move(slot));
+    return true;
+}
+
+bool MixEngine::addMasterBuiltinEffect(std::unique_ptr<BuiltinEffect> builtin,
+                                       const juce::String& name,
+                                       bool bypass)
+{
+    if (builtin == nullptr)
+        return false;
+
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    const auto sampleRateNow = actualSampleRate.load();
+    const auto blockSizeNow = actualBlockSize.load();
+    if (sampleRateNow > 0.0 && blockSizeNow > 0)
+    {
+        builtin->prepare(sampleRateNow, blockSizeNow);
+        masterFxScratch.setSize(2, blockSizeNow);
+    }
+
+    auto slot = std::make_unique<EffectSlot>();
+    slot->name = name.isEmpty() ? builtin->getKind() : name;
+    slot->pluginPath = builtin->getKind();
+    slot->builtin = std::move(builtin);
+    slot->bypass = bypass;
+    masterEffects.push_back(std::move(slot));
+    return true;
+}
+
+bool MixEngine::addBusEffect(int busIndex,
+                             std::unique_ptr<juce::AudioPluginInstance> plugin,
+                             const juce::String& name,
+                             const juce::String& pluginPath,
+                             bool bypass)
+{
+    if (plugin == nullptr)
+        return false;
+
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    if (busIndex < 0 || busIndex >= (int) buses.size())
+        return false;
+
+    const auto sampleRateNow = actualSampleRate.load();
+    const auto blockSizeNow = actualBlockSize.load();
+    if (sampleRateNow > 0.0 && blockSizeNow > 0)
+    {
+        plugin->prepareToPlay(sampleRateNow, blockSizeNow);
+        buses[(size_t) busIndex]->effectsScratch.setSize(2, blockSizeNow);
+    }
+
+    auto slot = std::make_unique<EffectSlot>();
+    slot->name = name.isEmpty() ? plugin->getName() : name;
+    slot->pluginPath = pluginPath;
+    slot->plugin = std::move(plugin);
+    slot->bypass = bypass;
+    buses[(size_t) busIndex]->effects.push_back(std::move(slot));
+    return true;
+}
+
+bool MixEngine::addBusEffect(const juce::String& name,
+                             std::unique_ptr<juce::AudioPluginInstance> plugin,
+                             const juce::String& effectName,
+                             const juce::String& pluginPath,
+                             bool bypass)
+{
+    return addBusEffect(busIndexForName(name), std::move(plugin), effectName, pluginPath, bypass);
+}
+
+bool MixEngine::addBusBuiltinEffect(int busIndex,
+                                    std::unique_ptr<BuiltinEffect> builtin,
+                                    const juce::String& name,
+                                    bool bypass)
+{
+    if (builtin == nullptr)
+        return false;
+
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    if (busIndex < 0 || busIndex >= (int) buses.size())
+        return false;
+
+    const auto sampleRateNow = actualSampleRate.load();
+    const auto blockSizeNow = actualBlockSize.load();
+    if (sampleRateNow > 0.0 && blockSizeNow > 0)
+    {
+        builtin->prepare(sampleRateNow, blockSizeNow);
+        buses[(size_t) busIndex]->effectsScratch.setSize(2, blockSizeNow);
+    }
+
+    auto slot = std::make_unique<EffectSlot>();
+    slot->name = name.isEmpty() ? builtin->getKind() : name;
+    slot->pluginPath = builtin->getKind();
+    slot->builtin = std::move(builtin);
+    slot->bypass = bypass;
+    buses[(size_t) busIndex]->effects.push_back(std::move(slot));
+    return true;
+}
+
+bool MixEngine::addBusBuiltinEffect(const juce::String& name,
+                                    std::unique_ptr<BuiltinEffect> builtin,
+                                    const juce::String& effectName,
+                                    bool bypass)
+{
+    return addBusBuiltinEffect(busIndexForName(name), std::move(builtin), effectName, bypass);
+}
+
+bool MixEngine::setBuiltinEffectParams(const juce::String& target,
+                                       int trackIndex,
+                                       int fxIndex,
+                                       const juce::var& params,
+                                       juce::String& error)
+{
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    EffectSlot* effect = nullptr;
+
+    if (target == "effect")
+    {
+        if (trackIndex < 0 || trackIndex >= (int) tracks.size())
+            return false;
+        auto& effects = tracks[(size_t) trackIndex]->effects;
+        if (fxIndex < 0 || fxIndex >= (int) effects.size())
+            return false;
+        effect = effects[(size_t) fxIndex].get();
+    }
+    else if (target == "master_effect")
+    {
+        if (fxIndex < 0 || fxIndex >= (int) masterEffects.size())
+            return false;
+        effect = masterEffects[(size_t) fxIndex].get();
+    }
+    else if (target == "bus_effect")
+    {
+        if (trackIndex < 0 || trackIndex >= (int) buses.size())
+            return false;
+        auto& effects = buses[(size_t) trackIndex]->effects;
+        if (fxIndex < 0 || fxIndex >= (int) effects.size())
+            return false;
+        effect = effects[(size_t) fxIndex].get();
+    }
+
+    if (effect == nullptr || effect->builtin == nullptr)
+        return false;
+
+    if (! params.isVoid() && params.getDynamicObject() == nullptr)
+    {
+        error = "builtin effect params must be an object";
+        return false;
+    }
+
+    effect->builtin->setParams(params);
+    return true;
+}
+
 bool MixEngine::setEffectBypass(const juce::String& target,
                                 int trackIndex,
                                 int fxIndex,
@@ -550,6 +972,17 @@ bool MixEngine::setEffectBypass(const juce::String& target,
         if (fxIndex < 0 || fxIndex >= (int) masterEffects.size())
             return false;
         masterEffects[(size_t) fxIndex]->bypass = bypass;
+        return true;
+    }
+
+    if (target == "bus_effect")
+    {
+        if (trackIndex < 0 || trackIndex >= (int) buses.size())
+            return false;
+        auto& effects = buses[(size_t) trackIndex]->effects;
+        if (fxIndex < 0 || fxIndex >= (int) effects.size())
+            return false;
+        effects[(size_t) fxIndex]->bypass = bypass;
         return true;
     }
 
@@ -603,6 +1036,21 @@ juce::AudioPluginInstance* MixEngine::findPlugin(const juce::String& target,
         return effect.plugin.get();
     }
 
+    if (target == "bus_effect")
+    {
+        if (trackIndex < 0 || trackIndex >= (int) buses.size())
+            return nullptr;
+        auto& effects = buses[(size_t) trackIndex]->effects;
+        if (fxIndex < 0 || fxIndex >= (int) effects.size())
+            return nullptr;
+        auto& effect = *effects[(size_t) fxIndex];
+        if (outName != nullptr)
+            *outName = effect.name;
+        if (outPath != nullptr)
+            *outPath = effect.pluginPath;
+        return effect.plugin.get();
+    }
+
     return nullptr;
 }
 
@@ -630,7 +1078,7 @@ void MixEngine::buildTestPattern(Track& track, double sampleRate)
             return a.sample < b.sample;
         return a.message.isNoteOff() && !b.message.isNoteOff();
     });
-    track.midi.ensureSize(track.events.size() * 64 + 256);
+    track.midi.ensureSize(midiCapacityFor(track.events.size()));
 }
 
 void MixEngine::prepareTracks(double sampleRate, int blockSize)
@@ -659,6 +1107,8 @@ void MixEngine::prepareTracks(double sampleRate, int blockSize)
         {
             if (effect->plugin != nullptr)
                 effect->plugin->prepareToPlay(sampleRate, blockSize);
+            if (effect->builtin != nullptr)
+                effect->builtin->prepare(sampleRate, blockSize);
             effect->emptyMidi.clear();
         }
         track->buffer.clear();
@@ -675,7 +1125,24 @@ void MixEngine::prepareTracks(double sampleRate, int blockSize)
     {
         if (effect->plugin != nullptr)
             effect->plugin->prepareToPlay(sampleRate, blockSize);
+        if (effect->builtin != nullptr)
+            effect->builtin->prepare(sampleRate, blockSize);
         effect->emptyMidi.clear();
+    }
+    for (auto& bus : buses)
+    {
+        bus->buffer.setSize(2, blockSize);
+        bus->effectsScratch.setSize(2, blockSize);
+        bus->buffer.clear();
+        bus->effectsScratch.clear();
+        for (auto& effect : bus->effects)
+        {
+            if (effect->plugin != nullptr)
+                effect->plugin->prepareToPlay(sampleRate, blockSize);
+            if (effect->builtin != nullptr)
+                effect->builtin->prepare(sampleRate, blockSize);
+            effect->emptyMidi.clear();
+        }
     }
     preparedSampleRate = sampleRate;
     preparedBlockSize = blockSize;
@@ -694,7 +1161,14 @@ void MixEngine::play()
 
 void MixEngine::resume()
 {
+    resetEventCursorsTo(playhead.load());
     playing = true;
+}
+
+void MixEngine::pause()
+{
+    playing = false;
+    releaseActiveNotes();
 }
 
 void MixEngine::seek(int64_t sample)
@@ -733,6 +1207,17 @@ void MixEngine::resetEventCursorsTo(int64_t sample)
                              {
                                  return event.sample < value;
                              }));
+        track->pendingAllNotesOff.store(true);
+        if (track->sf2 != nullptr)
+            track->sf2->allNotesOff();
+    }
+}
+
+void MixEngine::releaseActiveNotes()
+{
+    for (auto& track : tracks)
+    {
+        track->pendingAllNotesOff.store(true);
         if (track->sf2 != nullptr)
             track->sf2->allNotesOff();
     }
@@ -741,6 +1226,30 @@ void MixEngine::resetEventCursorsTo(int64_t sample)
 void MixEngine::stop()
 {
     playing = false;
+    releaseActiveNotes();
+    stopRecording();
+}
+
+void MixEngine::setMetronome(bool enabled, double newTempoBpm, int num, int den)
+{
+    metronomeEnabled.store(enabled, std::memory_order_release);
+
+    if (std::isfinite(newTempoBpm) && newTempoBpm > 0.0)
+        tempoBpm.store(newTempoBpm, std::memory_order_release);
+    if (num > 0)
+        timeSigNum.store(num, std::memory_order_release);
+    if (den > 0)
+        timeSigDen.store(den, std::memory_order_release);
+}
+
+void MixEngine::setTempoAndSignature(double newTempoBpm, int num, int den)
+{
+    if (std::isfinite(newTempoBpm) && newTempoBpm > 0.0)
+        tempoBpm.store(newTempoBpm, std::memory_order_release);
+    if (num > 0)
+        timeSigNum.store(num, std::memory_order_release);
+    if (den > 0)
+        timeSigDen.store(den, std::memory_order_release);
 }
 
 bool MixEngine::startRecording(const juce::File& file, int numChannels, juce::String& error)
@@ -811,6 +1320,311 @@ void MixEngine::runNull(int blocks)
         playhead += cfg.blockSize;
         callbacks += 1;
     }
+}
+
+bool MixEngine::runTransportNoteReleaseSelfTest(juce::String& error)
+{
+    MixEngine engine;
+    engine.cfg.sampleRate = 48000.0;
+    engine.cfg.blockSize = 128;
+
+    auto audio = std::make_unique<juce::AudioBuffer<float>>(2, 8192);
+    audio->clear();
+    if (engine.addAudioTrack(std::move(audio), "transport-selftest") < 0)
+    {
+        error = "could not add selftest audio track";
+        return false;
+    }
+
+    MixNote note;
+    note.startSample = 0;
+    note.endSample = 4096;
+    note.note = 60;
+    note.velocity = 0.8f;
+    engine.setNotes(0, { note });
+    engine.runNull(1);
+
+    auto activeNoteCount = [&engine]()
+    {
+        size_t count = 0;
+        for (const auto& channelNotes : engine.tracks[0]->activeNotes)
+            for (const auto active : channelNotes)
+                count += active > 0 ? (size_t) 1 : (size_t) 0;
+        return count;
+    };
+
+    if (activeNoteCount() != 1)
+    {
+        error = "note-on was not tracked";
+        return false;
+    }
+
+    const auto parkedPlayhead = engine.playheadSamples();
+    if (parkedPlayhead <= 0)
+    {
+        error = "selftest playhead did not advance";
+        return false;
+    }
+
+    juce::AudioBuffer<float> block(2, engine.cfg.blockSize);
+    engine.pause();
+    if (engine.isPlaying())
+    {
+        error = "pause left transport playing";
+        return false;
+    }
+    engine.renderBlock(block, engine.cfg.blockSize);
+    if (activeNoteCount() != 0 || engine.playheadSamples() != parkedPlayhead)
+    {
+        error = "pause did not drain notes while preserving playhead";
+        return false;
+    }
+
+    engine.seek(0);
+    engine.resume();
+    engine.renderBlock(block, engine.cfg.blockSize);
+    if (activeNoteCount() != 1)
+    {
+        error = "resume did not restart event tracking";
+        return false;
+    }
+    engine.stop();
+    engine.renderBlock(block, engine.cfg.blockSize);
+    if (activeNoteCount() != 0 || engine.isPlaying())
+    {
+        error = "stop did not drain active notes";
+        return false;
+    }
+
+    engine.seek(0);
+    engine.resume();
+    engine.renderBlock(block, engine.cfg.blockSize);
+    if (activeNoteCount() != 1)
+    {
+        error = "seek setup did not restart event tracking";
+        return false;
+    }
+    engine.seek(engine.cfg.blockSize * 2);
+    engine.renderBlock(block, engine.cfg.blockSize);
+    if (activeNoteCount() != 0)
+    {
+        error = "seek did not drain active notes";
+        return false;
+    }
+
+    return true;
+}
+
+bool MixEngine::runMetronomeAndMeterSelfTest(juce::String& error)
+{
+    MixEngine meterEngine;
+    meterEngine.cfg.sampleRate = 48000.0;
+    meterEngine.cfg.blockSize = 128;
+
+    auto audio = std::make_unique<juce::AudioBuffer<float>>(2, 1024);
+    for (int i = 0; i < audio->getNumSamples(); ++i)
+    {
+        audio->setSample(0, i, 0.8f);
+        audio->setSample(1, i, 0.2f);
+    }
+
+    if (meterEngine.addAudioTrack(std::move(audio), "meter-selftest", 1.0f, 0.0f) < 0)
+    {
+        error = "could not add meter selftest track";
+        return false;
+    }
+
+    meterEngine.setMetronome(false);
+    meterEngine.runNull(1);
+    if (meterEngine.masterPeakL() <= meterEngine.masterPeakR()
+        || meterEngine.masterPeakR() <= 0.0f)
+    {
+        error = "stereo master meter did not preserve L/R levels";
+        return false;
+    }
+
+    MixEngine metronomeEngine;
+    metronomeEngine.cfg.sampleRate = 48000.0;
+    metronomeEngine.cfg.blockSize = 128;
+    metronomeEngine.setTempoAndSignature(120.0, 4, 4);
+    metronomeEngine.setMetronome(true);
+    metronomeEngine.runNull(4);
+
+    const auto left = metronomeEngine.masterPeakL();
+    const auto right = metronomeEngine.masterPeakR();
+    if (! std::isfinite(left) || ! std::isfinite(right) || left <= 0.0f || right <= 0.0f)
+    {
+        error = "metronome did not feed stereo master meters";
+        return false;
+    }
+
+    return true;
+}
+
+bool MixEngine::runMixGraphSelfTest(juce::String& error)
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int blockSize = 128;
+
+    auto makeConstantTrack = [](float left, float right)
+    {
+        auto audio = std::make_unique<juce::AudioBuffer<float>>(2, blockSize * 4);
+        for (int i = 0; i < audio->getNumSamples(); ++i)
+        {
+            audio->setSample(0, i, left);
+            audio->setSample(1, i, right);
+        }
+        return audio;
+    };
+
+    {
+        MixEngine engine;
+        engine.cfg.sampleRate = sampleRate;
+        engine.cfg.blockSize = blockSize;
+        if (engine.addAudioTrack(makeConstantTrack(0.25f, 0.25f), "bus-fx") < 0
+            || engine.addBus("verb") < 0)
+        {
+            error = "could not build bus FX selftest graph";
+            return false;
+        }
+
+        auto parameters = new juce::DynamicObject();
+        parameters->setProperty("drive_db", 0.0);
+        auto distortion = std::make_unique<BuiltinEffect>("distortion");
+        distortion->setParams(juce::var(parameters));
+        if (! engine.addBusBuiltinEffect("verb", std::move(distortion), "bus-distortion"))
+        {
+            error = "could not add bus builtin effect";
+            return false;
+        }
+
+        MixAutomation automation;
+        automation.volume.push_back({ 0, 0.5f });
+        automation.pan.push_back({ 0, 1.0f });
+        engine.setBusMix("verb", 1.0f, 0.0f, false, &automation);
+        engine.setTrackRouting(0, "verb", {});
+        engine.runNull(1);
+
+        const auto peak = engine.masterPeak();
+        if (! std::isfinite(peak)
+            || peak < 0.110f
+            || peak > 0.135f
+            || engine.masterPeakL() > 0.0001f
+            || engine.masterPeakR() <= 0.0f)
+        {
+            error = "bus routing/FX/automation peak mismatch: " + juce::String(peak, 6);
+            return false;
+        }
+    }
+
+    {
+        MixEngine engine;
+        engine.cfg.sampleRate = sampleRate;
+        engine.cfg.blockSize = blockSize;
+        if (engine.addAudioTrack(makeConstantTrack(0.25f, 0.25f), "send") < 0
+            || engine.addBus("muted", 1.0f, 0.0f, true) < 0)
+        {
+            error = "could not build send selftest graph";
+            return false;
+        }
+
+        MixAutomation trackAutomation;
+        trackAutomation.volume.push_back({ 0, 0.5f });
+        trackAutomation.pan.push_back({ 0, 1.0f });
+        engine.setTrackAutomation(0, trackAutomation, 0.5f, { { 0, 0.5f } });
+        engine.setTrackRouting(0, "muted",
+                               { { "master", -1, 0.5f } });
+        engine.runNull(1);
+
+        const auto peak = engine.masterPeak();
+        if (! std::isfinite(peak)
+            || peak < 0.014f
+            || peak > 0.018f
+            || engine.masterPeakL() > 0.0001f
+            || engine.masterPeakR() <= 0.0f)
+        {
+            error = "post-fader send/folder VCA peak mismatch: " + juce::String(peak, 6);
+            return false;
+        }
+    }
+
+    {
+        MixEngine engine;
+        engine.cfg.sampleRate = sampleRate;
+        engine.cfg.blockSize = blockSize;
+        if (engine.addAudioTrack(makeConstantTrack(0.25f, 0.25f), "master-auto") < 0)
+        {
+            error = "could not build master automation selftest graph";
+            return false;
+        }
+        MixAutomation automation;
+        automation.volume.push_back({ 0, 0.5f });
+        automation.pan.push_back({ 0, -1.0f });
+        engine.setMasterMix(1.0f, 0.0f, &automation);
+        engine.runNull(1);
+
+        const auto peak = engine.masterPeak();
+        if (! std::isfinite(peak)
+            || peak < 0.120f
+            || peak > 0.130f
+            || engine.masterPeakR() > 0.0001f
+            || engine.masterPeakL() <= 0.0f)
+        {
+            error = "master automation peak mismatch: " + juce::String(peak, 6);
+            return false;
+        }
+    }
+
+    {
+        MixEngine engine;
+        engine.cfg.sampleRate = sampleRate;
+        engine.cfg.blockSize = blockSize;
+        auto synth = std::make_unique<SF2Synth>();
+
+        const auto font = juce::File::getCurrentWorkingDirectory()
+                              .getChildFile("vendor/soundfonts/FluidR3_GM.sf2");
+        if (font.existsAsFile())
+        {
+            juce::String loadError;
+            synth->load(font.getFullPathName(), 0, 0, sampleRate,
+                        "vendor/fluidsynth/bin/libfluidsynth-3.dll", loadError);
+        }
+
+        if (engine.addSf2Track(std::move(synth), "perf") < 0)
+        {
+            error = "could not add SF2 perf selftest track";
+            return false;
+        }
+
+        MixNote note;
+        note.startSample = 0;
+        note.endSample = 32;
+        note.note = 60;
+        note.velocity = 0.5f;
+        std::vector<MixPerfEvent> perf;
+        perf.push_back({ 0, juce::MidiMessage::controllerEvent(1, 11, 96) });
+        perf.push_back({ 32, juce::MidiMessage::pitchWheel(1, 12000) });
+        engine.setNotes(0, { note }, std::move(perf));
+        engine.runNull(2);
+
+        if (engine.sf2ControlChangeCount.load() < 1
+            || engine.sf2PitchBendCount.load() < 1)
+        {
+            error = "SF2 CC/PitchBend dispatch was not observed";
+            return false;
+        }
+
+        const auto& events = engine.tracks[0]->events;
+        if (events.size() != 4
+            || ! events[2].message.isNoteOff()
+            || ! events[3].message.isPitchWheel())
+        {
+            error = "Perf event merge/same-sample ordering mismatch";
+            return false;
+        }
+    }
+
+    return true;
 }
 
 void MixEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
@@ -941,13 +1755,63 @@ void MixEngine::processEffects(const std::vector<std::unique_ptr<EffectSlot>>& e
 {
     for (const auto& effect : effects)
     {
-        if (effect == nullptr || effect->plugin == nullptr || effect->bypass.load())
-            continue;
-        if (effect->plugin->isSuspended())
+        if (effect == nullptr || effect->bypass.load())
             continue;
 
-        effect->emptyMidi.clear();
-        effect->plugin->processBlock(buffer, effect->emptyMidi);
+        if (effect->plugin != nullptr)
+        {
+            if (effect->plugin->isSuspended())
+                continue;
+
+            effect->emptyMidi.clear();
+            effect->plugin->processBlock(buffer, effect->emptyMidi);
+        }
+        else if (effect->builtin != nullptr)
+        {
+            effect->builtin->process(buffer);
+        }
+    }
+}
+
+void MixEngine::mixMetronome(juce::AudioBuffer<float>& buffer, int numSamples, bool isPlaying)
+{
+    if (! isPlaying || ! metronomeEnabled.load(std::memory_order_acquire))
+        return;
+
+    const auto rate = actualSampleRate.load(std::memory_order_relaxed);
+    const auto bpm = tempoBpm.load(std::memory_order_relaxed);
+    const auto numerator = juce::jmax(1, timeSigNum.load(std::memory_order_relaxed));
+    const auto denominator = juce::jmax(1, timeSigDen.load(std::memory_order_relaxed));
+    if (rate <= 0.0 || bpm <= 0.0)
+        return;
+
+    const auto samplesPerBeat = rate * (60.0 / bpm) * (4.0 / (double) denominator);
+    if (! std::isfinite(samplesPerBeat) || samplesPerBeat <= 0.0)
+        return;
+
+    const auto startSample = playhead.load(std::memory_order_relaxed);
+    const auto channels = juce::jmin(2, buffer.getNumChannels());
+    constexpr double clickAmplitude = 0.25;
+    constexpr double clickDecaySeconds = 0.025;
+
+    for (int i = 0; i < numSamples; ++i)
+    {
+        const auto samplePosition = (double) (startSample + i);
+        const auto beatIndex = (int64_t) std::floor(samplePosition / samplesPerBeat);
+        const auto beatStart = (double) beatIndex * samplesPerBeat;
+        const auto elapsedSeconds = (samplePosition - beatStart) / rate;
+        if (elapsedSeconds < 0.0)
+            continue;
+
+        const auto beatInBar = (int) (beatIndex % numerator);
+        const auto frequency = beatInBar == 0 ? 1500.0 : 1000.0;
+        const auto phase = juce::MathConstants<double>::twoPi * frequency * elapsedSeconds;
+        const auto click = clickAmplitude
+                         * std::sin(phase)
+                         * std::exp(-elapsedSeconds / clickDecaySeconds);
+
+        for (int channel = 0; channel < channels; ++channel)
+            buffer.addSample(channel, i, (float) click);
     }
 }
 
@@ -956,143 +1820,363 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
     buffer.clear();
     const juce::CriticalSection::ScopedTryLockType effectsGuard(effectsLock);
     const auto effectsSafe = effectsGuard.isLocked();
-
     const auto isPlaying = playing.load();
-    if (! tracks.empty())
+    const auto start = isPlaying ? playhead.load() : 0;
+    const auto blockEnd = start + numSamples;
+
+    auto updateMeters = [this, &buffer, numSamples]()
     {
-        const auto start = isPlaying ? playhead.load() : 0;
-        const auto blockEnd = start + numSamples;
+        const auto meterSampleRate = actualSampleRate.load(std::memory_order_relaxed) > 0.0
+                                   ? actualSampleRate.load(std::memory_order_relaxed)
+                                   : cfg.sampleRate;
+        const auto meterDecay = (float) std::exp(
+            -(double) numSamples / juce::jmax(1.0, meterSampleRate * 0.08));
+        const auto blockPeakL = buffer.getNumChannels() > 0
+                              ? buffer.getMagnitude(0, 0, numSamples)
+                              : 0.0f;
+        const auto blockPeakR = buffer.getNumChannels() > 1
+                              ? buffer.getMagnitude(1, 0, numSamples)
+                              : blockPeakL;
+        masterMeterL.store(juce::jmax(blockPeakL, masterMeterL.load() * meterDecay));
+        masterMeterR.store(juce::jmax(blockPeakR, masterMeterR.load() * meterDecay));
 
-        for (auto& track : tracks)
+        float peak = 0.0f;
+        for (int channel = 0; channel < buffer.getNumChannels(); ++channel)
+            peak = juce::jmax(peak, buffer.getMagnitude(channel, 0, numSamples));
+        if (peak > masterPeakValue.load())
+            masterPeakValue = peak;
+    };
+
+    // Structural graph edits are published on the message thread under
+    // effectsLock. Try-lock keeps the audio thread non-blocking; the next block
+    // resumes as soon as the edit is complete.
+    if (! effectsSafe)
+    {
+        mixMetronome(buffer, numSamples, isPlaying);
+        updateMeters();
+        return;
+    }
+
+    for (auto& bus : buses)
+        if (bus->buffer.getNumSamples() >= numSamples)
+            bus->buffer.clear();
+
+    for (auto& track : tracks)
+    {
+        const auto muted = track->mute.load();
+        auto releasePending = false;
         {
-            if (track->mute || (track->plugin == nullptr && track->sf2 == nullptr && track->audio == nullptr))
-                continue;
-            // Stopped transport still processes live VST3 instruments so GUI keyboard
-            // auditioning and effect tails stay audible while editing plugin windows.
-            if (! isPlaying && track->plugin == nullptr)
+            // Leave pending set if the control thread is editing; retry next block.
+            const juce::SpinLock::ScopedTryLockType eventLock(track->eventsLock);
+            if (! eventLock.isLocked())
                 continue;
 
-            if (track->buffer.getNumChannels() < 2 || track->buffer.getNumSamples() < numSamples)
-                continue;
-
-            track->buffer.clear();
             track->midi.clear();
-
-            if (isPlaying)
+            releasePending = track->pendingAllNotesOff.exchange(false);
+            if (releasePending)
             {
-                const juce::SpinLock::ScopedTryLockType eventLock(track->eventsLock);
-                if (! eventLock.isLocked())
-                    continue;
+                if (track->plugin != nullptr)
+                {
+                    for (int ch = 0; ch < 16; ++ch)
+                    {
+                        for (int note = 0; note < 128; ++note)
+                        {
+                            if (track->activeNotes[(size_t) ch][(size_t) note] > 0)
+                            {
+                                track->midi.addEvent(juce::MidiMessage::noteOff(ch + 1, note), 0);
+                                track->activeNotes[(size_t) ch][(size_t) note] = 0;
+                            }
+                        }
+                    }
 
+                    for (int ch = 0; ch < 16; ++ch)
+                    {
+                        if (track->sustainPedal[(size_t) ch])
+                        {
+                            track->midi.addEvent(juce::MidiMessage::controllerEvent(ch + 1, 64, 0), 0);
+                            track->sustainPedal[(size_t) ch] = false;
+                        }
+                    }
+
+                    track->midi.addEvent(juce::MidiMessage::allNotesOff(1), 0);
+                }
+
+                if (track->sf2 != nullptr)
+                    track->sf2->allNotesOff();
+
+                for (auto& channelNotes : track->activeNotes)
+                    channelNotes.fill(0);
+                track->sustainPedal.fill(false);
+            }
+
+            if (! muted && isPlaying && playing.load())
+            {
                 while (track->eventCursor < track->events.size()
                        && track->events[track->eventCursor].sample < blockEnd)
                 {
                     const auto& event = track->events[track->eventCursor];
                     const auto offset = (int) juce::jlimit<int64_t>((int64_t) 0, (int64_t) (numSamples - 1), event.sample - start);
-                    track->midi.addEvent(event.message, offset);
+                    const auto& message = event.message;
+                    const auto channel = juce::jlimit(0, 15, message.getChannel() - 1);
+
+                    if (message.isNoteOn())
+                    {
+                        const auto note = juce::jlimit(0, 127, message.getNoteNumber());
+                        auto& count = track->activeNotes[(size_t) channel][(size_t) note];
+                        if (count < 255)
+                            ++count;
+                    }
+                    else if (message.isNoteOff())
+                    {
+                        const auto note = juce::jlimit(0, 127, message.getNoteNumber());
+                        auto& count = track->activeNotes[(size_t) channel][(size_t) note];
+                        if (count > 0)
+                            --count;
+                    }
+
+                    if (message.isControllerOfType(64))
+                        track->sustainPedal[(size_t) channel] = message.getControllerValue() >= 64;
+
+                    track->midi.addEvent(message, offset);
                     ++track->eventCursor;
                 }
             }
+        }
 
-            if (track->audio != nullptr)
+        if ((muted && (track->plugin == nullptr || ! releasePending))
+            || (track->plugin == nullptr && track->sf2 == nullptr && track->audio == nullptr))
+            continue;
+        // Stopped transport still processes live VST3 instruments so GUI keyboard
+        // auditioning and effect tails stay audible while editing plugin windows.
+        if (! isPlaying && track->plugin == nullptr)
+            continue;
+
+        if (track->buffer.getNumChannels() < 2 || track->buffer.getNumSamples() < numSamples)
+            continue;
+
+        track->buffer.clear();
+
+        if (track->audio != nullptr)
+        {
+            const auto* asset = track->audio.get();
+            const auto assetChannels = asset->getNumChannels();
+            const auto assetSamples = asset->getNumSamples();
+            auto* left = track->buffer.getWritePointer(0);
+            auto* right = track->buffer.getWritePointer(1);
+            for (int i = 0; i < numSamples; ++i)
             {
-                const auto* asset = track->audio.get();
-                const auto assetChannels = asset->getNumChannels();
-                const auto assetSamples = asset->getNumSamples();
-                auto* left = track->buffer.getWritePointer(0);
-                auto* right = track->buffer.getWritePointer(1);
-                for (int i = 0; i < numSamples; ++i)
+                const auto sourceIndex = start + i;
+                if (sourceIndex < 0 || sourceIndex >= assetSamples)
+                    continue;
+                const auto l = asset->getSample(0, (int) sourceIndex);
+                left[i] = l;
+                right[i] = assetChannels > 1 ? asset->getSample(1, (int) sourceIndex) : l;
+            }
+        }
+        else if (track->sf2 != nullptr)
+        {
+            auto* left = track->buffer.getWritePointer(0);
+            auto* right = track->buffer.getWritePointer(1);
+            int cursor = 0;
+            for (const auto metadata : track->midi)
+            {
+                const auto offset = juce::jlimit(0, numSamples, metadata.samplePosition);
+                if (offset > cursor)
                 {
-                    const auto sourceIndex = start + i;
-                    if (sourceIndex < 0 || sourceIndex >= assetSamples)
-                        continue;
-                    const auto l = asset->getSample(0, (int) sourceIndex);
-                    left[i] = l;
-                    right[i] = assetChannels > 1 ? asset->getSample(1, (int) sourceIndex) : l;
+                    track->sf2->render(left + cursor, right + cursor, offset - cursor);
+                    cursor = offset;
+                }
+                const auto message = metadata.getMessage();
+                if (message.isNoteOn())
+                    track->sf2->noteOn(message.getNoteNumber(), message.getFloatVelocity());
+                else if (message.isNoteOff())
+                    track->sf2->noteOff(message.getNoteNumber());
+                else if (message.isController())
+                {
+                    sf2ControlChangeCount.fetch_add(1, std::memory_order_relaxed);
+                    track->sf2->controlChange(message.getControllerNumber(),
+                                              message.getControllerValue());
+                }
+                else if (message.isPitchWheel())
+                {
+                    sf2PitchBendCount.fetch_add(1, std::memory_order_relaxed);
+                    track->sf2->pitchBend(message.getPitchWheelValue());
                 }
             }
-            else if (track->sf2 != nullptr)
+            if (cursor < numSamples)
+                track->sf2->render(left + cursor, right + cursor, numSamples - cursor);
+        }
+        else
+        {
+            if (! track->plugin->isSuspended())
+                track->plugin->processBlock(track->buffer, track->midi);
+        }
+
+        if (muted)
+            continue;
+
+        const juce::AudioBuffer<float>* audibleBuffer = &track->buffer;
+        bool hasEnabledEffect = false;
+        for (const auto& effect : track->effects)
+            if (effect != nullptr
+                && (effect->plugin != nullptr || effect->builtin != nullptr)
+                && ! effect->bypass.load())
             {
-                auto* left = track->buffer.getWritePointer(0);
-                auto* right = track->buffer.getWritePointer(1);
-                int cursor = 0;
-                for (const auto metadata : track->midi)
+                hasEnabledEffect = true;
+                break;
+            }
+
+        if (hasEnabledEffect
+            && track->effectsScratch.getNumChannels() >= 2
+            && track->effectsScratch.getNumSamples() >= numSamples)
+        {
+            track->effectsScratch.clear();
+            for (int channel = 0; channel < 2; ++channel)
+            {
+                const auto sourceChannel = juce::jmin(channel, track->buffer.getNumChannels() - 1);
+                track->effectsScratch.copyFrom(channel, 0, track->buffer, sourceChannel, 0, numSamples);
+            }
+            processEffects(track->effects, track->effectsScratch);
+            audibleBuffer = &track->effectsScratch;
+        }
+
+        float peak = 0.0f;
+        for (int channel = 0; channel < audibleBuffer->getNumChannels(); ++channel)
+            peak = juce::jmax(peak, audibleBuffer->getMagnitude(channel, 0, numSamples));
+        if (peak > track->peak.load())
+            track->peak = peak;
+
+        const juce::SpinLock::ScopedTryLockType mixGuard(track->mixLock);
+        if (! mixGuard.isLocked())
+            continue;
+
+        const auto baseGain = track->gain.load();
+        const auto basePan = track->pan.load();
+        const auto sourceChannels = audibleBuffer->getNumChannels();
+        const auto sourceLeft = audibleBuffer->getReadPointer(0);
+        const auto sourceRight = audibleBuffer->getReadPointer(
+            sourceChannels > 1 ? 1 : 0);
+        auto* outputLeft = track->buffer.getWritePointer(0);
+        auto* outputRight = track->buffer.getWritePointer(1);
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const auto sample = start + i;
+            const auto volume = baseGain
+                              * evalCurve(track->automation.volume, sample, 1.0f)
+                              * track->folderGain
+                              * evalCurve(track->folderAutomation, sample, 1.0f);
+            const auto pan = juce::jlimit(-1.0f, 1.0f,
+                                          evalCurve(track->automation.pan, sample, basePan));
+            const auto leftPan = juce::jlimit(0.0f, 1.0f, 1.0f - pan);
+            const auto rightPan = juce::jlimit(0.0f, 1.0f, 1.0f + pan);
+            outputLeft[i] = sourceLeft[i] * volume * leftPan;
+            outputRight[i] = sourceRight[i] * volume * rightPan;
+        }
+
+        if (track->targetBusIndex >= 0
+            && track->targetBusIndex < (int) buses.size())
+        {
+            auto& target = *buses[(size_t) track->targetBusIndex];
+            if (target.buffer.getNumChannels() >= 2
+                && target.buffer.getNumSamples() >= numSamples)
+            {
+                target.buffer.addFrom(0, 0, track->buffer, 0, 0, numSamples);
+                target.buffer.addFrom(1, 0, track->buffer, 1, 0, numSamples);
+            }
+        }
+        else
+        {
+            if (buffer.getNumChannels() > 0)
+                buffer.addFrom(0, 0, track->buffer, 0, 0, numSamples);
+            if (buffer.getNumChannels() > 1)
+                buffer.addFrom(1, 0, track->buffer, 1, 0, numSamples);
+        }
+
+        for (const auto& send : track->sends)
+        {
+            if (send.amount <= 0.0f)
+                continue;
+            if (send.busIndex >= 0 && send.busIndex < (int) buses.size())
+            {
+                auto& target = *buses[(size_t) send.busIndex];
+                if (target.buffer.getNumChannels() >= 2
+                    && target.buffer.getNumSamples() >= numSamples)
                 {
-                    const auto offset = juce::jlimit(0, numSamples, metadata.samplePosition);
-                    if (offset > cursor)
-                    {
-                        track->sf2->render(left + cursor, right + cursor, offset - cursor);
-                        cursor = offset;
-                    }
-                    const auto message = metadata.getMessage();
-                    if (message.isNoteOn())
-                        track->sf2->noteOn(message.getNoteNumber(), message.getFloatVelocity());
-                    else if (message.isNoteOff())
-                        track->sf2->noteOff(message.getNoteNumber());
+                    target.buffer.addFrom(0, 0, track->buffer, 0, 0, numSamples, send.amount);
+                    target.buffer.addFrom(1, 0, track->buffer, 1, 0, numSamples, send.amount);
                 }
-                if (cursor < numSamples)
-                    track->sf2->render(left + cursor, right + cursor, numSamples - cursor);
             }
             else
             {
-                if (! track->plugin->isSuspended())
-                    track->plugin->processBlock(track->buffer, track->midi);
-            }
-
-            const juce::AudioBuffer<float>* audibleBuffer = &track->buffer;
-            bool hasEnabledEffect = false;
-            if (effectsSafe)
-            {
-                for (const auto& effect : track->effects)
-                    if (effect != nullptr && effect->plugin != nullptr && ! effect->bypass.load())
-                    {
-                        hasEnabledEffect = true;
-                        break;
-                    }
-            }
-
-            if (hasEnabledEffect
-                && track->effectsScratch.getNumChannels() >= 2
-                && track->effectsScratch.getNumSamples() >= numSamples)
-            {
-                track->effectsScratch.clear();
-                for (int channel = 0; channel < 2; ++channel)
-                {
-                    const auto sourceChannel = juce::jmin(channel, track->buffer.getNumChannels() - 1);
-                    track->effectsScratch.copyFrom(channel, 0, track->buffer, sourceChannel, 0, numSamples);
-                }
-                processEffects(track->effects, track->effectsScratch);
-                audibleBuffer = &track->effectsScratch;
-            }
-
-            const auto peak = audibleBuffer->getMagnitude(0, numSamples);
-            if (peak > track->peak.load())
-                track->peak = peak;
-
-            const auto angle = (track->pan.load() + 1.0f) * juce::MathConstants<float>::pi * 0.25f;
-            const auto leftGain = track->gain.load() * std::cos(angle);
-            const auto rightGain = track->gain.load() * std::sin(angle);
-
-            const auto sourceChannels = audibleBuffer->getNumChannels();
-            for (int channel = 0; channel < buffer.getNumChannels(); ++channel)
-            {
-                const auto sourceChannel = juce::jmin(channel, sourceChannels - 1);
-                const auto gain = channel == 0 ? leftGain
-                                               : (channel == 1 ? rightGain : track->gain.load());
-                buffer.addFrom(channel, 0, *audibleBuffer, sourceChannel, 0, numSamples, gain);
+                if (buffer.getNumChannels() > 0)
+                    buffer.addFrom(0, 0, track->buffer, 0, 0, numSamples, send.amount);
+                if (buffer.getNumChannels() > 1)
+                    buffer.addFrom(1, 0, track->buffer, 1, 0, numSamples, send.amount);
             }
         }
     }
 
-    const auto master = (float) cfg.masterGain;
-    if (master != 1.0f)
-        buffer.applyGain(master);
+    for (auto& bus : buses)
+    {
+        if (bus->mute.load())
+            continue;
+        if (bus->buffer.getNumChannels() < 2
+            || bus->buffer.getNumSamples() < numSamples
+            || bus->effectsScratch.getNumChannels() < 2
+            || bus->effectsScratch.getNumSamples() < numSamples)
+            continue;
 
-    if (effectsSafe && ! masterEffects.empty())
+        bool hasEnabledEffect = false;
+        for (const auto& effect : bus->effects)
+            if (effect != nullptr
+                && (effect->plugin != nullptr || effect->builtin != nullptr)
+                && ! effect->bypass.load())
+            {
+                hasEnabledEffect = true;
+                break;
+            }
+
+        if (hasEnabledEffect)
+        {
+            bus->effectsScratch.clear();
+            for (int channel = 0; channel < 2; ++channel)
+                bus->effectsScratch.copyFrom(channel, 0, bus->buffer, channel, 0, numSamples);
+            processEffects(bus->effects, bus->effectsScratch);
+            for (int channel = 0; channel < 2; ++channel)
+                bus->buffer.copyFrom(channel, 0, bus->effectsScratch, channel, 0, numSamples);
+        }
+
+        const juce::SpinLock::ScopedTryLockType mixGuard(bus->mixLock);
+        if (! mixGuard.isLocked())
+            continue;
+
+        const auto baseGain = bus->gain.load();
+        const auto basePan = bus->pan.load();
+        const auto* left = bus->buffer.getReadPointer(0);
+        const auto* right = bus->buffer.getReadPointer(1);
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const auto sample = start + i;
+            const auto volume = baseGain * evalCurve(bus->automation.volume, sample, 1.0f);
+            const auto pan = juce::jlimit(-1.0f, 1.0f,
+                                          evalCurve(bus->automation.pan, sample, basePan));
+            const auto leftPan = juce::jlimit(0.0f, 1.0f, 1.0f - pan);
+            const auto rightPan = juce::jlimit(0.0f, 1.0f, 1.0f + pan);
+            if (buffer.getNumChannels() > 0)
+                buffer.addSample(0, i, left[i] * volume * leftPan);
+            if (buffer.getNumChannels() > 1)
+                buffer.addSample(1, i, right[i] * volume * rightPan);
+        }
+    }
+
+    if (! masterEffects.empty())
     {
         bool hasEnabledEffect = false;
         for (const auto& effect : masterEffects)
-            if (effect != nullptr && effect->plugin != nullptr && ! effect->bypass.load())
+            if (effect != nullptr
+                && (effect->plugin != nullptr || effect->builtin != nullptr)
+                && ! effect->bypass.load())
             {
                 hasEnabledEffect = true;
                 break;
@@ -1117,11 +2201,33 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
         }
     }
 
-    float peak = 0.0f;
-    for (int channel = 0; channel < buffer.getNumChannels(); ++channel)
-        peak = juce::jmax(peak, buffer.getMagnitude(channel, 0, numSamples));
-    if (peak > masterPeakValue.load())
-        masterPeakValue = peak;
+    {
+        const juce::SpinLock::ScopedTryLockType mixGuard(masterMixLock);
+        const MixAutomation* automation = mixGuard.isLocked() ? &masterAutomation : nullptr;
+        const auto baseGain = (float) cfg.masterGain * masterGain.load();
+        const auto basePan = masterPan.load();
+        auto* left = buffer.getNumChannels() > 0 ? buffer.getWritePointer(0) : nullptr;
+        auto* right = buffer.getNumChannels() > 1 ? buffer.getWritePointer(1) : nullptr;
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const auto sample = start + i;
+            const auto volume = baseGain * (automation != nullptr
+                                          ? evalCurve(automation->volume, sample, 1.0f)
+                                          : 1.0f);
+            const auto pan = juce::jlimit(
+                -1.0f, 1.0f,
+                automation != nullptr ? evalCurve(automation->pan, sample, basePan) : basePan);
+            const auto leftPan = juce::jlimit(0.0f, 1.0f, 1.0f - pan);
+            const auto rightPan = juce::jlimit(0.0f, 1.0f, 1.0f + pan);
+            if (left != nullptr)
+                left[i] *= volume * leftPan;
+            if (right != nullptr)
+                right[i] *= volume * rightPan;
+        }
+    }
+
+    mixMetronome(buffer, numSamples, isPlaying);
+    updateMeters();
 }
 
 juce::String MixEngine::deviceName() const

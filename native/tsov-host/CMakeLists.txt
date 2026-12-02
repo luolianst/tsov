@@ -22,6 +22,7 @@ juce_add_console_app(tsov_host
 target_sources(tsov_host PRIVATE
     Source/Main.cpp
     Source/AudioEngine.cpp
+    Source/BuiltinEffect.cpp
     Source/MixEngine.cpp
     Source/PluginHost.cpp
     Source/SF2Synth.cpp)
@@ -37,6 +38,7 @@ target_compile_definitions(tsov_host PRIVATE
     JUCE_APPLICATION_VERSION_STRING="0.1.0")
 
 target_link_libraries(tsov_host PRIVATE
+    juce::juce_dsp
     juce::juce_audio_utils
     juce::juce_audio_processors
     juce::juce_recommended_config_flags

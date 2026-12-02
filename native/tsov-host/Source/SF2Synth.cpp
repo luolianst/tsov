@@ -21,6 +21,8 @@ using ProgramSelectFn = int (*)(void*, int, int, int, int);
 using NoteOnFn = int (*)(void*, int, int, int);
 using NoteOffFn = int (*)(void*, int, int);
 using AllNotesOffFn = int (*)(void*, int);
+using ControlChangeFn = int (*)(void*, int, int, int);
+using PitchBendFn = int (*)(void*, int, int);
 using SetGainFn = int (*)(void*, float);
 using WriteFloatFn = int (*)(void*, int, float*, int, int, float*, int, int);
 
@@ -34,6 +36,8 @@ ProgramSelectFn pProgramSelect = nullptr;
 NoteOnFn pNoteOn = nullptr;
 NoteOffFn pNoteOff = nullptr;
 AllNotesOffFn pAllNotesOff = nullptr;
+ControlChangeFn pControlChange = nullptr;
+PitchBendFn pPitchBend = nullptr;
 SetGainFn pSetGain = nullptr;
 WriteFloatFn pWriteFloat = nullptr;
 
@@ -88,6 +92,8 @@ bool ensureLibrary(const juce::String& libraryPath, juce::String& error)
         && bindProc(pNoteOn, "fluid_synth_noteon", error)
         && bindProc(pNoteOff, "fluid_synth_noteoff", error)
         && bindProc(pAllNotesOff, "fluid_synth_all_notes_off", error)
+        && bindProc(pControlChange, "fluid_synth_cc", error)
+        && bindProc(pPitchBend, "fluid_synth_pitch_bend", error)
         && bindProc(pSetGain, "fluid_synth_set_gain", error)
         && bindProc(pWriteFloat, "fluid_synth_write_float", error);
 #else
@@ -195,10 +201,25 @@ void SF2Synth::noteOff(int note)
         pNoteOff(synth, 0, juce::jlimit(0, 127, note));
 }
 
+void SF2Synth::controlChange(int cc, int value)
+{
+    if (synth != nullptr)
+        pControlChange(synth, 0, juce::jlimit(0, 127, cc), juce::jlimit(0, 127, value));
+}
+
+void SF2Synth::pitchBend(int value)
+{
+    if (synth != nullptr)
+        pPitchBend(synth, 0, juce::jlimit(0, 16383, value));
+}
+
 void SF2Synth::allNotesOff()
 {
     if (synth != nullptr)
+    {
         pAllNotesOff(synth, -1);
+        pControlChange(synth, 0, 64, 0);
+    }
 }
 
 void SF2Synth::render(float* left, float* right, int numSamples)

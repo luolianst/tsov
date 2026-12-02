@@ -25,6 +25,8 @@ public:
 
     void noteOn(int note, float velocity);
     void noteOff(int note);
+    void controlChange(int cc, int value);
+    void pitchBend(int value);
     void allNotesOff();
     void render(float* left, float* right, int numSamples);
 
