@@ -9,7 +9,7 @@ from fastapi import FastAPI, HTTPException
 from ..live_transport import LiveUnsupported
 from ...host.command import EditBatch
 from ..helpers import project_state
-from ..models import PlayIn, ReloadStateIn, SeekIn, SyncEditorStateIn
+from ..models import MetronomeIn, PlayIn, ReloadStateIn, SeekIn, SyncEditorStateIn
 from ..state import WebState
 
 
@@ -19,7 +19,7 @@ def register(app: FastAPI) -> None:
 
     @app.post("/api/projects/{name}/play")
     def play(name: str, body: PlayIn | None = None) -> dict:
-        """后端宿主播放（sounddevice 阻塞到播完；一次只跑一个，忙时 409）。
+        """后端实时宿主播放（一次只跑一个，忙时 409）。
 
         M-V8 E1：body.start = 起始秒（播放轴定位）；body.loop = [a, b] 区间循环
         （循环时阻塞直到 `/play/stop`）。
@@ -36,10 +36,33 @@ def register(app: FastAPI) -> None:
             loop = (a, b)
 
         try:
-            return st().live.play(proj, start=start, loop=loop)
+            return st().live.play(
+                proj,
+                start=start,
+                loop=loop,
+                metronome=body.metronome if body else None,
+            )
         except LiveUnsupported as exc:
-            # S2 收口：旧 wav/sounddevice 播放路径退出主链——不再回退
-            raise HTTPException(409, f"实时引擎不支持该工程：{exc}（旧 wav 播放已停用）") from exc
+            raise HTTPException(409, f"实时引擎不支持该工程：{exc}") from exc
+
+    @app.post("/api/projects/{name}/metronome")
+    def metronome(name: str, body: MetronomeIn) -> dict:
+        """Toggle the sidecar metronome and refresh tempo/time-signature."""
+
+        proj = st().get_project(name)
+        return st().live.set_metronome(
+            name,
+            body.enabled,
+            tempo=float(proj.score.tempo),
+            time_signature=str(proj.score.time_signature),
+        )
+
+    @app.post("/api/projects/{name}/play/pause")
+    def play_pause(name: str) -> dict:
+        """Pause live playback at its current playhead without shutting down the host."""
+
+        st().get_project(name)
+        return st().live.pause(name)
 
     @app.post("/api/projects/{name}/seek")
     def seek(name: str, body: SeekIn) -> dict:
@@ -143,14 +166,22 @@ def register(app: FastAPI) -> None:
         return {**synced, "score_changed": bool(result.get("changed")), "state": proj.score.to_dict()}
 
     @app.post("/api/projects/{name}/play/stop")
-    def play_stop(name: str, release: bool = False) -> dict:
-        """停止播放：先停 live sidecar，再兜底旧 sounddevice 路径。"""
+    def play_stop(
+        name: str,
+        release: bool = False,
+        seek: float | None = None,
+    ) -> dict:
+        """停止播放；可选 seek（秒）让 sidecar 播放头同步回到目标位置。"""
         st().get_project(name)  # 工程存在性校验
+        result: dict = {"ok": True}
         try:
-            st().live.stop(name, release_now=bool(release))
+            live_result = st().live.stop(
+                name,
+                release_now=bool(release),
+                seek_to=seek,
+            )
+            if isinstance(live_result, dict):
+                result = live_result
         except Exception:  # noqa: BLE001
             pass
-        ev = st().play_stop
-        if ev is not None:
-            ev.set()
-        return {"ok": True}
+        return result

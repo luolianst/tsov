@@ -1,4 +1,4 @@
-"""P0 B1/B2：懒音源（缓存命中零装载）；S2 收口：旧 wav 播放不再回退。"""
+"""P0 B1/B2：懒音源（缓存命中零装载）；实时宿主不支持的工程直接拒绝。"""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ def test_lazy_source_not_created_when_stem_cached():
 
 
 class _NoLive:
-    """S2：实时引擎不可用 → /play 必须拒绝，不再回退旧 wav。"""
+    """S2：实时引擎不可用 → /play 必须直接拒绝。"""
 
     def play(self, *args, **kwargs):
         raise LiveUnsupported("test stub")
@@ -86,10 +86,10 @@ def env(monkeypatch):
 
 
 def test_play_rejects_when_live_unsupported(env):
-    """S2 收口：sidecar 不支持时直接 409；不回退 sounddevice/wav。"""
+    """S2：sidecar 不支持时直接 409，并透传实时引擎原因。"""
     env["client"].post("/api/projects", json={"name": "p", "score": _payload()})
     root = env["dir"] / "p"
     (root / "render.wav").write_bytes(b"RIFF-dummy")
     r = env["client"].post("/api/projects/p/play", json={})
     assert r.status_code == 409
-    assert "旧 wav 播放已停用" in r.json()["error"]
+    assert r.json()["error"] == "实时引擎不支持该工程：test stub"

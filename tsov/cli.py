@@ -9,7 +9,7 @@
 - `tsov edit <score.json> [--feedback] [--annotations]`：对话式改谱（M4，人工标注+LLM）
 - `tsov understand <audio>` / `tsov style <score> <ref>`：MOSS 参考曲理解 / 风格改谱（M5/M6）
 - `tsov agent run <task>`：agentloop 独立最小闭环（ADR-0012，不依赖 dsh/opencode）
-- `tsov host render/play/record <score.json>`：宿主框架渲染 / 回放 / 录制（ADR-0013）
+- `tsov host render/export/record <score.json>`：宿主离线渲染 / 导出 / 录制（ADR-0013）
 - `tsov web [--host 127.0.0.1] [--port 8790]`：可视化宿主 Web 壳（M-V2，ADR-0014，docs/05）
 """
 
@@ -232,18 +232,12 @@ def build_parser() -> argparse.ArgumentParser:
     p2.add_argument("--session-dir", default="output/agent-sessions", help="会话 JSONL 目录")
     p2.set_defaults(func=_cmd_agent_run)
 
-    p = sub.add_parser("host", help="宿主框架（ADR-0013）：Score → 离线渲染 / 实时回放（同一 graph）")
+    p = sub.add_parser("host", help="宿主框架（ADR-0013）：Score → 离线渲染 / 导出 / 录制")
     host_sub = p.add_subparsers(dest="host_cmd", required=True)
     p3 = host_sub.add_parser("render", help="离线渲染：Score JSON → WAV（HostEngine，SF2 音源）")
     p3.add_argument("score_json", help="Score 的 stage JSON")
     p3.add_argument("-o", "--output", default="output/host-render.wav", help="输出 wav 路径")
     p3.set_defaults(func=_cmd_host_render)
-    p4 = host_sub.add_parser("play", help="实时回放 Score（预渲染缓冲 + sounddevice，阻塞到播完）")
-    p4.add_argument("score_json")
-    p4.set_defaults(func=_cmd_host_play)
-    p5 = host_sub.add_parser("play-file", help="播放已有 WAV")
-    p5.add_argument("wav")
-    p5.set_defaults(func=_cmd_host_play_file)
     p6 = host_sub.add_parser("export", help="导出矩阵（M-V4）：master/bus/stems WAV + MIDI")
     p6.add_argument("score_json", help="Score 的 stage JSON")
     p6.add_argument("-o", "--out-dir", default="output/host-export", help="输出目录")
@@ -461,22 +455,6 @@ def _cmd_host_render(args: argparse.Namespace) -> int:
     engine = HostEngine()
     wav = engine.render_score(args.score_json, args.output)
     print(f"渲染完成：{wav}（{engine.samplerate}Hz，HostEngine/SF2 音源）")
-    return 0
-
-
-def _cmd_host_play(args: argparse.Namespace) -> int:
-    from .host import HostEngine
-
-    HostEngine().play_score(args.score_json)
-    print("宿主回放完毕")
-    return 0
-
-
-def _cmd_host_play_file(args: argparse.Namespace) -> int:
-    from .host import HostEngine
-
-    HostEngine().play_wav(args.wav)
-    print("宿主回放完毕")
     return 0
 
 

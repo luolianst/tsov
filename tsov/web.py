@@ -5,7 +5,7 @@
 
 FastAPI 胶水层定位不变（ADR-0014 + ADR-0015，docs/05 前端接口契约；默认 127.0.0.1:8790，仅本地回环）：
 - REST：工程 CRUD / state / batch（前端一切编辑走事务）/ undo-redo-rollback / log / summary
-  / render / play / wav 试听 / 音频·录音 / 留存（收藏·快照窗口·设置）/ 导出
+  / 实时宿主播放 / 音频·录音 / 留存（收藏·快照窗口·设置）/ 导出
 - SSE：每工程一条事件流（agent_turn / agent_tool / state_delta / diff_applied / agent_answer
   / agent_error / playback_start / playback_stop …）
 - 对话框：POST /api/chat 起后台 agent 会话（tsov/webapp/agent_session.py）
@@ -23,7 +23,7 @@ from .webapp.agent_session import (_load_session_messages, _read_json_safe,  # n
 from .webapp.app import create_app
 from .webapp.helpers import _resolve_project_audio, _score_from_dict, project_state, score_duration  # noqa: F401
 from .webapp.models import (BatchIn, ChatIn, ChatResetIn, ExportIn, ImportIn, PlayIn,  # noqa: F401
-                            ProjectCreate, ReloadStateIn, RenderIn, RollbackIn, SessionLoadIn, SettingsIn,
+                            ProjectCreate, ReloadStateIn, RollbackIn, SessionLoadIn, SettingsIn,
                             TitleIn, WindowJumpIn)
 from .webapp.record import _Recorder, _recorder  # noqa: F401
 from .webapp.state import (EventBus, WebState, _default_project_name,  # noqa: F401

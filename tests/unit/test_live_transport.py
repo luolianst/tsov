@@ -6,9 +6,11 @@ from pathlib import Path
 import pytest
 
 from tsov.core.notes import Note
-from tsov.core.score import Instrument, Score, Track
+from tsov.core.score import Bus, Effect, Instrument, Score, Track
 from tsov.host.cache import StemStore, track_key
 from tsov.host.freeze import freeze_fingerprint
+from tsov.host.host_client import HostClient
+from tsov.host.params import effect_param_ranges
 from tsov.webapp.live_transport import LiveTransport, LiveUnsupported
 from tsov.webapp.state import EventBus
 
@@ -25,6 +27,358 @@ class _Project:
 
 def _note(pitch=60):
     return Note(start=0.0, end=0.5, pitch_midi=pitch, pitch_hz=261.63, velocity=0.8)
+
+
+def test_host_client_pause_uses_transport_rpc(monkeypatch):
+    """M1：HostClient.pause() 必须发送既有的 transport pause 动作。"""
+
+    client = HostClient("manifest.json")
+    calls = []
+
+    def _transport(action, **params):
+        calls.append((action, params))
+        return {"ok": True, "playhead": 123}
+
+    monkeypatch.setattr(client, "transport", _transport)
+    assert client.pause() == {"ok": True, "playhead": 123}
+    assert calls == [("pause", {})]
+
+
+def test_host_client_set_metronome_only_sends_explicit_optional_fields(monkeypatch):
+    client = HostClient("manifest.json")
+    calls = []
+
+    def _transport(action, **params):
+        calls.append((action, params))
+        return {"ok": True}
+
+    monkeypatch.setattr(client, "transport", _transport)
+    assert client.set_metronome(True, tempo=132.5, time_signature="6/8") == {"ok": True}
+    assert client.set_metronome(False) == {"ok": True}
+    assert calls == [
+        ("metronome", {"enabled": True, "tempo": 132.5, "time_signature": "6/8"}),
+        ("metronome", {"enabled": False}),
+    ]
+
+
+def test_manifest_serializes_all_builtin_effects_with_clamped_params():
+    expected_kinds = {
+        "reverb",
+        "delay",
+        "compressor",
+        "chorus",
+        "distortion",
+        "gain",
+        "highpass",
+        "lowpass",
+        "limiter",
+        "brickwall",
+        "phaser",
+    }
+    ranges = effect_param_ranges()
+    assert set(ranges) == expected_kinds
+
+    effects = []
+    for kind, params in ranges.items():
+        raw = {"unknown_key": 123.0}
+        for index, (key, rng) in enumerate(params.items()):
+            if rng is None:
+                raw[key] = 0.25
+                continue
+            lo, hi = rng
+            raw[key] = hi + 10.0 if index % 2 == 0 else lo - 10.0
+        effects.append(Effect(type=kind, params=raw))
+    effects[0].enabled = False
+
+    transport = LiveTransport(EventBus())
+    out = transport._manifest_effects_for(
+        _Project(Score(), Path(".")),
+        effects,
+        target="track",
+        track_idx=2,
+    )
+
+    assert len(out) == 11
+    assert [item["type"] for item in out] == ["builtin"] * 11
+    assert [item["kind"] for item in out] == list(ranges)
+    for effect, item in zip(effects, out):
+        assert item["name"] == item["kind"]
+        expected_params = {}
+        for key, (lo, hi) in ranges[item["kind"]].items():
+            expected_params[key] = min(float(hi), max(float(lo), effect.params[key]))
+        assert item["params"] == expected_params
+        assert "unknown_key" not in item["params"]
+    assert out[0]["bypass"] is True
+    assert all(item["bypass"] is False for item in out[1:])
+
+
+def test_manifest_rejects_unknown_effect_type_with_slot_context():
+    transport = LiveTransport(EventBus())
+    with pytest.raises(
+        LiveUnsupported,
+        match=r"track\[4\] 效果槽 \[2\] 不支持的效果类型：mystery",
+    ):
+        transport._manifest_effects_for(
+            _Project(Score(), Path(".")),
+            [Effect(type="gain"), Effect(type="delay"), Effect(type="mystery")],
+            target="track",
+            track_idx=4,
+        )
+
+
+def test_builtin_param_and_bypass_changes_hot_update_without_restart(monkeypatch):
+    class _Client:
+        def __init__(self):
+            self.params_calls = []
+            self.bypass_calls = []
+
+        def apply_params(self, target, params, track=0, fx_index=0):
+            self.params_calls.append((target, dict(params), int(track), int(fx_index)))
+            return {"ok": True}
+
+        def set_effect_bypass(self, target, fx_index, bypass, track=0):
+            self.bypass_calls.append((target, int(fx_index), bool(bypass), int(track)))
+            return {"ok": True}
+
+    base_track = {
+        "type": "sf2",
+        "name": "piano",
+        "gain": 1.0,
+        "pan": 0.0,
+        "note": 60,
+        "soundfont": "system.sf2",
+        "bank": 0,
+        "program": 0,
+    }
+    old_track = {
+        **base_track,
+        "effects": [{
+            "type": "builtin",
+            "kind": "reverb",
+            "name": "reverb",
+            "params": {"room_size": 0.2},
+            "bypass": False,
+        }],
+    }
+    new_track = {
+        **base_track,
+        "effects": [{
+            "type": "builtin",
+            "kind": "reverb",
+            "name": "reverb",
+            "params": {"room_size": 0.8},
+            "bypass": True,
+        }],
+    }
+    changed_kind = {
+        **base_track,
+        "effects": [{
+            "type": "builtin",
+            "kind": "delay",
+            "name": "delay",
+            "params": {"delay_seconds": 0.2},
+            "bypass": False,
+        }],
+    }
+    assert LiveTransport._structural_signature([old_track], []) == (
+        LiveTransport._structural_signature([new_track], [])
+    )
+    assert LiveTransport._structural_signature([old_track], []) != (
+        LiveTransport._structural_signature([changed_kind], [])
+    )
+
+    client = _Client()
+    transport = LiveTransport(EventBus())
+    transport._client = client
+    transport._project_name = "p"
+    transport._manifest_tracks = [old_track]
+    transport._manifest_master_effects = []
+    transport._manifest_state_signatures = {}
+    monkeypatch.setattr(transport, "_validate_live_sources", lambda _project: None)
+    monkeypatch.setattr(transport, "_manifest_for", lambda _project: ([new_track], [0]))
+    monkeypatch.setattr(transport, "_prune_assets", lambda _project, _tracks: 0)
+
+    def _unexpected_restart(**_kwargs):
+        raise AssertionError("built-in parameter edit restarted the sidecar")
+
+    monkeypatch.setattr(transport, "_shutdown_client", _unexpected_restart)
+    project = _Project(Score(), Path("."))
+    project.name = "p"
+
+    assert transport._ensure_client(project) is client
+    assert client.params_calls == [("effect", {"room_size": 0.8}, 0, 0)]
+    assert client.bypass_calls == [("effect", 0, True, 0)]
+
+
+def test_manifest_document_serializes_buses_and_keeps_legacy_array():
+    tracks = [{"name": "piano", "bus": "drums"}]
+    buses = [{"name": "drums", "gain": 0.6, "pan": 0.1, "mute": False, "effects": []}]
+    master = [{"type": "builtin", "kind": "limiter", "name": "limiter", "params": {}}]
+
+    assert LiveTransport._manifest_document(tracks, []) == tracks
+    assert LiveTransport._manifest_document(tracks, master) == {
+        "tracks": tracks,
+        "buses": [],
+        "master_effects": master,
+    }
+    assert LiveTransport._manifest_document(tracks, master, buses) == {
+        "tracks": tracks,
+        "buses": buses,
+        "master_effects": master,
+    }
+
+
+def test_manifest_serializes_bus_effects_and_track_bus(monkeypatch):
+    score = Score(
+        tracks=[
+            Track(
+                name="piano",
+                instrument=Instrument(program="piano"),
+                notes=[_note()],
+                bus="drums",
+            )
+        ],
+        buses=[
+            Bus(
+                name="drums",
+                volume=0.6,
+                pan=0.2,
+                effects=[Effect(type="reverb", params={"room_size": 0.4})],
+            )
+        ],
+    )
+    transport = LiveTransport(EventBus())
+    project = _Project(score, Path("."))
+
+    tracks, selected = transport._manifest_for(project)
+
+    assert selected == [0]
+    assert tracks[0]["bus"] == "drums"
+    assert transport._manifest_buses == [
+        {
+            "name": "drums",
+            "gain": 0.6,
+            "pan": 0.2,
+            "mute": False,
+            "effects": [
+                {
+                    "type": "builtin",
+                    "kind": "reverb",
+                    "name": "reverb",
+                    "params": {"room_size": 0.4},
+                    "bypass": False,
+                }
+            ],
+        }
+    ]
+
+
+def test_ensure_client_hot_updates_builtin_and_vst3_bus_effects(monkeypatch):
+    class _Client:
+        def __init__(self):
+            self.params_calls = []
+            self.bypass_calls = []
+            self.load_state_calls = []
+
+        def apply_params(self, target, params, track=0, fx_index=0, bus=None):
+            self.params_calls.append(
+                (target, dict(params), int(track), int(fx_index), bus)
+            )
+            return {"ok": True}
+
+        def set_effect_bypass(self, target, fx_index, bypass, track=0, bus=None):
+            self.bypass_calls.append(
+                (target, int(fx_index), bool(bypass), int(track), bus)
+            )
+            return {"ok": True}
+
+        def load_state(self, target, state_path, track=0, fx_index=0, bus=None):
+            self.load_state_calls.append(
+                (target, str(state_path), int(track), int(fx_index), bus)
+            )
+            return {"ok": True}
+
+    track = {
+        "type": "sf2",
+        "name": "piano",
+        "bus": "drums",
+        "gain": 1.0,
+        "pan": 0.0,
+        "mute": False,
+        "note": 60,
+        "soundfont": "system.sf2",
+        "bank": 0,
+        "program": 0,
+    }
+    old_bus = {
+        "name": "drums",
+        "gain": 1.0,
+        "pan": 0.0,
+        "mute": False,
+        "effects": [
+            {
+                "type": "builtin",
+                "kind": "reverb",
+                "name": "reverb",
+                "params": {"room_size": 0.2},
+                "bypass": False,
+            },
+            {
+                "type": "vst3",
+                "plugin": "C:/Fx.vst3",
+                "name": "Fx",
+                "params": {"Mix": 0.2},
+                "bypass": False,
+            },
+        ],
+    }
+    new_bus = {
+        **old_bus,
+        "effects": [
+            {
+                **old_bus["effects"][0],
+                "params": {"room_size": 0.8},
+                "bypass": True,
+            },
+            {
+                **old_bus["effects"][1],
+                "params": {"Mix": 0.7},
+                "bypass": True,
+            },
+        ],
+    }
+    client = _Client()
+    transport = LiveTransport(EventBus())
+    transport._client = client
+    transport._project_name = "p"
+    transport._manifest_tracks = [track]
+    transport._manifest_buses = [old_bus]
+    transport._manifest_master_effects = []
+    transport._manifest_state_signatures = {}
+
+    def _current_manifest(_project):
+        transport._manifest_buses = [new_bus]
+        transport._manifest_master_effects = []
+        return [track], [0]
+
+    monkeypatch.setattr(transport, "_validate_live_sources", lambda _project: None)
+    monkeypatch.setattr(transport, "_manifest_for", _current_manifest)
+    monkeypatch.setattr(transport, "_prune_assets", lambda _project, _tracks: 0)
+    monkeypatch.setattr(
+        transport,
+        "_shutdown_client",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("sidecar restarted")),
+    )
+
+    assert transport._ensure_client(_Project(Score(), Path("."))) is client
+    assert client.params_calls == [
+        ("bus_effect", {"room_size": 0.8}, 0, 0, "drums"),
+        ("bus_effect", {"Mix": 0.7}, 0, 1, "drums"),
+    ]
+    assert client.bypass_calls == [
+        ("bus_effect", 0, True, 0, "drums"),
+        ("bus_effect", 1, True, 0, "drums"),
+    ]
 
 
 def test_manifest_selects_vst3_tracks(tmp_path):
@@ -399,6 +753,11 @@ def test_play_acquires_device_after_release(tmp_path, monkeypatch):
 
         def __init__(self):
             self.actions = []
+            self.metronome_calls = []
+
+        def set_metronome(self, enabled, tempo=None, time_signature=None):
+            self.metronome_calls.append((bool(enabled), tempo, time_signature))
+            return {"ok": True}
 
         def transport(self, action, **kwargs):
             self.actions.append(action)
@@ -417,10 +776,12 @@ def test_play_acquires_device_after_release(tmp_path, monkeypatch):
     transport = LiveTransport(EventBus())
     client = _Client()
     monkeypatch.setattr(transport, "_ensure_client", lambda _p: client)
-    transport.play(project)
+    result = transport.play(project, metronome=False)
     assert client.actions[0] == "acquire_device"
     assert "seek" in client.actions and "play" in client.actions
+    assert client.metronome_calls == [(False, 120.0, "4/4")]
     assert client.info["sampleRate"] == 44100.0
+    assert "skipped_offline_effects" not in result
     transport.stop("p")
 
 
@@ -558,3 +919,265 @@ def test_stop_release_now_bypasses_delay(monkeypatch):
     assert client.actions == ["stop", "release_device"]
     assert transport._release_timer is None
     transport._cancel_idle_shutdown()
+
+
+def test_pause_preserves_loop_and_schedules_warm_idle(monkeypatch):
+    """M1：真暂停保留 loop/进程，发布精确播放头，并走延迟释放。"""
+
+    class _Client:
+        info = {"sampleRate": 48000.0, "outputLatencySamples": 480}
+
+        def __init__(self):
+            self.actions = []
+
+        def transport(self, action, **kwargs):
+            self.actions.append(action)
+            return {"ok": True, "playhead": 24000, "outputLatencySamples": 480}
+
+    bus = EventBus()
+    events = []
+    monkeypatch.setattr(bus, "publish", lambda p, e, d: events.append((p, e, d)))
+    transport = LiveTransport(bus)
+    client = _Client()
+    transport._client = client
+    transport._loop = (1.0, 3.0)
+    release_calls = []
+    idle_calls = []
+    monkeypatch.setattr(
+        transport, "_schedule_release", lambda: release_calls.append(True)
+    )
+    monkeypatch.setattr(
+        transport,
+        "_schedule_idle_shutdown",
+        lambda c, gen: idle_calls.append((c, gen)),
+    )
+
+    result = transport.pause("p")
+
+    assert result == {"ok": True, "playhead": 0.49}
+    assert client.actions == ["pause"]
+    assert transport._loop == (1.0, 3.0)
+    assert events == [("p", "playback_pause", {"mode": "live", "playhead": 0.49})]
+    assert release_calls == [True]
+    assert idle_calls == [(client, transport._play_gen)]
+
+
+def test_pause_falls_back_to_state_playhead(monkeypatch):
+    """M1：pause RPC 不带 playhead 时，用 state() 的样本数并按延迟换算。"""
+
+    class _Client:
+        info = {"sampleRate": 44100.0}
+
+        def transport(self, action, **kwargs):
+            assert action == "pause"
+            return {"ok": True}
+
+        def state(self):
+            return {
+                "playing": False,
+                "playhead": 44100,
+                "outputLatencySamples": 441,
+            }
+
+    transport = LiveTransport(EventBus())
+    transport._client = _Client()
+    monkeypatch.setattr(transport, "_schedule_release", lambda: None)
+    monkeypatch.setattr(transport, "_schedule_idle_shutdown", lambda *_: None)
+    assert transport.pause() == {"ok": True, "playhead": 0.99}
+
+
+def test_stream_playhead_skips_stop_event_after_deliberate_pause(monkeypatch):
+    """M1：主动 pause/stop 已发布自己的事件，播放头线程不得再补 playback_stop。"""
+
+    class _Client:
+        def state(self):
+            return {"playing": False, "playhead": 0}
+
+    bus = EventBus()
+    events = []
+    monkeypatch.setattr(bus, "publish", lambda p, e, d: events.append((e, d)))
+    transport = LiveTransport(bus)
+    transport._stop.set()
+    transport._stream_playhead(_Client(), "p", 44100.0)
+    assert events == []
+
+
+def test_stream_playhead_publishes_stop_on_natural_end(monkeypatch):
+    """M1：非主动停止时，seeing playing=false 仍发布自然结束事件。"""
+
+    class _Client:
+        def state(self):
+            return {"playing": False, "playhead": 0}
+
+    bus = EventBus()
+    events = []
+    monkeypatch.setattr(bus, "publish", lambda p, e, d: events.append((e, d)))
+    transport = LiveTransport(bus)
+    transport._stop.clear()
+    transport._stream_playhead(_Client(), "p", 44100.0)
+    assert events == [("playback_stop", {"mode": "live"})]
+
+
+def test_stop_with_seek_sends_stop_then_seek(monkeypatch):
+    """M1：停止回起点时，sidecar stop 后同步 seek，避免播放头仍停在旧位置。"""
+
+    class _Client:
+        info = {"sampleRate": 44100.0}
+
+        def __init__(self):
+            self.actions = []
+
+        def transport(self, action, **kwargs):
+            self.actions.append((action, kwargs))
+            return {"ok": True}
+
+    transport = LiveTransport(EventBus())
+    client = _Client()
+    transport._client = client
+    transport._project_name = "p"
+    monkeypatch.setattr(transport, "_schedule_release", lambda: None)
+    monkeypatch.setattr(transport, "_schedule_idle_shutdown", lambda *_: None)
+
+    assert transport.stop("p", seek_to=3.25) == {"ok": True}
+    assert client.actions == [
+        ("stop", {}),
+        ("seek", {"position": 143325}),
+    ]
+
+
+def test_live_transport_set_metronome_only_forwards_for_active_project():
+    class _Client:
+        def __init__(self):
+            self.calls = []
+
+        def set_metronome(self, enabled, tempo=None, time_signature=None):
+            self.calls.append((bool(enabled), tempo, time_signature))
+            return {"ok": True}
+
+    client = _Client()
+    transport = LiveTransport(EventBus())
+    transport._client = client
+    transport._project_name = "p"
+
+    assert transport.set_metronome("other", True, tempo=99.0, time_signature="3/4") == {
+        "ok": True,
+        "enabled": True,
+    }
+    assert client.calls == []
+    assert transport.set_metronome(
+        "p",
+        False,
+        tempo=128.0,
+        time_signature="6/8",
+    ) == {"ok": True, "enabled": False}
+    assert client.calls == [(False, 128.0, "6/8")]
+
+
+def test_play_pushes_metronome_immediately_before_play(monkeypatch):
+    class _AliveThread:
+        def is_alive(self):
+            return True
+
+    class _Client:
+        info = {"sampleRate": 48000.0, "outputLatencySamples": 128}
+
+        def __init__(self):
+            self.calls = []
+
+        def set_metronome(self, enabled, tempo=None, time_signature=None):
+            self.calls.append(("metronome", bool(enabled), tempo, time_signature))
+            return {"ok": True}
+
+        def transport(self, action, **params):
+            self.calls.append((action, params))
+            return {"ok": True}
+
+    project = _Project(
+        Score(
+            tempo=132.0,
+            time_signature="6/8",
+            tracks=[
+                Track(
+                    name="piano",
+                    instrument=Instrument(program="piano"),
+                    notes=[_note()],
+                )
+            ],
+        ),
+        Path("."),
+    )
+    client = _Client()
+    transport = LiveTransport(EventBus())
+    transport._thread = _AliveThread()
+    monkeypatch.setattr(transport, "_ensure_client", lambda _project: client)
+    monkeypatch.setattr(transport, "_acquire_device", lambda _client: None)
+    monkeypatch.setattr("tsov.webapp.live_transport.score_duration", lambda *_args: 1.0)
+
+    result = transport.play(project, start=0.5, metronome=True)
+
+    assert client.calls[-2] == ("metronome", True, 132.0, "6/8")
+    assert client.calls[-1] == ("play", {})
+    assert transport._metronome_enabled is True
+    assert "skipped_offline_effects" not in result
+
+
+def test_sync_live_state_refreshes_metronome_tempo_without_skipped_payload(monkeypatch):
+    class _Client:
+        def __init__(self):
+            self.calls = []
+
+        def set_metronome(self, enabled, tempo=None, time_signature=None):
+            self.calls.append((bool(enabled), tempo, time_signature))
+            return {"ok": True}
+
+    project = _Project(
+        Score(tempo=144.0, time_signature="7/8", tracks=[]),
+        Path("."),
+    )
+    client = _Client()
+    transport = LiveTransport(EventBus())
+    transport._client = client
+    transport._project_name = "p"
+    transport._metronome_enabled = True
+    monkeypatch.setattr(transport, "_ensure_client", lambda _project: client)
+
+    assert transport.sync_live_state(project) == {"ok": True, "mode": "live"}
+    assert client.calls == [(True, 144.0, "7/8")]
+
+
+def test_stream_playhead_publishes_stereo_master_peaks(monkeypatch):
+    class _Client:
+        def state(self):
+            return {
+                "playing": True,
+                "playhead": 22050,
+                "outputLatencySamples": 0,
+                "masterPeak": 0.8,
+                "masterPeakL": 0.25,
+                "masterPeakR": 0.5,
+            }
+
+    bus = EventBus()
+    events = []
+    monkeypatch.setattr(bus, "publish", lambda p, e, d: events.append((e, d)))
+    transport = LiveTransport(bus)
+    transport._stop.clear()
+    monkeypatch.setattr(
+        "tsov.webapp.live_transport.time.sleep",
+        lambda _delay: transport._stop.set(),
+    )
+
+    transport._stream_playhead(_Client(), "p", 44100.0)
+
+    assert events == [(
+        "playhead",
+        {
+            "playhead": 0.5,
+            "playing": True,
+            "xruns": 0,
+            "masterPeak": 0.8,
+            "masterPeakL": 0.25,
+            "masterPeakR": 0.5,
+            "outputLatencySamples": 0,
+        },
+    )]

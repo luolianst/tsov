@@ -151,6 +151,22 @@ class HostClient:
     def transport(self, action: str, **params: Any) -> dict[str, Any]:
         return self.request("transport", {"action": action, **params})
 
+    def pause(self) -> dict[str, Any]:
+        return self.transport("pause")
+
+    def set_metronome(
+        self,
+        enabled: bool,
+        tempo: float | None = None,
+        time_signature: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"enabled": bool(enabled)}
+        if tempo is not None:
+            params["tempo"] = float(tempo)
+        if time_signature is not None:
+            params["time_signature"] = str(time_signature)
+        return self.transport("metronome", **params)
+
     def record_start(self, path: str, channels: int = 1) -> dict[str, Any]:
         return self.request("record_start", {"path": str(path), "channels": int(channels)})
 
@@ -168,6 +184,7 @@ class HostClient:
         track: int = 0,
         fx_index: int = 0,
         state_path: str | None = None,
+        bus: str | None = None,
     ) -> dict[str, Any]:
         """Open a track instrument/effect or master-effect editor in the sidecar."""
         params: dict[str, Any] = {
@@ -177,6 +194,8 @@ class HostClient:
         }
         if state_path:
             params["state_path"] = str(state_path)
+        if target == "bus_effect" and bus is not None:
+            params["bus"] = str(bus)
         return self.request("open_editor", params)
 
     def close_editor(
@@ -204,15 +223,19 @@ class HostClient:
         params: dict[str, float],
         track: int = 0,
         fx_index: int = 0,
+        bus: str | None = None,
     ) -> dict[str, Any]:
+        request: dict[str, Any] = {
+            "target": str(target),
+            "track": int(track),
+            "fx_index": int(fx_index),
+            "params": {str(k): float(v) for k, v in params.items()},
+        }
+        if target == "bus_effect" and bus is not None:
+            request["bus"] = str(bus)
         return self.request(
             "apply_params",
-            {
-                "target": str(target),
-                "track": int(track),
-                "fx_index": int(fx_index),
-                "params": {str(k): float(v) for k, v in params.items()},
-            },
+            request,
         )
 
     def save_state(
@@ -221,16 +244,20 @@ class HostClient:
         state_path: str,
         track: int = 0,
         fx_index: int = 0,
+        bus: str | None = None,
     ) -> dict[str, Any]:
+        request: dict[str, Any] = {
+            "target": str(target),
+            "track": int(track),
+            "fx_index": int(fx_index),
+            # tsov-host's state RPC historically names this field ``path``.
+            "path": str(state_path),
+        }
+        if target == "bus_effect" and bus is not None:
+            request["bus"] = str(bus)
         return self.request(
             "save_state",
-            {
-                "target": str(target),
-                "track": int(track),
-                "fx_index": int(fx_index),
-                # tsov-host's state RPC historically names this field ``path``.
-                "path": str(state_path),
-            },
+            request,
         )
 
     def load_state(
@@ -239,15 +266,19 @@ class HostClient:
         state_path: str,
         track: int = 0,
         fx_index: int = 0,
+        bus: str | None = None,
     ) -> dict[str, Any]:
+        request: dict[str, Any] = {
+            "target": str(target),
+            "track": int(track),
+            "fx_index": int(fx_index),
+            "path": str(state_path),
+        }
+        if target == "bus_effect" and bus is not None:
+            request["bus"] = str(bus)
         return self.request(
             "load_state",
-            {
-                "target": str(target),
-                "track": int(track),
-                "fx_index": int(fx_index),
-                "path": str(state_path),
-            },
+            request,
         )
 
     def set_effect_bypass(
@@ -256,15 +287,19 @@ class HostClient:
         fx_index: int,
         bypass: bool,
         track: int = 0,
+        bus: str | None = None,
     ) -> dict[str, Any]:
+        request: dict[str, Any] = {
+            "target": str(target),
+            "track": int(track),
+            "fx_index": int(fx_index),
+            "bypass": bool(bypass),
+        }
+        if target == "bus_effect" and bus is not None:
+            request["bus"] = str(bus)
         return self.request(
             "set_effect_bypass",
-            {
-                "target": str(target),
-                "track": int(track),
-                "fx_index": int(fx_index),
-                "bypass": bool(bypass),
-            },
+            request,
         )
 
     def shutdown(self) -> None:

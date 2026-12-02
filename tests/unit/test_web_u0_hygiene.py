@@ -22,9 +22,9 @@ def test_tools_js_has_no_hardcoded_sample_rate_chip():
 def test_index_html_play_tooltips_and_single_snap_control():
     html = (_STATIC / "index.html").read_text(encoding="utf-8")
     m_play = re.search(r'id="btn-play"[^>]*title="([^"]+)"', html)
-    m_eng = re.search(r'id="btn-engine"', html)
     assert m_play is not None and "Space" in m_play.group(1)
-    assert m_eng is not None
+    for removed in ('id="btn-engine"', 'id="btn-render"', 'id="btn-cmp-listen"'):
+        assert removed not in html
     assert 'id="snap-sel"' not in html
     assert 'id="tl-snap"' in html and 'id="tl-grid"' in html
 
@@ -36,8 +36,12 @@ def test_main_js_empty_project_prompt_and_error_autohide():
     assert "8000" in js and "clipboard" in js
 
 
-def test_api_and_playback_skip_background_render_under_live_or_no_change():
+def test_m2_project_playback_has_no_browser_audio_path():
     api_js = (_STATIC / "js" / "api.js").read_text(encoding="utf-8")
     pb_js = (_STATIC / "js" / "playback.js").read_text(encoding="utf-8")
     assert "r.changed !== false" in api_js
-    assert "store.playEngine !== 'wav'" in pb_js
+    for removed in ("AudioContext", "new Audio", "playWav", "/wav"):
+        assert removed not in pb_js
+    for removed in ("render:", "wavUrl", "wavUrlRev"):
+        assert removed not in api_js
+    assert "export async function stopAll" in pb_js

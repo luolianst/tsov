@@ -1,14 +1,13 @@
-"""HostEngine：宿主引擎（ADR-0013）。
+"""HostEngine：Python 侧离线音频引擎（ADR-0013）。
 
-入口四件事：
+负责加载 Score/HostSession，并提供离线渲染与导出：
 - `load(score)` / `load_score(score_path)` → HostSession（音轨图）
-- `render(session, out_wav)` → 离线渲染（同一 graph）
-- `play(session)` / `play_wav(wav)` → 实时回放（预渲染缓冲 + sounddevice）
-- `stream(session)` / `play_stream(session)` → **实时流式**（回调线程逐块合成；
-  SF2 → SynthStreamer 实时调度，其他音源 → MixStreamer 缓冲切片；transport 深化在 host/transport.py）
+- `render(session, out_wav)` → 离线渲染
+- `export(session, out_dir)` → 导出矩阵
+- `render_score` / `export_score_file` → 一步式文件入口
 
-transport 控制（play/pause/stop/seek/loop）在 `host/transport.py` 的 Transport 上；
-对外控制协议（daw-cli 9 动词 + 标准错误码）后续接 agentloop 工具时再包一层。
+这些入口服务离线导出、Freeze、MCP/Agent 评估与无声卡环境下的 headless 测试。
+实时播放由 `tsov-host` sidecar 承担，不由 Python Host 发声。
 """
 
 from __future__ import annotations
@@ -19,12 +18,12 @@ import numpy as np
 
 from ..core.score import Score
 from ..render.fluidsynth_backend import default_soundfont
-from .device import mix_graph, play as play_buffer, write_wav
+from .device import write_wav
 from .session import HostSession
 
 
 class HostEngine:
-    """宿主引擎：Score ↔ 音轨图 ↔ 音频（离线/实时同一通路）。"""
+    """宿主离线引擎：Score ↔ 音轨图 ↔ 音频。"""
 
     def __init__(self, soundfont: str | None = None, samplerate: int = 44100):
         self.soundfont = soundfont or default_soundfont()
@@ -98,83 +97,3 @@ class HostEngine:
             return self.export(session, out_dir, **opts)
         finally:
             session.close()
-
-    # ------------------------------------------------------------------
-    # 实时回放
-    # ------------------------------------------------------------------
-
-    def play(self, session: HostSession, blocking: bool = True, start: float = 0.0,
-             loop: tuple[float, float] | None = None, stop_event=None) -> None:
-        """实时回放（预渲染缓冲 + sounddevice；M-V8 E1 增：定位/循环/停止）。
-
-        - `start`：起始秒（播放轴定位）
-        - `loop`：(a, b) 秒区间循环——循环播放阻塞至 `stop_event` 置位（或外部 sd.stop）
-        - `stop_event`：threading.Event（`/play/stop` 置位）
-        """
-        audio = mix_graph(session, samplerate=self.samplerate)
-        self._play_audio(audio, blocking=blocking, start=start, loop=loop, stop_event=stop_event)
-
-    def _play_audio(self, audio: np.ndarray, *, blocking: bool = True, start: float = 0.0,
-                    loop: tuple[float, float] | None = None, stop_event=None,
-                    samplerate: int | None = None) -> None:
-        """（内部）预渲染缓冲 → sounddevice；start/loop/stop 语义见 play()。"""
-        sr = int(samplerate or self.samplerate)
-        total = audio.shape[0]
-        i0 = max(0, min(total, int(round(float(start or 0.0) * sr))))
-        if i0 >= total:
-            return
-        if loop:
-            ia = max(0, min(total - 1, int(round(float(loop[0]) * sr))))
-            ib = max(ia + 1, min(total, int(round(float(loop[1]) * sr))))
-            seg = audio[ia:ib]
-            try:
-                while stop_event is None or not stop_event.is_set():
-                    play_buffer(seg, samplerate=sr, blocking=True)
-            except RuntimeError:
-                pass  # sd.stop() 打断（正常停止路径）
-            return
-        if stop_event is not None and stop_event.is_set():
-            return  # E1：起播前已按停止（预渲染期间）→ 不冒播
-        play_buffer(audio[i0:], samplerate=sr, blocking=blocking)
-
-    def play_score(self, score_path, blocking: bool = True) -> None:
-        session = self.load_score(score_path)
-        try:
-            self.play(session, blocking=blocking)
-        finally:
-            session.close()
-
-    def play_wav(self, wav_path, blocking: bool = True, start: float = 0.0,
-                 loop: tuple[float, float] | None = None, stop_event=None) -> None:
-        """直接播放已渲染 wav（B3：命中新鲜 render.wav 时免整谱重混）。"""
-        import soundfile as sf
-
-        audio, sr = sf.read(str(wav_path), dtype="float32", always_2d=False)
-        self._play_audio(audio, blocking=blocking, start=start, loop=loop, stop_event=stop_event,
-                         samplerate=sr)
-
-    # ------------------------------------------------------------------
-    # 实时流式回放（transport 深化，里程碑二）
-    # ------------------------------------------------------------------
-
-    def stream(self, session: HostSession, blocksize: int = 1024):
-        """构造实时音频流（含 Transport）：SF2 → SynthStreamer；其他音源 → MixStreamer 切片。"""
-        from .transport import AudioStreamer, MixStreamer, SynthStreamer, Transport
-
-        try:
-            renderer = SynthStreamer(session, self.samplerate)
-        except RuntimeError:
-            renderer = MixStreamer(mix_graph(session, samplerate=self.samplerate), self.samplerate)
-        transport = Transport(renderer, self.samplerate)
-        return AudioStreamer(transport, self.samplerate, blocksize=blocksize)
-
-    def play_stream(self, session: HostSession, blocking: bool = True) -> None:
-        """实时流式播放（音频回调线程逐块合成——预渲染缓冲 → 实时调度）。"""
-        streamer = self.stream(session)
-        streamer.transport.play()
-        streamer.start()
-        try:
-            if blocking:
-                streamer.wait()
-        finally:
-            streamer.stop()

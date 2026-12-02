@@ -22,7 +22,6 @@ TOOL_LABELS: dict[str, str] = {
     "edit_score": "改谱",
     "set_tempo": "设速度/拍号",
     "render_wav": "渲染音频",
-    "play_score": "宿主播放",
     "transcribe": "转录",
     "understand": "参考曲理解",
     "list_dir": "列目录",
@@ -177,8 +176,6 @@ def summarize_args(tool: str, args: dict | None) -> str:
             return " · ".join(bits) or "全部音源"
         if tool == "use_skill":
             return _short(a.get("name"), 30)
-        if tool == "play_score":
-            return _base(a.get("score_path"))
     except Exception:  # noqa: BLE001 摘要永不因脏参数炸掉
         return ""
     return ""

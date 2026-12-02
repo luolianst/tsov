@@ -9,6 +9,7 @@ projects containing unsupported sources still fall back to the legacy wav path.
 from __future__ import annotations
 
 import json
+import math
 import os
 import hashlib
 import socket
@@ -33,6 +34,7 @@ from ..host.live_editor import (
     register_live_editor_provider,
     unregister_live_editor_provider,
 )
+from ..host.params import effect_param_ranges
 from ..host.sfizz_state import ensure_sfizz_state
 from ..host.vst_worker import editor_state_path, note_editor_saved
 from ..midi.export import DRUM_BANK, GM_PROGRAMS
@@ -133,9 +135,11 @@ class LiveTransport:
         self._project_name = ""
         self._manifest: Path | None = None
         self._manifest_tracks: list[dict[str, Any]] = []
+        self._manifest_buses: list[dict[str, Any]] = []
         self._manifest_master_effects: list[dict[str, Any]] = []
-        self._manifest_state_signatures: dict[tuple[str, int, int], tuple | None] = {}
-        self._skipped_offline_effects: list[str] = []
+        self._manifest_state_signatures: dict[
+            tuple[str, int | str, int], tuple | None
+        ] = {}
         self._selected: list[int] = []
         self._active_project = None
         self._thread: threading.Thread | None = None
@@ -147,6 +151,7 @@ class LiveTransport:
         self._device_type = ""
         self._play_gen = 0        # stop() 只释放「本代」设备：新起播后到的 stop 不杀设备
         self._idle_timer: threading.Timer | None = None   # 停播后的常驻回收计时器
+        self._metronome_enabled: bool = False
 
     # ---------------- lifecycle ----------------
 
@@ -163,11 +168,13 @@ class LiveTransport:
             if self._client is None or self._project_name != project.name:
                 return None
             self._ensure_client(project)
-            return {
-                "ok": True,
-                "mode": "live",
-                "skipped_offline_effects": list(self._skipped_offline_effects),
-            }
+            if self._client is not None:
+                self._client.set_metronome(
+                    self._metronome_enabled,
+                    tempo=float(project.score.tempo),
+                    time_signature=str(project.score.time_signature),
+                )
+            return {"ok": True, "mode": "live"}
 
     @staticmethod
     def _numeric_params(raw: dict | None) -> dict[str, float]:
@@ -219,13 +226,39 @@ class LiveTransport:
         out: list[dict[str, Any]] = []
         for fx_idx, fx in enumerate(effects or []):
             kind = str(getattr(fx, "type", "") or "").strip()
-            if kind != "vst3":
-                label = f"{target}[{track_idx}] / [{fx_idx}] {kind or 'unknown'}"
-                self._skipped_offline_effects.append(
-                    f"{label}：内置效果仅离线导出生效"
+            raw_params = dict(getattr(fx, "params", None) or {})
+            builtin_ranges = effect_param_ranges()
+            if kind in builtin_ranges:
+                ranges = builtin_ranges[kind]
+                coerced_params: dict[str, float] = {}
+                for key, value in raw_params.items():
+                    if key not in ranges:
+                        continue
+                    try:
+                        numeric = float(value)
+                    except (TypeError, ValueError):
+                        continue
+                    if not math.isfinite(numeric):
+                        continue
+                    rng = ranges[key]
+                    if rng is not None:
+                        lo, hi = rng
+                        numeric = min(float(hi), max(float(lo), numeric))
+                    coerced_params[str(key)] = float(numeric)
+                out.append(
+                    {
+                        "type": "builtin",
+                        "kind": kind,
+                        "name": kind,
+                        "params": coerced_params,
+                        "bypass": not bool(getattr(fx, "enabled", True)),
+                    }
                 )
                 continue
-            raw_params = dict(getattr(fx, "params", None) or {})
+            if kind != "vst3":
+                raise LiveUnsupported(
+                    f"{target}[{track_idx}] 效果槽 [{fx_idx}] 不支持的效果类型：{kind}"
+                )
             raw_plugin = str(raw_params.get("path") or "").strip()
             if not raw_plugin:
                 raise LiveUnsupported(
@@ -271,7 +304,6 @@ class LiveTransport:
         tracks: list[dict[str, Any]] = []
         master_effects: list[dict[str, Any]] = []
         selected: list[int] = []
-        self._skipped_offline_effects = []
         sample_rate = int(float(os.environ.get("TSOV_LIVE_SAMPLE_RATE", "44100")))
         for index, track in enumerate(project.score.tracks):
             kind = str(getattr(track, "kind", "midi") or "midi")
@@ -285,6 +317,7 @@ class LiveTransport:
                     "name": track.name or f"audio {index + 1}",
                     "gain": float(getattr(track.instrument, "volume", 1.0)),
                     "pan": float(track.pan),
+                    "bus": str(getattr(track, "bus", "master") or "master"),
                     "note": 60,
                 })
                 effects = self._manifest_effects_for(
@@ -314,6 +347,7 @@ class LiveTransport:
                     "name": track.name or f"track {index + 1}",
                     "gain": float(track.instrument.volume),
                     "pan": float(track.pan),
+                    "bus": str(getattr(track, "bus", "master") or "master"),
                     "note": 60,
                 })
                 # Frozen assets already contain the offline effect chain.
@@ -335,6 +369,7 @@ class LiveTransport:
                 "name": track.name or f"track {index + 1}",
                 "gain": float(track.instrument.volume),
                 "pan": float(track.pan),
+                "bus": str(getattr(track, "bus", "master") or "master"),
                 "note": 60,
             }
 
@@ -363,7 +398,7 @@ class LiveTransport:
                     item["state"] = state_path
             elif program.startswith("vst2:") or program.lower().endswith(".dll"):
                 raise LiveUnsupported(
-                    f"VST2 轨不支持实时播放（数据保留，可离线导出）：{track.name} / {program}")
+                    f"VST2 轨不支持实时播放，请先 Freeze 该轨或改走导出：{track.name} / {program}")
             elif program.startswith("sfz:"):
                 plugin = _resolve_plugin(f"vst3:{_DEFAULT_SFIZZ}")
                 if plugin is None or not plugin.exists():
@@ -412,6 +447,22 @@ class LiveTransport:
                 item["effects"] = effects
             tracks.append(item)
             selected.append(index)
+
+        buses: list[dict[str, Any]] = []
+        for bus_idx, bus in enumerate(getattr(project.score, "buses", None) or []):
+            buses.append({
+                "name": str(bus.name),
+                "gain": float(bus.volume),
+                "pan": float(bus.pan),
+                "mute": bool(getattr(bus, "mute", False)),
+                "effects": self._manifest_effects_for(
+                    project,
+                    list(getattr(bus, "effects", None) or []),
+                    target="bus",
+                    track_idx=bus_idx,
+                ),
+            })
+        self._manifest_buses = buses
 
         master_effects = self._manifest_effects_for(
             project,
@@ -485,24 +536,35 @@ class LiveTransport:
     def _manifest_document(
         tracks: list[dict[str, Any]],
         master_effects: list[dict[str, Any]],
+        buses: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]] | dict[str, list[dict[str, Any]]]:
-        """Preserve the historical array form unless master effects need the object form."""
+        """Preserve the historical array form when no bus/master data exists."""
 
-        if master_effects:
-            return {"tracks": tracks, "master_effects": master_effects}
+        buses = list(buses or [])
+        if buses or master_effects:
+            return {
+                "tracks": tracks,
+                "buses": buses,
+                "master_effects": master_effects,
+            }
         return tracks
 
     @staticmethod
     def _read_manifest_parts(
         data: Any,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ) -> tuple[
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+    ]:
         if isinstance(data, list):
-            return [dict(x) for x in data if isinstance(x, dict)], []
+            return [dict(x) for x in data if isinstance(x, dict)], [], []
         if isinstance(data, dict):
             tracks = [dict(x) for x in data.get("tracks") or [] if isinstance(x, dict)]
+            buses = [dict(x) for x in data.get("buses") or [] if isinstance(x, dict)]
             master = [dict(x) for x in data.get("master_effects") or [] if isinstance(x, dict)]
-            return tracks, master
-        return [], []
+            return tracks, buses, master
+        return [], [], []
 
     @staticmethod
     def _state_signature(item: dict[str, Any]) -> tuple[str, int, int] | None:
@@ -521,8 +583,9 @@ class LiveTransport:
         cls,
         tracks: list[dict[str, Any]],
         master_effects: list[dict[str, Any]],
-    ) -> dict[tuple[str, int, int], tuple | None]:
-        out: dict[tuple[str, int, int], tuple | None] = {}
+        buses: list[dict[str, Any]] | None = None,
+    ) -> dict[tuple[str, int | str, int], tuple | None]:
+        out: dict[tuple[str, int | str, int], tuple | None] = {}
         for engine_track, item in enumerate(tracks):
             if str(item.get("type") or "") == "vst3":
                 out[("track", engine_track, 0)] = cls._state_signature(item)
@@ -530,6 +593,10 @@ class LiveTransport:
                 out[("effect", engine_track, fx_index)] = cls._state_signature(fx)
         for fx_index, fx in enumerate(master_effects):
             out[("master_effect", 0, fx_index)] = cls._state_signature(fx)
+        for bus in buses or []:
+            bus_name = str(bus.get("name") or "")
+            for fx_index, fx in enumerate(bus.get("effects") or []):
+                out[("bus_effect", bus_name, fx_index)] = cls._state_signature(fx)
         return out
 
     @classmethod
@@ -537,11 +604,13 @@ class LiveTransport:
         cls,
         tracks: list[dict[str, Any]],
         master_effects: list[dict[str, Any]],
+        buses: list[dict[str, Any]] | None = None,
     ) -> tuple:
         def plugin_chain(item: dict[str, Any]) -> tuple:
             return tuple(
                 (
                     str(fx.get("type") or ""),
+                    str(fx.get("kind") or ""),
                     str(fx.get("plugin") or ""),
                 )
                 for fx in (item.get("effects") or [])
@@ -560,10 +629,21 @@ class LiveTransport:
             for item in tracks
         )
         master_sig = tuple(
-            (str(fx.get("type") or ""), str(fx.get("plugin") or ""))
+            (
+                str(fx.get("type") or ""),
+                str(fx.get("kind") or ""),
+                str(fx.get("plugin") or ""),
+            )
             for fx in master_effects
         )
-        return track_sig, master_sig
+        bus_sig = tuple(
+            (
+                str(bus.get("name") or ""),
+                plugin_chain(bus),
+            )
+            for bus in (buses or [])
+        )
+        return track_sig, master_sig, bus_sig
 
     def _apply_manifest_hot_updates(
         self,
@@ -572,8 +652,10 @@ class LiveTransport:
         current_tracks: list[dict[str, Any]],
         previous_master: list[dict[str, Any]],
         current_master: list[dict[str, Any]],
-        previous_state_signatures: dict[tuple[str, int, int], tuple | None],
-        current_state_signatures: dict[tuple[str, int, int], tuple | None],
+        previous_state_signatures: dict[tuple[str, int | str, int], tuple | None],
+        current_state_signatures: dict[tuple[str, int | str, int], tuple | None],
+        previous_buses: list[dict[str, Any]] | None = None,
+        current_buses: list[dict[str, Any]] | None = None,
     ) -> list[str]:
         """Push only params/bypass/state deltas; structure must already match."""
 
@@ -584,15 +666,26 @@ class LiveTransport:
             new: dict[str, Any],
             *,
             target: str,
-            engine_track: int,
+            engine_track: int | str,
             fx_index: int,
+            bus_name: str | None = None,
         ) -> None:
             old_params = dict(old.get("params") or {})
             new_params = dict(new.get("params") or {})
+            request_kwargs: dict[str, Any] = {
+                "track": 0 if target == "bus_effect" else engine_track,
+                "fx_index": fx_index,
+            }
+            if target == "bus_effect" and bus_name is not None:
+                request_kwargs["bus"] = bus_name
             if old_params != new_params:
-                client.apply_params(target, new_params, track=engine_track, fx_index=fx_index)
+                client.apply_params(target, new_params, **request_kwargs)
                 actions.append(f"{target}:{engine_track}:{fx_index}:params")
-            state_key = (target, engine_track, fx_index)
+            state_key = (
+                target,
+                bus_name if target == "bus_effect" else engine_track,
+                fx_index,
+            )
             if (
                 previous_state_signatures.get(state_key)
                 != current_state_signatures.get(state_key)
@@ -601,8 +694,7 @@ class LiveTransport:
                 client.load_state(
                     target,
                     str(new["state"]),
-                    track=engine_track,
-                    fx_index=fx_index,
+                    **request_kwargs,
                 )
                 actions.append(f"{target}:{engine_track}:{fx_index}:state")
             if "bypass" in old or "bypass" in new:
@@ -611,9 +703,8 @@ class LiveTransport:
                 if old_bypass != new_bypass:
                     client.set_effect_bypass(
                         target,
-                        fx_index,
-                        new_bypass,
-                        track=engine_track,
+                        bypass=new_bypass,
+                        **request_kwargs,
                     )
                     actions.append(f"{target}:{engine_track}:{fx_index}:bypass")
 
@@ -647,21 +738,46 @@ class LiveTransport:
                 engine_track=0,
                 fx_index=fx_index,
             )
+
+        for old_bus, new_bus in zip(previous_buses or [], current_buses or []):
+            bus_name = str(new_bus.get("name") or old_bus.get("name") or "")
+            old_effects = list(old_bus.get("effects") or [])
+            new_effects = list(new_bus.get("effects") or [])
+            for fx_index, (old_fx, new_fx) in enumerate(zip(old_effects, new_effects)):
+                update_slot(
+                    old_fx,
+                    new_fx,
+                    target="bus_effect",
+                    engine_track=bus_name,
+                    fx_index=fx_index,
+                    bus_name=bus_name,
+                )
         return actions
 
     def _ensure_client(self, project) -> HostClient:
         self.activate_project(project)
         if self._client is not None and self._project_name == project.name:
             previous_tracks = list(self._manifest_tracks)
+            previous_buses = list(self._manifest_buses)
             previous_master_effects = list(self._manifest_master_effects)
             previous_state_signatures = dict(self._manifest_state_signatures)
             self._validate_live_sources(project)
             tracks, selected = self._manifest_for(project)
+            buses = list(self._manifest_buses)
             master_effects = list(self._manifest_master_effects)
-            current_state_signatures = self._state_signatures(tracks, master_effects)
-            if self._structural_signature(tracks, master_effects) == self._structural_signature(
+            current_state_signatures = self._state_signatures(
+                tracks,
+                master_effects,
+                buses,
+            )
+            if self._structural_signature(
+                tracks,
+                master_effects,
+                buses,
+            ) == self._structural_signature(
                 previous_tracks,
                 previous_master_effects,
+                previous_buses,
             ):
                 try:
                     self._apply_manifest_hot_updates(
@@ -672,6 +788,8 @@ class LiveTransport:
                         master_effects,
                         previous_state_signatures,
                         current_state_signatures,
+                        previous_buses,
+                        buses,
                     )
                 except Exception as exc:  # noqa: BLE001 - old sidecar/no method => rebuild
                     self._last_error = (
@@ -679,13 +797,14 @@ class LiveTransport:
                     )
                 else:
                     self._manifest_tracks = tracks
+                    self._manifest_buses = buses
                     self._manifest_master_effects = master_effects
                     self._manifest_state_signatures = current_state_signatures
                     self._selected = selected
                     if self._manifest is not None:
                         self._manifest.write_text(
                             json.dumps(
-                                self._manifest_document(tracks, master_effects),
+                                self._manifest_document(tracks, master_effects, buses),
                                 ensure_ascii=False,
                                 indent=2,
                             ),
@@ -697,6 +816,7 @@ class LiveTransport:
         self._shutdown_client()
 
         tracks, selected = self._manifest_for(project)
+        buses = list(self._manifest_buses)
         self._prune_assets(project, tracks)
         out_dir = project.root.parent / ".tsov-live"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -704,7 +824,7 @@ class LiveTransport:
         master_effects = list(self._manifest_master_effects)
         manifest.write_text(
             json.dumps(
-                self._manifest_document(tracks, master_effects),
+                self._manifest_document(tracks, master_effects, buses),
                 ensure_ascii=False,
                 indent=2,
             ),
@@ -756,8 +876,13 @@ class LiveTransport:
         self._project_name = project.name
         self._manifest = manifest
         self._manifest_tracks = tracks
+        self._manifest_buses = buses
         self._manifest_master_effects = master_effects
-        self._manifest_state_signatures = self._state_signatures(tracks, master_effects)
+        self._manifest_state_signatures = self._state_signatures(
+            tracks,
+            master_effects,
+            buses,
+        )
         self._selected = selected
         return client
 
@@ -772,9 +897,9 @@ class LiveTransport:
         self._project = None
         self._project_name = ""
         self._manifest_tracks = []
+        self._manifest_buses = []
         self._manifest_master_effects = []
         self._manifest_state_signatures = {}
-        self._skipped_offline_effects = []
         self._selected = []
         self._loop = None
         self._stop.set()
@@ -908,9 +1033,37 @@ class LiveTransport:
 
     # ---------------- transport ----------------
 
-    def play(self, project, *, start: float = 0.0, loop: tuple[float, float] | None = None) -> dict:
+    def set_metronome(
+        self,
+        project_name: str,
+        enabled: bool,
+        *,
+        tempo: float | None = None,
+        time_signature: str | None = None,
+    ) -> dict:
+        with self._lock:
+            self._metronome_enabled = bool(enabled)
+            client = self._client
+            if client is not None and self._project_name == project_name:
+                client.set_metronome(
+                    self._metronome_enabled,
+                    tempo=tempo,
+                    time_signature=time_signature,
+                )
+            return {"ok": True, "enabled": self._metronome_enabled}
+
+    def play(
+        self,
+        project,
+        *,
+        start: float = 0.0,
+        loop: tuple[float, float] | None = None,
+        metronome: bool | None = None,
+    ) -> dict:
         with self._lock:
             t0 = time.perf_counter()
+            if metronome is not None:
+                self._metronome_enabled = bool(metronome)
             had_client = self._client is not None and self._project_name == project.name
             if self._release_timer is not None:
                 self._release_timer.cancel()
@@ -935,6 +1088,11 @@ class LiveTransport:
             client.transport("loop", start=loop_start, end=loop_end)
             position = max(0, int(round(float(start) * sample_rate)))
             client.transport("seek", position=position)
+            client.set_metronome(
+                self._metronome_enabled,
+                tempo=float(project.score.tempo),
+                time_signature=str(project.score.time_signature),
+            )
             client.transport("play")
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(
@@ -960,8 +1118,6 @@ class LiveTransport:
                 "device_type": self._device_type,
                 "device_fallback": bool(self._device_type and self._device_type != self._device_types()[0]),
             }
-            if self._skipped_offline_effects:
-                payload["skipped_offline_effects"] = list(self._skipped_offline_effects)
             self.bus.publish(project.name, "playback_start", {
                 "duration": duration, "start": float(start),
                 "loop": list(loop) if loop else None, "mode": "live",
@@ -996,7 +1152,73 @@ class LiveTransport:
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 return {"ok": False, "error": self._last_error}
 
-    def stop(self, project_name: str = "", *, release_now: bool = False) -> dict:
+    def pause(self, project_name: str = "") -> dict:
+        """Pause in place while keeping the warm sidecar and loop range."""
+
+        with self._lock:
+            self._stop.set()
+            client = self._client
+            gen = self._play_gen
+            sample_rate = 44100.0
+            playhead_sec = 0.0
+            if client is not None:
+                sample_rate = float(client.info.get("sampleRate", sample_rate) or sample_rate)
+                outcome: dict[str, object] = {}
+
+                def _send() -> None:
+                    try:
+                        result = client.transport("pause")
+                        state: dict[str, Any] | None = result if isinstance(result, dict) else None
+                        raw_playhead = state.get("playhead") if state is not None else None
+                        if raw_playhead is None:
+                            state = client.state()
+                            raw_playhead = state.get("playhead", 0)
+                            sample_rate_now = float(
+                                state.get("sampleRate", sample_rate) or sample_rate
+                            )
+                        else:
+                            sample_rate_now = sample_rate
+                        info_latency = client.info.get("outputLatencySamples", 0) or 0
+                        latency_samples = float(
+                            state.get("outputLatencySamples", info_latency) or 0
+                        ) if state is not None else float(info_latency or 0)
+                        outcome["playhead"] = max(
+                            0.0,
+                            (float(raw_playhead or 0) - latency_samples) / sample_rate_now,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        outcome["error"] = exc
+
+                th = threading.Thread(target=_send, name="tsov-live-pause", daemon=True)
+                th.start()
+                th.join(timeout=1.0)
+                raw_playhead = outcome.get("playhead")
+                if isinstance(raw_playhead, (int, float)):
+                    playhead_sec = max(0.0, float(raw_playhead))
+                elif isinstance(outcome.get("error"), Exception):
+                    self._last_error = (
+                        f"{type(outcome['error']).__name__}: {outcome['error']}"
+                    )
+
+            playhead_sec = round(max(0.0, playhead_sec), 6)
+            if project_name:
+                self.bus.publish(project_name, "playback_pause", {
+                    "mode": "live",
+                    "playhead": playhead_sec,
+                })
+            if client is not None and self._client is client and self._play_gen == gen:
+                self._schedule_release()
+                if self._client is client:
+                    self._schedule_idle_shutdown(client, gen)
+            return {"ok": True, "playhead": playhead_sec}
+
+    def stop(
+        self,
+        project_name: str = "",
+        *,
+        release_now: bool = False,
+        seek_to: float | None = None,
+    ) -> dict:
         with self._lock:
             self._stop.set()
             client = self._client
@@ -1007,6 +1229,17 @@ class LiveTransport:
                 def _send() -> None:
                     try:
                         client.transport("stop")
+                        if seek_to is not None:
+                            sample_rate = float(
+                                client.info.get("sampleRate", 44100.0) or 44100.0
+                            )
+                            client.transport(
+                                "seek",
+                                position=max(
+                                    0,
+                                    int(round(float(seek_to) * sample_rate)),
+                                ),
+                            )
                     except Exception:  # noqa: BLE001
                         pass
 
@@ -1506,7 +1739,7 @@ class LiveTransport:
                 return {"ok": False, "reason": "manifest_missing"}
 
             manifest_data = json.loads(self._manifest.read_text(encoding="utf-8"))
-            tracks, master_effects = self._read_manifest_parts(manifest_data)
+            tracks, buses, master_effects = self._read_manifest_parts(manifest_data)
             target = Path(plugin)
             targets = {str(target.resolve())}
             if target.is_dir():
@@ -1523,15 +1756,20 @@ class LiveTransport:
                 return {"ok": False, "reason": "track_not_found", "plugin": plugin}
             self._manifest.write_text(
                 json.dumps(
-                    self._manifest_document(tracks, master_effects),
+                    self._manifest_document(tracks, master_effects, buses),
                     ensure_ascii=False,
                     indent=2,
                 ),
                 encoding="utf-8",
             )
             self._manifest_tracks = tracks
+            self._manifest_buses = buses
             self._manifest_master_effects = master_effects
-            self._manifest_state_signatures = self._state_signatures(tracks, master_effects)
+            self._manifest_state_signatures = self._state_signatures(
+                tracks,
+                master_effects,
+                buses,
+            )
 
             try:
                 previous = client.state()
@@ -1577,16 +1815,22 @@ class LiveTransport:
 
     def _stream_playhead(self, client: HostClient, project_name: str, sample_rate: float) -> None:
         next_tick = time.monotonic()
-        while not self._stop.is_set():
+        while True:
+            if self._stop.is_set():
+                break
             try:
                 state = client.state()
             except Exception as exc:  # noqa: BLE001
-                self.bus.publish(project_name, "playback_stop", {
-                    "mode": "live", "error": f"{type(exc).__name__}: {exc}",
-                })
+                if not self._stop.is_set():
+                    self.bus.publish(project_name, "playback_stop", {
+                        "mode": "live", "error": f"{type(exc).__name__}: {exc}",
+                    })
+                break
+            if self._stop.is_set():
                 break
             if not state.get("playing"):
-                self.bus.publish(project_name, "playback_stop", {"mode": "live"})
+                if not self._stop.is_set():
+                    self.bus.publish(project_name, "playback_stop", {"mode": "live"})
                 break
             playhead = float(state.get("playhead", 0)) / sample_rate
             latency = float(state.get("outputLatencySamples", 0) or 0) / sample_rate
@@ -1598,11 +1842,19 @@ class LiveTransport:
                 # The host loops at sample boundaries; this only guards a host
                 # that reports a stale playhead just past the loop end.
                 playhead = float(loop[0])
+            if self._stop.is_set():
+                break
             self.bus.publish(project_name, "playhead", {
                 "playhead": round(max(0.0, playhead), 6),
                 "playing": True,
                 "xruns": int(state.get("xruns", 0)),
                 "masterPeak": float(state.get("masterPeak", 0.0)),
+                "masterPeakL": float(
+                    state.get("masterPeakL", state.get("masterPeak", 0.0))
+                ),
+                "masterPeakR": float(
+                    state.get("masterPeakR", state.get("masterPeak", 0.0))
+                ),
                 "outputLatencySamples": int(state.get("outputLatencySamples", 0) or 0),
             })
             next_tick += 1.0 / 30.0

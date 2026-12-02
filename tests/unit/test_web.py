@@ -21,7 +21,9 @@ from fastapi.testclient import TestClient
 
 import tsov.agent
 import tsov.web
+from tsov.host.cache import StemStore, track_key
 from tsov.web import create_app
+from tsov.webapp.models import PlayIn
 
 from unit._cleanup import rmtree_force
 
@@ -387,27 +389,6 @@ def test_chat_lock_exclusive(env):
 
 
 # ---------------------------------------------------------------------------
-# 渲染 / wav（依赖 SoundFont）
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skipif(not _HAS_SF, reason="缺 vendor/soundfonts/FluidR3_GM.sf2")
-def test_render_and_wav(env):
-    name = _make_project(env)
-    c = env["client"]
-
-    r = c.post(f"/api/projects/{name}/render", json={})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["duration"] > 0 and body["sr"] == 44100
-    assert (env["dir"] / name / "render.wav").is_file()
-
-    r = c.get(f"/api/projects/{name}/wav")
-    assert r.status_code == 200
-    assert r.content[:4] == b"RIFF"
-
-
-# ---------------------------------------------------------------------------
 # M-V2.1：多轮续接 / 停止 / 工程改名 / 会话导入
 # ---------------------------------------------------------------------------
 
@@ -542,72 +523,24 @@ def test_sessions_list_and_load(env, monkeypatch):
     assert r.status_code == 404 or r.status_code == 400
 
 
-# ---------------------------------------------------------------------------
-# M-V2.2 议题 ④：render?rev / wav?rev（A/B 对比试听）/ chat base_rev
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skipif(not _HAS_SF, reason="缺 vendor/soundfonts/FluidR3_GM.sf2")
-def test_render_old_rev_and_wav_rev(env):
-    """render 带 rev：git show 旧版按 stem 库拼装到 .mix-cache（ADR-0018），不动 HEAD；wav?rev 可取流。"""
-    name = _make_project(env)
-    c = env["client"]
-    # 先做一轮编辑，产生 HEAD~1 旧版
-    proj_root = env["dir"] / name
-    r = c.post(f"/api/projects/{name}/batch", json={"label": "+2", "commands": [{"op": "transpose", "track": 0, "index": None, "value": 2}]})
-    assert r.status_code == 200
-    rf = c.post(f"/api/projects/{name}/favorite")          # M-V7 D2：编辑零 commit，收藏产生新版本
-    assert rf.status_code == 200 and rf.json()["ok"]
-    log = c.get(f"/api/projects/{name}/log").json()["log"]
-    head = log[0].split(" ")[0]
-
-    # 旧版渲染（head~1 = 初始 [60]）
-    r2 = c.post(f"/api/projects/{name}/render", json={"rev": head + "~1"})
-    assert r2.status_code == 200
-    body = r2.json()
-    assert body["rev"] == (head + "~1")[:8]
-    assert body["rendered"] and body["cached"] == []          # 首次拼装：全轨现渲
-    assert (proj_root / ".mix-cache" / ((head + "~1")[:8] + ".wav")).is_file()
-    # 坏版本 400
-    r3 = c.post(f"/api/projects/{name}/render", json={"rev": "NO_SUCH_REV"})
-    assert r3.status_code == 400
-    # wav?rev 取流
-    r4 = c.get(f"/api/projects/{name}/wav", params={"rev": head + "~1"})
-    assert r4.status_code == 200 and r4.content[:4] == b"RIFF"
-    # HEAD 未被改动
-    state = c.get(f"/api/projects/{name}/state").json()
-    assert state["score"]["tracks"][0]["notes"][0]["pitch_midi"] == 62
-
-
-@pytest.mark.skipif(not _HAS_SF, reason="缺 vendor/soundfonts/FluidR3_GM.sf2")
-def test_stem_cache_hit_and_gc(env):
-    """M-V7 D1（ADR-0018）：render 走 stem 库（首渲全量 → 全命中）；推子不失效；GC 保留引用并清退役目录。"""
+def test_stem_cache_gc_endpoint(env):
+    """M-V7 D1（ADR-0018）：GC 保留 HEAD 引用 stem、删除孤儿并清退役目录。"""
     name = _make_project(env)
     c = env["client"]
     proj_root = env["dir"] / name
+    proj = env["app"].state.tsov.get_project(name)
+    store = StemStore(proj_root)
+    keep_key = track_key(proj.score.tracks[0], 44100)
+    orphan_key = "f" * 24
+    for key in (keep_key, orphan_key):
+        path = store.path_for(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"stem")
 
-    r1 = c.post(f"/api/projects/{name}/render", json={})
-    assert r1.status_code == 200
-    b1 = r1.json()
-    assert b1["rendered"] == ["melody"] and b1["cached"] == []
-    assert (proj_root / ".stem-cache").is_dir()
-
-    r2 = c.post(f"/api/projects/{name}/render", json={})
-    b2 = r2.json()
-    assert b2["rendered"] == [] and b2["cached"] == ["melody"]
-
-    # 推子改动（set_track_mix）→ 不触发重渲（ADR-0018 刀口）
-    rb = c.post(f"/api/projects/{name}/batch",
-                json={"label": "vol", "commands": [{"op": "set_track_mix", "track": 0, "value": {"volume": 0.5}}]})
-    assert rb.status_code == 200
-    r3 = c.post(f"/api/projects/{name}/render", json={})
-    b3 = r3.json()
-    assert b3["rendered"] == [] and b3["cached"] == ["melody"]
-
-    # GC：HEAD 引用者保留；退役 .render-cache 被清理
     (proj_root / ".render-cache").mkdir(exist_ok=True)
     g = c.post(f"/api/projects/{name}/cache/gc").json()
-    assert g["removed"] == [] and g["keep"] >= 1
+    assert g["removed"] == [orphan_key] and g["keep"] >= 1
+    assert store.has(keep_key) and not store.has(orphan_key)
     assert ".render-cache" in g["legacy_removed"] and not (proj_root / ".render-cache").exists()
 
 
@@ -1111,14 +1044,91 @@ def test_play_stop_release_query(env, monkeypatch):
     live = env["app"].state.tsov.live
     orig_stop = live.stop
 
-    def _spy(project_name="", *, release_now=False):
-        calls.append((project_name, release_now))
-        return orig_stop(project_name, release_now=release_now)
+    def _spy(project_name="", *, release_now=False, seek_to=None):
+        calls.append((project_name, release_now, seek_to))
+        return orig_stop(project_name, release_now=release_now, seek_to=seek_to)
 
     monkeypatch.setattr(live, "stop", _spy)
     r = env["client"].post(f"/api/projects/{name}/play/stop?release=1")
     assert r.status_code == 200 and r.json()["ok"] is True
-    assert calls == [(name, True)]
+    assert calls == [(name, True, None)]
+
+
+def test_play_pause_route_and_stop_seek_query(env, monkeypatch):
+    """M1：/play/pause 返回 live.pause 结果；/play/stop?seek= 透传 seek_to。"""
+
+    name = _make_project(env)
+    live = env["app"].state.tsov.live
+    pause_calls = []
+    stop_calls = []
+
+    def _pause(project_name=""):
+        pause_calls.append(project_name)
+        return {"ok": True, "playhead": 2.5}
+
+    def _stop(project_name="", *, release_now=False, seek_to=None):
+        stop_calls.append((project_name, release_now, seek_to))
+        return {"ok": True, "playhead": seek_to}
+
+    monkeypatch.setattr(live, "pause", _pause)
+    monkeypatch.setattr(live, "stop", _stop)
+
+    r = env["client"].post(f"/api/projects/{name}/play/pause")
+    assert r.status_code == 200
+    assert r.json() == {"ok": True, "playhead": 2.5}
+    assert pause_calls == [name]
+
+    r = env["client"].post(
+        f"/api/projects/{name}/play/stop",
+        params={"release": "1", "seek": "3.25"},
+    )
+    assert r.status_code == 200
+    assert r.json() == {"ok": True, "playhead": 3.25}
+    assert stop_calls == [(name, True, 3.25)]
+
+
+def test_play_metronome_contract_and_endpoint(env, monkeypatch):
+    """M3-1b：PlayIn 透传节拍器，独立开关端点刷新 tempo/拍号。"""
+
+    name = _make_project(env)
+    live = env["app"].state.tsov.live
+    play_calls = []
+    metronome_calls = []
+
+    def _play(project, *, start=0.0, loop=None, metronome=None):
+        play_calls.append((project.name, start, loop, metronome))
+        return {"ok": True, "mode": "live"}
+
+    def _set_metronome(
+        project_name,
+        enabled,
+        *,
+        tempo=None,
+        time_signature=None,
+    ):
+        metronome_calls.append((project_name, enabled, tempo, time_signature))
+        return {"ok": True, "enabled": enabled}
+
+    monkeypatch.setattr(live, "play", _play)
+    monkeypatch.setattr(live, "set_metronome", _set_metronome)
+
+    assert PlayIn().metronome is None
+    assert PlayIn(metronome=True).metronome is True
+
+    r = env["client"].post(
+        f"/api/projects/{name}/play",
+        json={"start": 1.25, "metronome": True},
+    )
+    assert r.status_code == 200
+    assert play_calls == [(name, 1.25, None, True)]
+
+    r = env["client"].post(
+        f"/api/projects/{name}/metronome",
+        json={"enabled": False},
+    )
+    assert r.status_code == 200
+    assert r.json() == {"ok": True, "enabled": False}
+    assert metronome_calls == [(name, False, 120.0, "4/4")]
 
 # ---------------------------------------------------------------------------
 # 批B P20/P23：流式治理（心跳 / 断流重试 / 终止落痕 / 时延日志）

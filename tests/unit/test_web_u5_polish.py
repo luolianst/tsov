@@ -158,3 +158,38 @@ def test_u5_web_app_static_and_meta_smoke(monkeypatch):
         assert "programs" in meta and "effect_kinds" in meta
     finally:
         rmtree_force(out_dir)
+
+
+def test_m1_transport_pause_static_contract():
+    """M1：播放/暂停、停止回起点与事件处理的静态契约。"""
+
+    html_src = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    api_src = (JS_DIR / "api.js").read_text(encoding="utf-8")
+    playback_src = (JS_DIR / "playback.js").read_text(encoding="utf-8")
+    main_src = (JS_DIR / "main.js").read_text(encoding="utf-8")
+    en_src = (JS_DIR / "i18n-en.js").read_text(encoding="utf-8")
+
+    assert 'id="btn-play"' in html_src and 'title="播放 / 暂停（Space）"' in html_src
+    assert (
+        'title="停止并回起点（双击回零；Home 回零）"' in html_src
+        and 'aria-label="停止并回起点（双击回零；Home 回零）"' in html_src
+    )
+    assert "playPause: (name) => post('/api/projects/' + encodeURIComponent(name) + '/play/pause', {})," in api_src
+    assert "opts.seek != null" in api_src and "qs.set('seek'" in api_src
+    for needle in (
+        "api.playPause(store.project)",
+        "bus.on('playback_pause'",
+        "export async function stopToOrigin",
+        "export async function stopToZero",
+        "icons.svg#pause",
+        "t('暂停')",
+    ):
+        assert needle in playback_src
+    assert "t('播放 / 暂停（停在当前位置）')" in main_src
+    for key in (
+        '播放 / 暂停（Space）',
+        '暂停',
+        '停止并回起点（双击回零；Home 回零）',
+        '播放 / 暂停（停在当前位置）',
+    ):
+        assert f"'{key}':" in en_src

@@ -181,6 +181,7 @@ def test_registry_includes_set_tempo():
     reg = build_default_registry()
     names = [s.name for s in reg.specs()]
     assert "set_tempo" in names
+    assert "play_score" not in names
 
 
 def test_midi_export_writes_time_signature():

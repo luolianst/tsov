@@ -1,6 +1,6 @@
 """tsov 领域工具集（ADR-0012）：agentloop 的工具链 = 现有 CLI 能力的函数化。
 
-工具清单：load_score / edit_score / set_tempo / render_wav / play_score / transcribe / understand / list_dir / use_skill，
+工具清单：load_score / edit_score / set_tempo / render_wav / transcribe / understand / list_dir / use_skill，
 外加作曲/工程工具链（tools_compose.py）：voice_to_score / detect_key / create_track / write_notes / duplicate_bars /
 set_track_mix / apply_effect / apply_pattern / analyze_levels / export_audio。
 每个工具：JSON schema 参数 + 返回文本观测；错误直接抛，由 loop 捕获成观测回喂。
@@ -203,14 +203,6 @@ def tool_render_wav(args: dict) -> str:
     return msg
 
 
-def tool_play_score(args: dict) -> str:
-    """宿主实时回放 Score（预渲染缓冲 + sounddevice；阻塞到播完）。"""
-    from ..host import HostEngine
-
-    HostEngine().play_score(args["score_path"])
-    return "宿主回放完毕（sounddevice）"
-
-
 def tool_transcribe(args: dict) -> str:
     """音频 → Voice（GAME 管成品歌 / RMVPE 管哼唱），落盘 Voice JSON。"""
     from ..dsp import transcribe
@@ -331,18 +323,6 @@ def build_default_registry(skills: SkillLibrary | None = None) -> ToolRegistry:
                 "required": ["score_path"],
             },
             handler=tool_render_wav,
-        )
-    )
-    registry.register(
-        ToolSpec(
-            name="play_score",
-            description="宿主实时回放 Score（预渲染缓冲 + sounddevice，阻塞到播完）",
-            parameters={
-                "type": "object",
-                "properties": {"score_path": {"type": "string"}},
-                "required": ["score_path"],
-            },
-            handler=tool_play_score,
         )
     )
     registry.register(

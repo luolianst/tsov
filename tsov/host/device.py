@@ -1,8 +1,6 @@
-"""输出设备：多轨混合 + 离线 WAV 渲染 / 实时播放（ADR-0013）。
+"""离线音频设备工具：多轨混合与 WAV 写出（ADR-0013）。
 
-实时策略（毛胚，防音频线程翻车）：**预渲染完整缓冲 → sounddevice 流输出**；
-不在回调线程里实时调度合成（音频线程问题隔离到里程碑二）。
-离线渲染与实时回放走同一 graph（mix_graph 是唯一通路）。
+实时播放已迁移到 `tsov-host` sidecar；本模块只保留无音频设备的离线能力。
 """
 
 from __future__ import annotations
@@ -36,17 +34,3 @@ def write_wav(audio: np.ndarray, path, samplerate: int = 44100, subtype: str = "
     path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(str(path), audio, samplerate, subtype=subtype)
     return str(path)
-
-
-def play(audio: np.ndarray, samplerate: int = 44100, blocking: bool = True) -> None:
-    """播放预渲染缓冲（sounddevice 流输出，阻塞到播完）。"""
-    try:
-        import sounddevice as sd
-    except ImportError as e:  # pragma: no cover
-        raise RuntimeError("sounddevice 未安装（uv pip install sounddevice）；或用宿主离线渲染导出 wav") from e
-    try:
-        sd.play(audio.astype(np.float32), samplerate)
-        if blocking:
-            sd.wait()
-    except Exception as e:  # pragma: no cover  无音频设备等
-        raise RuntimeError(f"播放失败（无输出设备？）：{e}") from e

@@ -51,7 +51,9 @@ def test_notify_and_dialog_modules_exist_with_api():
 def test_unified_transport_history_tab_and_floating_selbar():
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     assert 'id="btn-play"' in html
-    assert 'id="btn-engine"' in html
+    assert 'id="btn-stop"' in html
+    assert 'id="btn-engine"' not in html
+    assert 'id="btn-render"' not in html
     assert 'id="btn-follow"' in html
     assert 'id="btn-play-wav"' not in html
     assert 'id="btn-play-host"' not in html
@@ -65,5 +67,5 @@ def test_unified_transport_history_tab_and_floating_selbar():
     assert stage_m is not None and 'id="sel-bar"' in stage_m.group(1)
 
     state_js = (JS_DIR / "state.js").read_text(encoding="utf-8")
-    for field in ("followMode:", "playEngine:", "selectedTracks:", "cycleTrackVis"):
+    for field in ("followMode:", "selectedTracks:", "cycleTrackVis"):
         assert field in state_js

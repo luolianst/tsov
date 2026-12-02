@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import threading
 import uuid
 import zipfile
@@ -43,18 +42,6 @@ def _payload():
         }],
         "meta": {},
     }
-
-
-class _Engine:
-    samplerate = 44100
-
-
-def test_render_out_must_stay_inside_project(env):
-    env["client"].post("/api/projects", json={"name": "p1", "score": _payload()})
-    env["app"].state.tsov._engine = _Engine()
-    r = env["client"].post("/api/projects/p1/render", json={"out": "../../escape.wav"})
-    assert r.status_code == 400 and "工程目录内" in r.json()["error"]
-    assert not (env["dir"].parent.parent / "escape.wav").exists()
 
 
 def test_pack_names_reject_traversal():

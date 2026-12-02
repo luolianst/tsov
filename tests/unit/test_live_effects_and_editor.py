@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from tsov.agent.tools_compose import tool_fx
 from tsov.agent.tools import build_default_registry
 from tsov.core.notes import Note
-from tsov.core.score import Effect, Instrument, Score, Track
+from tsov.core.score import Bus, Effect, Instrument, Score, Track
 from tsov.host.command import EditBatch
 from tsov.host.host_client import HostClient
 from tsov.host.live_editor import (
@@ -57,6 +57,7 @@ class _FakeClient:
         self.load_state_calls: list[tuple] = []
         self.save_state_calls: list[tuple] = []
         self.open_editor_calls: list[tuple] = []
+        self.metronome_calls: list[tuple] = []
         self.editor_status_result: dict = {
             "open": False,
             "count": 0,
@@ -81,16 +82,23 @@ class _FakeClient:
         self.revision = max(1, int(revision) + 1)
         return {"ok": True, "revision": self.revision}
 
-    def apply_params(self, target, params, track=0, fx_index=0):
-        self.params_calls.append((target, dict(params), int(track), int(fx_index)))
+    def apply_params(self, target, params, track=0, fx_index=0, bus=None):
+        call = (target, dict(params), int(track), int(fx_index))
+        self.params_calls.append(call + ((str(bus),) if bus is not None else ()))
         return {"ok": True}
 
-    def set_effect_bypass(self, target, fx_index, bypass, track=0):
-        self.bypass_calls.append((target, int(fx_index), bool(bypass), int(track)))
+    def set_effect_bypass(self, target, fx_index, bypass, track=0, bus=None):
+        call = (target, int(fx_index), bool(bypass), int(track))
+        self.bypass_calls.append(call + ((str(bus),) if bus is not None else ()))
         return {"ok": True}
 
-    def load_state(self, target, state_path, track=0, fx_index=0):
-        self.load_state_calls.append((target, str(state_path), int(track), int(fx_index)))
+    def set_metronome(self, enabled, tempo=None, time_signature=None):
+        self.metronome_calls.append((bool(enabled), tempo, time_signature))
+        return {"ok": True}
+
+    def load_state(self, target, state_path, track=0, fx_index=0, bus=None):
+        call = (target, str(state_path), int(track), int(fx_index))
+        self.load_state_calls.append(call + ((str(bus),) if bus is not None else ()))
         return {"ok": True}
 
     def save_state(self, target, state_path, track=0, fx_index=0):
@@ -175,7 +183,11 @@ def _bind_transport(
     transport._manifest_master_effects = list(transport._manifest_master_effects)
     manifest.write_text(
         json.dumps(
-            transport._manifest_document(tracks, transport._manifest_master_effects),
+            transport._manifest_document(
+                tracks,
+                transport._manifest_master_effects,
+                transport._manifest_buses,
+            ),
             ensure_ascii=False,
         ),
         encoding="utf-8",
@@ -199,6 +211,11 @@ def test_host_client_live_editor_rpc_methods():
     client.save_state("master_effect", "C:/state/master.state", fx_index=4)
     client.load_state("effect", "C:/state/effect.state", track=2, fx_index=3)
     client.set_effect_bypass("effect", 3, True, track=2)
+    client.open_editor("bus_effect", fx_index=2, state_path="C:/state/bus.state", bus="drums")
+    client.apply_params("bus_effect", {"Mix": 0.5}, fx_index=2, bus="drums")
+    client.save_state("bus_effect", "C:/state/bus.state", fx_index=2, bus="drums")
+    client.load_state("bus_effect", "C:/state/bus.state", fx_index=2, bus="drums")
+    client.set_effect_bypass("bus_effect", 2, False, bus="drums")
 
     assert calls[0] == (
         "open_editor",
@@ -240,9 +257,53 @@ def test_host_client_live_editor_rpc_methods():
         "set_effect_bypass",
         {"target": "effect", "track": 2, "fx_index": 3, "bypass": True},
     )
+    assert calls[7] == (
+        "open_editor",
+        {
+            "target": "bus_effect",
+            "track": 0,
+            "fx_index": 2,
+            "state_path": "C:/state/bus.state",
+            "bus": "drums",
+        },
+    )
+    assert calls[8] == (
+        "apply_params",
+        {
+            "target": "bus_effect",
+            "track": 0,
+            "fx_index": 2,
+            "params": {"Mix": 0.5},
+            "bus": "drums",
+        },
+    )
+    assert calls[9] == (
+        "save_state",
+        {
+            "target": "bus_effect",
+            "track": 0,
+            "fx_index": 2,
+            "path": "C:/state/bus.state",
+            "bus": "drums",
+        },
+    )
+    assert calls[10] == (
+        "load_state",
+        {
+            "target": "bus_effect",
+            "track": 0,
+            "fx_index": 2,
+            "path": "C:/state/bus.state",
+            "bus": "drums",
+        },
+    )
+    assert calls[11] == (
+        "set_effect_bypass",
+        {"target": "bus_effect", "track": 0, "fx_index": 2, "bypass": False, "bus": "drums"},
+    )
 
 
-def test_manifest_track_master_effects_params_state_and_offline_notice(tmp_path):
+def test_manifest_track_master_effects_params_state_and_builtins(tmp_path):
     plugin = _plugin(tmp_path, "Inst.vst3")
     fx = _plugin(tmp_path, "Fx.vst3")
     state = tmp_path / "lead.state"
@@ -265,21 +326,130 @@ def test_manifest_track_master_effects_params_state_and_offline_notice(tmp_path)
     assert Path(tracks[0]["effects"][0]["state"]).is_file()
     assert transport._manifest_master_effects[0]["type"] == "vst3"
     assert transport._manifest_master_effects[0]["params"] == {"Drive": 0.2}
-    assert any("reverb" in x for x in transport._skipped_offline_effects)
-    assert any("brickwall" in x for x in transport._skipped_offline_effects)
+    assert tracks[0]["effects"][1] == {
+        "type": "builtin",
+        "kind": "reverb",
+        "name": "reverb",
+        "params": {"room_size": 0.5},
+        "bypass": False,
+    }
+    assert transport._manifest_master_effects[1] == {
+        "type": "builtin",
+        "kind": "brickwall",
+        "name": "brickwall",
+        "params": {"ceiling_db": -1.0},
+        "bypass": False,
+    }
 
     document = transport._manifest_document(
         tracks,
         transport._manifest_master_effects,
+        transport._manifest_buses,
     )
     assert isinstance(document, dict)
     assert document["tracks"] == tracks
+    assert document["buses"] == transport._manifest_buses
     assert document["master_effects"] == transport._manifest_master_effects
     # Historical no-master manifests remain arrays for old readers/tests.
     assert transport._manifest_document(tracks, []) == tracks
 
 
-def test_play_returns_skipped_offline_effect_notice(tmp_path, monkeypatch):
+def test_manifest_serializes_bus_mix_and_builtin_vst3_effects(tmp_path):
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    fx = _plugin(tmp_path, "Fx.vst3")
+    score = _score(plugin, fx, master=False)
+    score.tracks[0].bus = "drums"
+    score.buses = [
+        SimpleNamespace(
+            name="drums",
+            volume=0.6,
+            pan=0.25,
+            mute=True,
+            effects=[
+                Effect(type="reverb", params={"room_size": 0.4}),
+                Effect(type="vst3", params={"path": str(fx), "Mix": 0.3}),
+            ],
+        )
+    ]
+    transport = LiveTransport(EventBus())
+
+    tracks, selected = transport._manifest_for(_Project(score, tmp_path))
+    document = transport._manifest_document(
+        tracks,
+        transport._manifest_master_effects,
+        transport._manifest_buses,
+    )
+
+    assert selected == [0]
+    assert tracks[0]["bus"] == "drums"
+    assert transport._manifest_buses == [
+        {
+            "name": "drums",
+            "gain": 0.6,
+            "pan": 0.25,
+            "mute": True,
+            "effects": [
+                {
+                    "type": "builtin",
+                    "kind": "reverb",
+                    "name": "reverb",
+                    "params": {"room_size": 0.4},
+                    "bypass": False,
+                },
+                {
+                    "type": "vst3",
+                    "plugin": str(fx.resolve()),
+                    "params": {"Mix": 0.3},
+                    "bypass": False,
+                    "name": "Fx",
+                },
+            ],
+        }
+    ]
+    assert document["tracks"] == tracks
+    assert document["buses"] == transport._manifest_buses
+    assert document["master_effects"] == []
+
+
+def test_ensure_client_hot_updates_bus_builtin_and_vst3_effects(tmp_path, monkeypatch):
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    fx = _plugin(tmp_path, "Fx.vst3")
+    score = _score(plugin, fx, master=False)
+    score.tracks[0].bus = "drums"
+    score.buses = [
+        Bus(
+            name="drums",
+            effects=[
+                Effect(type="reverb", params={"room_size": 0.2}),
+                Effect(type="vst3", params={"path": str(fx), "Mix": 0.2}),
+            ],
+        )
+    ]
+    project = _Project(score, tmp_path)
+    fake = _FakeClient()
+    transport = LiveTransport(EventBus())
+    _bind_transport(transport, project, fake, tmp_path / "manifest.json")
+    monkeypatch.setattr(transport, "_validate_live_sources", lambda _project: None)
+    monkeypatch.setattr(transport, "_prune_assets", lambda _project, _tracks: 0)
+
+    def _unexpected_restart(**_kwargs):
+        raise AssertionError("bus effect edit restarted the sidecar")
+
+    monkeypatch.setattr(transport, "_shutdown_client", _unexpected_restart)
+    score.buses[0].effects[0].params["room_size"] = 0.8
+    score.buses[0].effects[0].enabled = False
+    score.buses[0].effects[1].params["Mix"] = 0.7
+    score.buses[0].effects[1].enabled = False
+
+    assert transport._ensure_client(project) is fake
+    assert fake.restarts == 0
+    assert ("bus_effect", {"room_size": 0.8}, 0, 0, "drums") in fake.params_calls
+    assert ("bus_effect", {"Mix": 0.7}, 0, 1, "drums") in fake.params_calls
+    assert ("bus_effect", 0, True, 0, "drums") in fake.bypass_calls
+    assert ("bus_effect", 1, True, 0, "drums") in fake.bypass_calls
+
+
+def test_play_does_not_report_builtin_effects_as_skipped(tmp_path, monkeypatch):
     plugin = _plugin(tmp_path, "Inst.vst3")
     score = _score(plugin, plugin, master=False)
     score.tracks[0].instrument.effects.insert(0, Effect(type="reverb", params={}))
@@ -296,8 +466,8 @@ def test_play_returns_skipped_offline_effect_notice(tmp_path, monkeypatch):
     transport.stop("p", release_now=True)
     transport._cancel_idle_shutdown()
 
-    assert result["skipped_offline_effects"]
-    assert any("reverb" in item for item in result["skipped_offline_effects"])
+    assert "skipped_offline_effects" not in result
+    assert fake.metronome_calls == [(False, 120.0, "4/4")]
 
 
 def test_ensure_client_hot_updates_params_bypass_and_state_without_restart(

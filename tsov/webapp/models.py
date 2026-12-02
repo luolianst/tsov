@@ -38,16 +38,16 @@ class RollbackIn(BaseModel):
     rev: str = "HEAD~1"
 
 
-class RenderIn(BaseModel):
-    out: str | None = None
-    rev: str | None = None   # 议题 ④：A/B 对比试听旧版（git show，不动 HEAD）
-
-
 class PlayIn(BaseModel):
     """宿主播放参数（M-V8 E1）：播放轴定位 + 循环区间。"""
 
     start: float | None = None          # 起始秒（播放轴定位）
     loop: list[float] | None = None     # [a, b] 秒——区间循环（阻塞直到 /play/stop）
+    metronome: bool | None = None
+
+
+class MetronomeIn(BaseModel):
+    enabled: bool
 
 
 class SeekIn(BaseModel):
