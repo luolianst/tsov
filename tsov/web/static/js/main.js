@@ -143,7 +143,7 @@ async function loadProjects(keep) {
 
 async function openProject(name) {
   if (!name) return;
-  /* 换工程必须先收掉上一工程的播放（live sidecar / 浏览器试听）——
+  /* 换工程必须先收掉上一工程的实时宿主播放——
      否则旧工程的音乐会在新工程界面下继续响（P86 保活后尤其明显），
      且播放轴/循环区间会带到新工程上（B 从 A 停下的位置起播的旧 bug）。 */
   if (store.project && store.project !== name) {
@@ -161,7 +161,7 @@ async function openProject(name) {
     try { localStorage.setItem('tsov.lastProject', name); } catch (e) { /* 隐私模式忽略 */ }
     connectEvents(name);
     chat.switchProject(name);
-    /* P86j：后台预热实时宿主（失败静默——不影响离线试听） */
+    /* P86j：后台预热实时宿主（失败静默）。 */
     api.prewarmLive(name).catch(() => {});
     /* 修正轮2：切工程 → 回到总谱视图（单轨态不带过去） */
     setViewMode('lanes');
@@ -481,10 +481,8 @@ function boot() {
   });
   playback.init({
     playBtn: $('btn-play'),
-    engineBtn: $('btn-engine'),
     followBtn: $('btn-follow'),
     stopBtn: $('btn-stop'),
-    renderBtn: $('btn-render'),
     loopBtn: $('btn-loop'),      // M-V8 E1：循环开关
     metroBtn: $('btn-metro'),    // M-V8 E1：节拍器开关
   });
@@ -565,16 +563,11 @@ function boot() {
   if ($('hero-decompose')) $('hero-decompose').addEventListener('click', () => importDecompose());
   if ($('hero-audio-check')) {
     $('hero-audio-check').addEventListener('click', async () => {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) { notifyWarn(t('浏览器 AudioContext 不可用，请检查输出设备或权限')); return; }
       try {
-        const ctx = new AC();
-        if (ctx.state === 'suspended' && ctx.resume) await ctx.resume();
-        if (ctx.close) await ctx.close();
         await api.meta();
-        notifyOk(t('音频与服务端连通正常'));
+        notifyOk(t('后端服务连通正常'));
       } catch (e) {
-        notifyWarn(t('音频自检') + ': ' + ((e && e.message) || e));
+        notifyWarn(t('后端服务连通检查失败：') + ((e && e.message) || e));
       }
     });
   }
@@ -856,7 +849,7 @@ function boot() {
     return true;
   }});
   reg({ id: 'toggle_keys', keys: '?', group: t('全局 / 对话'), label: t('打开 / 关闭快捷键速查'), ctx: 'global', run: () => toggleKeys() });
-  reg({ id: 'play_toggle', keys: 'Space', group: t('播放 / 定位'), label: t('播放 / 停止并回到本次起点'), ctx: 'project', run: () => playback.togglePlay() });
+  reg({ id: 'play_toggle', keys: 'Space', group: t('播放 / 定位'), label: t('播放 / 暂停（停在当前位置）'), ctx: 'project', run: () => playback.togglePlay() });
   reg({ id: 'rewind', keys: 'Home', group: t('播放 / 定位'), label: t('回到起点'), ctx: 'project', run: () => playback.rewind() });
   reg({ id: 'loop_toggle', keys: 'L', group: t('播放 / 定位'), label: t('循环开 / 关（先划区间）'), ctx: 'project', run: () => {
     if (!store.loop) { setError(t('先在标尺上右键拖动划循环区间')); return false; }
@@ -1215,7 +1208,7 @@ function boot() {
     setDiff(d);
   });
 
-  /* 版本对比（议题 ④；M-V7 D3 加收藏段）：左槽选版本 → 试听；base_rev 由 chat.js 读取 */
+  /* 版本对比（议题 ④；M-V7 D3 加收藏段）：左槽选对比版本；base_rev 由 chat.js 读取 */
   let cmpGen = 0;
   async function refreshCmpBase() {
     const gen = ++cmpGen;
@@ -1250,17 +1243,6 @@ function boot() {
   }
   bus.on('state', refreshCmpBase);
   bus.on('state_updated', refreshCmpBase);
-
-  $('btn-cmp-listen').addEventListener('click', () => {
-    if (!store.project) { setError(t('先打开一个工程')); return; }
-    const rev = $('cmp-base').value;
-    if (!rev) { setError(t('先选一个版本（列表或 HEAD）')); return; }
-    const a = new Audio();
-    a.src = api.wavUrlRev(store.project, rev) + '&v=' + Date.now();   // 审计修 M-V2.3：wavUrlRev 已带 ?rev=，缓存击穿参数用 &
-    a.play().then(() => {
-      showToast(t('▶ 试听旧版 ') + rev.slice(0, 8) + t('（缓存渲染，不动 HEAD）'));
-    }).catch((err) => setError(t('听旧版失败：') + err.message));
-  });
 
   /* 工具栏（修正轮2：择要保留顶栏；新建/导入/改名/刷新/收藏等在「☰ 文件」二级菜单） */
   $('project-select').addEventListener('change', (e) => openProject(e.target.value));

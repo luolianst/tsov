@@ -45,13 +45,11 @@
   </div>
 
   <div class="group transport">
-    <button id="btn-play" title="播放 / 停止回起点（Space）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#play"/></svg><span class="btn-txt" data-i18n>播放</span></button>
-    <button id="btn-engine" class="engine-badge live" title="点击切换播放引擎（实时 LIVE / 离线渲染）" data-i18n-title>LIVE ●</button>
-    <button id="btn-stop" title="停止（停在原地；Home 回零点）" aria-label="停止（停在原地；Home 回零点）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#square"/></svg></button>
+    <button id="btn-play" title="播放 / 暂停（Space）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#play"/></svg><span class="btn-txt" data-i18n>播放</span></button>
+    <button id="btn-stop" title="停止并回起点（双击回零；Home 回零）" aria-label="停止并回起点（双击回零；Home 回零）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#square"/></svg></button>
     <button id="btn-loop" title="循环播放（L）：在标尺上拖动划区间；双击区间清除" aria-label="循环播放（L）：在标尺上拖动划区间；双击区间清除" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#repeat"/></svg></button>
     <button id="btn-metro" title="节拍器（随播放走拍：强拍高音）" aria-label="节拍器（随播放走拍：强拍高音）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#timer"/></svg></button>
     <button id="btn-follow" class="follow-btn" title="播放头跟随模式（F：翻页 / 平滑 / 关）" data-i18n-title data-i18n>跟随：翻页</button>
-    <button id="btn-render" title="离线渲染试听 wav（导出见「☰ 文件 → 导出…」）" data-i18n-title data-i18n>渲染</button>
   </div>
 
   <div class="group metro-group">
@@ -279,9 +277,8 @@
         <button id="btn-clear-diff" title="清除三色 diff 叠层" data-i18n-title data-i18n>清除 diff</button>
       </div>
       <div class="hist-row">
-        <span class="mi-label" data-i18n>听旧版</span>
+        <span class="mi-label" data-i18n>对比版本</span>
         <select id="cmp-base" title="对比基准（旧版本，只读参考）" data-i18n-title></select>
-        <button id="btn-cmp-listen" title="试听左槽版本（缓存渲染，不动 HEAD）" aria-label="试听左槽版本（缓存渲染，不动 HEAD）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#play"/></svg></button>
         <span id="cmp-head" class="muted small"></span>
       </div>
       <div class="hist-row">
@@ -417,7 +414,7 @@
   <span id="status-summary" class="muted" data-i18n>未打开工程</span>
   <span id="status-diff"></span>
   <span id="status-error" class="error"></span>
-  <span id="meter" class="meter" title="试听电平（wav 通路）：L/R 峰值 + 峰值保持 + CLIP" data-i18n-title>
+  <span id="meter" class="meter" title="实时立体声电平（sidecar）：L/R 峰值 + 峰值保持 + CLIP" data-i18n-title>
     <span class="mt"><i id="mt-l"></i><b id="mt-lh"></b></span>
     <span class="mt"><i id="mt-r"></i><b id="mt-rh"></b></span>
     <span id="mt-clip" class="mclip" hidden>CLIP</span>

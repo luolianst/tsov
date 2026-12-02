@@ -86,8 +86,7 @@ export const api = {
     post('/api/projects/' + encodeURIComponent(name) + '/rollback', { rev: rev || 'HEAD~1' }),
   getLog: (name) => req('/api/projects/' + encodeURIComponent(name) + '/log'),
   getSummary: (name) => req('/api/projects/' + encodeURIComponent(name) + '/summary'),
-  render: (name, out) => post('/api/projects/' + encodeURIComponent(name) + '/render', { out: out || null }),
-  /* P62b：插件编辑器状态（前端轮询；关窗后自动重渲） */
+  /* P62b：插件编辑器状态（前端轮询；live 关窗后同步状态回工程） */
   editorStatus: (name) => req('/api/projects/' + encodeURIComponent(name) + '/instrument/editor-status'),
   /* S2.7 G1：编辑器关窗 state → sidecar 重载（未启动返回 not_started） */
   reloadLiveState: (name, plugin, statePath) => post('/api/projects/' + encodeURIComponent(name) + '/live/reload-state',
@@ -95,11 +94,19 @@ export const api = {
   /* W3：live 多窗口编辑器关窗 state → EditBatch 写回工程 + 免重启缓存失效 */
   syncEditorState: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/live/sync-editor-state', body || {}),
   play: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/play', body || {}),
+  setMetronome: (name, enabled) => post('/api/projects/' + encodeURIComponent(name) + '/metronome', { enabled: !!enabled }),
+  playPause: (name) => post('/api/projects/' + encodeURIComponent(name) + '/play/pause', {}),
   seek: (name, position) => post('/api/projects/' + encodeURIComponent(name) + '/seek', { position: Number(position) || 0 }),
   /* P86j：预热实时宿主（打开工程后后台跑，第一次点宿主播不用等冷启动） */
   prewarmLive: (name) => post('/api/projects/' + encodeURIComponent(name) + '/live/prewarm', {}),
   /* M-V8 E1：停止宿主播放（打断 sounddevice；试听/宿主共用停止按钮；release=true 时立刻释放独占设备） */
-  playStop: (name, opts) => post('/api/projects/' + encodeURIComponent(name) + '/play/stop' + (opts && opts.release ? '?release=1' : ''), {}),
+  playStop: (name, opts) => {
+    const qs = new URLSearchParams();
+    if (opts && opts.release) qs.set('release', '1');
+    if (opts && opts.seek != null) qs.set('seek', String(opts.seek));
+    const suffix = qs.toString() ? '?' + qs.toString() : '';
+    return post('/api/projects/' + encodeURIComponent(name) + '/play/stop' + suffix, {});
+  },
   chat: (project, message, baseRev, annotations, selection, userActions, refs) => post('/api/chat', { project, message, base_rev: baseRev || 'HEAD', annotations: annotations || null, selection: selection || null, user_actions: userActions || null, refs: refs || null }),
   chatStop: () => post('/api/chat/stop', {}),
   chatReset: (project) => post('/api/chat/reset', { project }),
@@ -139,8 +146,6 @@ export const api = {
   renameSession: (name, title) => post('/api/sessions/rename', { name, title }),
   deleteSession: (name) => post('/api/sessions/delete', { name }),
 
-  wavUrl: (name) => '/api/projects/' + encodeURIComponent(name) + '/wav',
-  wavUrlRev: (name, rev) => '/api/projects/' + encodeURIComponent(name) + '/wav?rev=' + encodeURIComponent(rev || 'HEAD'),
   eventsUrl: (name) => '/api/projects/' + encodeURIComponent(name) + '/events',
   /* M-V8 E2：音频素材（导入双来源 / 波形峰值 / 原文件 URL） */
   importAudioPath: (name, path, label) =>

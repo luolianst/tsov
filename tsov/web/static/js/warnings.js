@@ -1,5 +1,5 @@
-/* warnings.js —— P62a（10-14）：插件静音警告卡（渲染响应 / 导出拦截共用）。
-   段2（P62b）接线：「打开插件界面」按钮 → open_instrument_editor 命令 + 关窗自动重渲。 */
+/* warnings.js —— 插件静音警告卡（播放 / 导出拦截共用）。
+   编辑器入口统一走命令层；live 多窗口关窗时同步状态回工程。 */
 import { t } from './i18n.js';
 import { store, toast } from './state.js';
 import { api } from './api.js';
@@ -46,7 +46,7 @@ function render() {
   bOpen.id = 'warn-open';
   bOpen.textContent = t('打开插件界面');
   bOpen.disabled = !ws.some((w) => typeof w.track === 'number');
-  bOpen.title = t('打开该轨的插件界面（LIVE ● 模式下修改参数直接实时生效，无需关窗重渲）');
+  bOpen.title = t('打开该轨的插件界面（实时宿主中修改参数直接生效，无需重渲）');
   const bClose = document.createElement('button');
   bClose.id = 'warn-close';
   bClose.textContent = t('忽略');
@@ -85,7 +85,7 @@ async function syncClosedLiveWindow(w) {
       state_path: String(w.state_path),
     });
     toast(t('已保存插件状态（免重启同步）'));
-  } catch (e) { /* 静默：离线重渲可兜底 */ }
+  } catch (e) { /* 静默：状态同步失败不阻断关窗流程 */ }
   bus.dispatch('editor_closed', {
     mode: 'live',
     target,
@@ -124,7 +124,7 @@ async function openEditorCommand(label, ops, liveHint) {
         return;
       }
     } catch (e) { /* 查状态异常仍保留监视 */ }
-    toast(t('插件界面已打开 —— 完成界面内操作（如点 START / 解锁）后关闭窗口：自动重渲后即可试听最新声音'));
+    toast(t('插件界面已打开 —— 完成界面内操作后关闭窗口，实时状态会同步回工程'));
     return;
   }
   let open = false;
@@ -177,9 +177,6 @@ function stopEditorWatch() {
   seenLiveWindows.clear();
 }
 
-/* P62b-6（Ⓐ）：编辑器监视是否活跃（playback.js 播放提示用）。 */
-export function isEditorWatchActive() { return watchTimer !== 0; }
-
 function startEditorWatch(isSettled) {
   if (watchTimer) return;
   const t0 = Date.now();
@@ -221,9 +218,9 @@ function startEditorWatch(isSettled) {
         const payload = { mode: 'worker', plugin: r.plugin || null, state_path: r.state_path || null };
         /* S2.7 G1：P62b 关窗已保存 state；若 live sidecar 在跑，重启并加载同一 state。 */
         if (payload.plugin && payload.state_path && store.project) {
-          try { await api.reloadLiveState(store.project, payload.plugin, payload.state_path); } catch (e) { /* 静默：旧路径仍可重渲 */ }
+          try { await api.reloadLiveState(store.project, payload.plugin, payload.state_path); } catch (e) { /* 静默：live 未运行时无需重载 */ }
         }
-        bus.dispatch('editor_closed', payload);   /* playback.js 监听 → 自动重渲 */
+        bus.dispatch('editor_closed', payload);
       }
     } catch (e) { /* 静默重试（服务重启等瞬时） */ }
   }, 1500);

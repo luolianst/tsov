@@ -32,7 +32,7 @@ export const store = {
   partSel: null,               /* S3.3：选中 Part {ti,id}（CDP 观察用） */
   diff: null,                  // docs/05 §五 diff schema；null = 无叠层
   playhead: 0,
-  playing: null,               // null | 'wav' | 'host'
+  playing: null,               // null | 'host'
   agentBusy: false,
   error: '',
   toast: '',
@@ -57,7 +57,6 @@ export const store = {
   selectedTracks: new Set([0]),
   followMode: (typeof localStorage !== 'undefined' ? (localStorage.getItem('tsov.follow') || 'page') : 'page'),
   followPaused: false,
-  playEngine: (typeof localStorage !== 'undefined' ? (localStorage.getItem('tsov.playEngine') || 'live') : 'live'),
   laneHeightMode: _savedStr('tsov.laneHMode', 'M'),
   rowHeightPx: Math.max(28, Math.min(96, Number(_savedStr('tsov.rowH', '46')) || 46)),
   wheelMode: _savedStr('tsov.wheelMode', 'daw'),
@@ -89,7 +88,7 @@ export const store = {
   /* M-V8 E5 段2：自动化道（单轨视图底部子道）与电平表 */
   autoLane: { open: false, param: 'volume' },   // param: 任意道 key（volume | pan | bend | …；目标恒为单轨视图当前轨）
   velocityLanes: new Set(),    // v0.2 批C 后段（挂道族）：开着力度道的轨（bars 伪道；零存储派生视图）
-  meter: { l: 0, r: 0, hold_l: 0, hold_r: 0, clip: false },   // 试听通路实时电平（CDP 断言口）
+  meter: { l: 0, r: 0, hold_l: 0, hold_r: 0, clip: false },   // sidecar 实时立体声电平（CDP 断言口）
 
   /* v0.2 批C 前段（R1/R2 地基件）：参数注册表快照（/api/meta.params；null = 未到 → 回退内置） */
   metaParams: null,
@@ -263,18 +262,6 @@ export function resumeFollow() {
     store.followPaused = false;
     bus.dispatch('viewmode');
   }
-}
-
-export function setPlayEngine(e) {
-  const val = (e === 'wav' || e === 'live') ? e : 'live';
-  store.playEngine = val;
-  try { localStorage.setItem('tsov.playEngine', val); } catch (err) { /* ignore */ }
-  bus.dispatch('playing');
-  return val;
-}
-
-export function togglePlayEngine() {
-  return setPlayEngine(store.playEngine === 'live' ? 'wav' : 'live');
 }
 
 export function setRowHeightPx(px) {
@@ -1019,7 +1006,6 @@ export function snapshot() {
     error: store.error,
     followMode: store.followMode,
     followPaused: store.followPaused,
-    playEngine: store.playEngine,
     rowHeight: store.rowHeightPx,
     laneHeightMode: store.laneHeightMode,
     wheelMode: store.wheelMode,

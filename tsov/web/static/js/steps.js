@@ -423,15 +423,6 @@ async function refreshHistoryList() {
     info.appendChild(el('div', 'hist-title', r.label));
     info.appendChild(el('div', 'hist-meta', r.meta));
     row.appendChild(info);
-    if (r.rev) {
-      const listen = el('button', 'ac-btn', t('试听'));
-      listen.onclick = () => {
-        const a = new Audio();
-        a.src = api.wavUrlRev(store.project, r.rev) + '&v=' + Date.now();
-        a.play().catch((err) => setError(t('听旧版失败：') + err.message));
-      };
-      row.appendChild(listen);
-    }
     const rst = el('button', 'ac-btn', t('恢复'));
     rst.onclick = async () => {
       try {
