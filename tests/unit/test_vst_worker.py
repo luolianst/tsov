@@ -146,3 +146,13 @@ def test_singleton_and_env_toggle(monkeypatch):
     assert vst_worker.get_worker() is None
     monkeypatch.delenv("TSOV_VST_INPROC")
     assert vst_worker.get_worker() is w1
+
+
+def test_finish_audio_ignores_silent_aux_channels():
+    """多总线插件（如 Kontakt 8 的 64 通道）只折合主立体声对 [:2]，不被空总线 32× 稀释。"""
+    buf = np.zeros((64, 100), dtype=np.float32)
+    buf[0, :] = 0.5
+    buf[1, :] = 0.5
+    out = vst_worker.finish_audio(buf, 100, latency=0)
+    assert out.shape == (100,)
+    assert abs(float(out.max()) - 0.5) < 1e-6

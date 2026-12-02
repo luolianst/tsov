@@ -18,7 +18,12 @@ def test_mtron_v3_map_valid_and_warmup_lookup():
     doc = json.loads(map_file.read_text(encoding="utf-8"))
     assert plugin_maps.validate_map(doc) == []
     assert plugin_maps.warmup_seconds_for(r"C:\Program Files\Common Files\VST3\M-Tron Select 2.vst3") == 0.3
+    assert plugin_maps.warmup_seconds_for(r"C:\Program Files\Common Files\VST3\Kontakt 8.vst3") == 2.0
     assert plugin_maps.warmup_seconds_for(r"C:\Program Files\Common Files\VST3\Vital.vst3") == 0.0
+
+    kontakt_map = Path(__file__).resolve().parents[2] / "presets" / "v3-maps" / "kontakt-8.json"
+    assert kontakt_map.is_file()
+    assert plugin_maps.validate_map(json.loads(kontakt_map.read_text(encoding="utf-8"))) == []
 
 
 def test_streaming_warmup_eliminates_first_pass_attenuation_and_is_deterministic(tmp_path, monkeypatch):

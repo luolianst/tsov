@@ -205,6 +205,8 @@ private:
     std::atomic<float> masterPeakValue { 0.0f };
 
     bool running = false;
+    double preparedSampleRate = 0.0;
+    int preparedBlockSize = 0;
     std::vector<std::unique_ptr<Track>> tracks;
     std::vector<std::unique_ptr<EffectSlot>> masterEffects;
     juce::AudioBuffer<float> masterFxScratch;

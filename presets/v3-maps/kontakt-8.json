@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "plugin": "Kontakt 8",
+  "slug": "kontakt-8",
+  "param_count": 0,
+  "params": [],
+  "meta": {
+    "streaming": true,
+    "warmup_sec": 2.0,
+    "notes": "Native Instruments Kontakt 8 (Stratus FREE 等 DFD 流式采样库)：加载状态后执行 2.0s 空热身，避免离线渲染首遍 DFD 未就绪导致电平过低（-60 dBFS）"
+  }
+}

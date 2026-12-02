@@ -818,18 +818,23 @@ class LiveTransport:
         self._idle_timer = timer
         timer.start()
 
+    @staticmethod
+    def _has_open_editor(client: HostClient) -> bool:
+        editor_status_fn = getattr(client, "editor_status", None)
+        if not callable(editor_status_fn):
+            return False
+        try:
+            ed = editor_status_fn() or {}
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(ed.get("open")) or bool(ed.get("windows"))
+
     def _idle_shutdown(self, client: HostClient, gen: int) -> None:
         with self._lock:
             if self._client is client and self._play_gen == gen:
-                editor_status_fn = getattr(client, "editor_status", None)
-                if callable(editor_status_fn):
-                    try:
-                        ed = editor_status_fn() or {}
-                    except Exception:  # noqa: BLE001
-                        ed = {}
-                    if bool(ed.get("open")) or bool(ed.get("windows")):
-                        self._schedule_idle_shutdown(client, gen)
-                        return
+                if self._has_open_editor(client):
+                    self._schedule_idle_shutdown(client, gen)
+                    return
                 self._shutdown_client(send_stop=False)
 
     # ---------------- device lifecycle（S6 perf：停播释放设备、保活 sidecar） ----------------
@@ -871,6 +876,8 @@ class LiveTransport:
         with self._lock:
             self._release_timer = None
             if self._client is None or not self._stop.is_set():
+                return
+            if self._has_open_editor(self._client):
                 return
             self._release_device()
 
@@ -979,7 +986,8 @@ class LiveTransport:
                 if self._release_timer is not None:
                     self._release_timer.cancel()
                     self._release_timer = None
-                self._release_device()
+                if not self._has_open_editor(client):
+                    self._release_device()
                 if self._client is client:
                     self._schedule_idle_shutdown(client, self._play_gen)
                 print(f"[live] prewarm {project.name}: {(time.perf_counter() - t0) * 1000:.0f}ms", flush=True)
@@ -1338,14 +1346,7 @@ class LiveTransport:
             )
             epoch = note_editor_saved(plugin, str(source.resolve()))
             if self._stop.is_set() and hasattr(client, "transport"):
-                editor_status_fn = getattr(client, "editor_status", None)
-                ed = {}
-                if callable(editor_status_fn):
-                    try:
-                        ed = editor_status_fn() or {}
-                    except Exception:  # noqa: BLE001
-                        ed = {}
-                if not (bool(ed.get("open")) or bool(ed.get("windows"))):
+                if not self._has_open_editor(client):
                     self._schedule_release()
                     self._schedule_idle_shutdown(client, self._play_gen)
             pid = getattr(getattr(client, "proc", None), "pid", None)

@@ -90,8 +90,8 @@ def finish_audio(audio, n_frames: int, latency: int = 0) -> np.ndarray:
     a = np.asarray(audio, dtype=np.float32)
     if latency and a.ndim == 2 and a.shape[1] > latency:
         a = a[:, latency:]           # 插件上报延迟 L：丢掉前 L 样本对齐
-    if a.ndim == 2:                  # (channels, frames) → mono
-        a = a.mean(axis=0)
+    if a.ndim == 2:                  # (channels, frames) → mono（只折叠主立体声对 [:2]，避免 Kontakt 64ch 空总线把电平除衰 32×）
+        a = a[:2].mean(axis=0)
     if a.shape[0] < n_frames:
         a = np.pad(a, (0, n_frames - a.shape[0]))
     return a[:n_frames]

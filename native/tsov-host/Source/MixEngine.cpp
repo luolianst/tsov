@@ -312,6 +312,8 @@ int MixEngine::addTrack(std::unique_ptr<juce::AudioPluginInstance> instance,
             buildTestPattern(*track, sampleRateNow);
     }
 
+    preparedSampleRate = 0.0;
+    preparedBlockSize = 0;
     tracks.push_back(std::move(track));
     return (int) tracks.size() - 1;
 }
@@ -347,6 +349,8 @@ int MixEngine::addSf2Track(std::unique_ptr<SF2Synth> synth,
             buildTestPattern(*track, sampleRateNow);
     }
 
+    preparedSampleRate = 0.0;
+    preparedBlockSize = 0;
     tracks.push_back(std::move(track));
     return (int) tracks.size() - 1;
 }
@@ -365,6 +369,8 @@ int MixEngine::addAudioTrack(std::unique_ptr<juce::AudioBuffer<float>> audio,
     track->gain = gain;
     track->pan = juce::jlimit(-1.0f, 1.0f, pan);
     track->buffer.setSize(2, 512);
+    preparedSampleRate = 0.0;
+    preparedBlockSize = 0;
     tracks.push_back(std::move(track));
     return (int) tracks.size() - 1;
 }
@@ -377,6 +383,8 @@ void MixEngine::clearTracks()
         tracks.clear();
         masterEffects.clear();
         masterFxScratch.setSize(0, 0);
+        preparedSampleRate = 0.0;
+        preparedBlockSize = 0;
     }
 }
 
@@ -669,6 +677,8 @@ void MixEngine::prepareTracks(double sampleRate, int blockSize)
             effect->plugin->prepareToPlay(sampleRate, blockSize);
         effect->emptyMidi.clear();
     }
+    preparedSampleRate = sampleRate;
+    preparedBlockSize = blockSize;
 }
 
 void MixEngine::play()
@@ -807,9 +817,15 @@ void MixEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
 {
     if (device == nullptr)
         return;
-    actualSampleRate = device->getCurrentSampleRate();
-    actualBlockSize = device->getCurrentBufferSizeSamples();
-    prepareTracks(actualSampleRate.load(), actualBlockSize.load());
+    const auto rate = device->getCurrentSampleRate();
+    const auto block = device->getCurrentBufferSizeSamples();
+    actualSampleRate = rate;
+    actualBlockSize = block;
+    // Reuse already-prepared plugins/SF2 banks on acquire_device so opening
+    // plugin windows or toggling transport does not re-init Kontakt on the UI thread.
+    if (std::abs(rate - preparedSampleRate) <= 0.5 && block == preparedBlockSize)
+        return;
+    prepareTracks(rate, block);
 
     // Plugins often allocate/reset DSP state on their first processBlock. Do one
     // silent block now, before the transport starts, so the first audible block

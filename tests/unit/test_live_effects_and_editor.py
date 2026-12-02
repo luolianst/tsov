@@ -752,3 +752,32 @@ def test_open_editor_acquires_device_and_sync_schedules_release(tmp_path, monkey
 
     time.sleep(0.15)
     assert "release_device" in fake.actions
+
+
+def test_release_if_idle_skips_while_editor_window_open(tmp_path, monkeypatch):
+    import time
+    from tsov.webapp.live_transport import LiveTransport
+    from tsov.webapp.state import EventBus
+
+    monkeypatch.setenv("TSOV_LIVE_RELEASE_DELAY", "0.05")
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    project = _Project(_score(plugin, None, master=False), tmp_path)
+
+    class _SpyClient(_FakeClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.actions: list[str] = []
+
+        def transport(self, action, **params):
+            self.actions.append(str(action))
+            return {"ok": True}
+
+    fake = _SpyClient()
+    fake.editor_status_result = {"open": True, "windows": [{"target": "track"}]}
+    transport = LiveTransport(EventBus())
+    _bind_transport(transport, project, fake, tmp_path / "manifest.json")
+
+    transport.stop(project.name, release_now=False)
+    transport._cancel_idle_shutdown()
+    time.sleep(0.15)
+    assert "release_device" not in fake.actions
