@@ -37,6 +37,97 @@ std::unique_ptr<juce::AudioPluginInstance> loadFirstClass(juce::AudioPluginForma
 
     return formats.createPluginInstance(*descriptions[0], sampleRate, blockSize, error);
 }
+
+bool configureStereoEffect(juce::AudioPluginInstance& instance, juce::String& error)
+{
+    instance.enableAllBuses();
+    auto layout = instance.getBusesLayout();
+
+    if (layout.inputBuses.isEmpty() || layout.outputBuses.isEmpty())
+    {
+        error = "effect has no main input/output bus";
+        return false;
+    }
+
+    auto stereoLayout = layout;
+    stereoLayout.inputBuses.set(0, juce::AudioChannelSet::stereo());
+    stereoLayout.outputBuses.set(0, juce::AudioChannelSet::stereo());
+    for (int i = 1; i < stereoLayout.inputBuses.size(); ++i)
+        stereoLayout.inputBuses.set(i, juce::AudioChannelSet::disabled());
+    for (int i = 1; i < stereoLayout.outputBuses.size(); ++i)
+        stereoLayout.outputBuses.set(i, juce::AudioChannelSet::disabled());
+
+    if (! instance.setBusesLayout(stereoLayout))
+    {
+        // Some VST3s refuse a whole-layout assignment but accept the individual
+        // main-bus changes. Enable all buses first so an initially disabled main
+        // bus is not left silently bypassed.
+        instance.enableAllBuses();
+        instance.disableNonMainBuses();
+        instance.setChannelLayoutOfBus(true, 0, juce::AudioChannelSet::stereo());
+        instance.setChannelLayoutOfBus(false, 0, juce::AudioChannelSet::stereo());
+    }
+
+    const auto inputs = instance.getTotalNumInputChannels();
+    const auto outputs = instance.getTotalNumOutputChannels();
+    if (inputs != 2 || outputs != 2)
+    {
+        error = "effect does not support stereo 2-in/2-out (reported "
+              + juce::String(inputs) + "-in/" + juce::String(outputs) + "-out)";
+        return false;
+    }
+
+    return true;
+}
+
+juce::AudioProcessorParameter* findParameter(juce::AudioPluginInstance& instance,
+                                             const juce::String& rawKey)
+{
+    const auto key = rawKey.trim();
+    auto& parameters = instance.getParameters();
+
+    if (key.isNotEmpty() && key.containsOnly("0123456789"))
+    {
+        const auto index = key.getIntValue();
+        if (index >= 0 && index < parameters.size())
+            return parameters[index];
+    }
+
+    for (auto* parameter : parameters)
+    {
+        if (parameter == nullptr)
+            continue;
+
+        if (auto* withId = dynamic_cast<juce::AudioProcessorParameterWithID*>(parameter))
+            if (withId->paramID == key)
+                return parameter;
+
+        if (parameter->getName(256) == key)
+            return parameter;
+    }
+
+    for (auto* parameter : parameters)
+        if (parameter != nullptr && parameter->getName(256).trim().equalsIgnoreCase(key))
+            return parameter;
+
+    return nullptr;
+}
+
+struct ScopedPluginSuspension
+{
+    explicit ScopedPluginSuspension(juce::AudioProcessor& processorToSuspend)
+        : processor(processorToSuspend)
+    {
+        processor.suspendProcessing(true);
+    }
+
+    ~ScopedPluginSuspension()
+    {
+        processor.suspendProcessing(false);
+    }
+
+    juce::AudioProcessor& processor;
+};
 } // namespace
 
 juce::StringArray PluginHost::defaultSearchPaths()
@@ -148,6 +239,62 @@ std::unique_ptr<juce::AudioPluginInstance> PluginHost::create(const juce::String
     return loadFirstClass(formats, path, sampleRate, blockSize, error);
 }
 
+std::unique_ptr<juce::AudioPluginInstance> PluginHost::createEffect(const juce::String& path,
+                                                                   double sampleRate,
+                                                                   int blockSize,
+                                                                   juce::String& error)
+{
+    auto instance = create(path, sampleRate, blockSize, error);
+    if (instance == nullptr)
+        return {};
+
+    if (! configureStereoEffect(*instance, error))
+        return {};
+
+    return instance;
+}
+
+bool PluginHost::applyParams(juce::AudioPluginInstance& instance,
+                             const juce::var& paramsObj,
+                             juce::String& error)
+{
+    auto* object = paramsObj.getDynamicObject();
+    if (object == nullptr)
+    {
+        error = "params must be a JSON object";
+        return false;
+    }
+
+    std::vector<std::pair<juce::AudioProcessorParameter*, float>> updates;
+    updates.reserve(object->getProperties().size());
+
+    for (const auto& property : object->getProperties())
+    {
+        const auto key = property.name.toString();
+        const auto& value = property.value;
+        if (! value.isInt() && ! value.isInt64() && ! value.isDouble())
+        {
+            error = "parameter '" + key + "' must be numeric";
+            return false;
+        }
+
+        auto* parameter = findParameter(instance, key);
+        if (parameter == nullptr)
+        {
+            error = "unknown parameter: " + key;
+            return false;
+        }
+
+        const auto normalised = juce::jlimit(0.0f, 1.0f, (float) (double) value);
+        updates.emplace_back(parameter, normalised);
+    }
+
+    for (const auto& update : updates)
+        update.first->setValueNotifyingHost(update.second);
+
+    return true;
+}
+
 bool PluginHost::loadState(juce::AudioPluginInstance& instance,
                            const juce::File& file,
                            juce::String& error)
@@ -165,6 +312,7 @@ bool PluginHost::loadState(juce::AudioPluginInstance& instance,
         return false;
     }
 
+    const ScopedPluginSuspension suspension(instance);
     instance.setStateInformation(data.getData(), (int) data.getSize());
     return true;
 }

@@ -42,6 +42,15 @@ struct MixTimedEvent
 class MixEngine final : public juce::AudioIODeviceCallback
 {
 public:
+    struct EffectSlot
+    {
+        juce::String name;
+        juce::String pluginPath;
+        std::unique_ptr<juce::AudioPluginInstance> plugin;
+        std::atomic<bool> bypass { false };
+        juce::MidiBuffer emptyMidi;
+    };
+
     struct Config
     {
         juce::String deviceSubstring;
@@ -88,6 +97,25 @@ public:
     void setTrackPan(int index, float pan);
     void setTrackMute(int index, bool mute);
     void setNotes(int index, std::vector<MixNote> notes);
+
+    bool addTrackEffect(int trackIndex,
+                        std::unique_ptr<juce::AudioPluginInstance> plugin,
+                        const juce::String& name,
+                        const juce::String& pluginPath,
+                        bool bypass = false);
+    bool addMasterEffect(std::unique_ptr<juce::AudioPluginInstance> plugin,
+                         const juce::String& name,
+                         const juce::String& pluginPath,
+                         bool bypass = false);
+    bool setEffectBypass(const juce::String& target,
+                         int trackIndex,
+                         int fxIndex,
+                         bool bypass);
+    juce::AudioPluginInstance* findPlugin(const juce::String& target,
+                                          int trackIndex,
+                                          int fxIndex,
+                                          juce::String* outName = nullptr,
+                                          juce::String* outPath = nullptr) const;
 
     void play();
     void resume();
@@ -139,10 +167,12 @@ private:
         std::unique_ptr<SF2Synth> sf2;
         std::unique_ptr<juce::AudioBuffer<float>> audio;
         juce::AudioBuffer<float> buffer;
+        juce::AudioBuffer<float> effectsScratch;
         juce::MidiBuffer midi;
         std::vector<MixTimedEvent> events;
         size_t eventCursor = 0;
         std::vector<MixNote> notes;
+        std::vector<std::unique_ptr<EffectSlot>> effects;
         std::atomic<float> peak { 0.0f };
         std::atomic<float> gain { 1.0f };
         std::atomic<float> pan { 0.0f };
@@ -157,6 +187,8 @@ private:
     void buildTestPattern(Track& track, double sampleRate);
     void renderBlock(juce::AudioBuffer<float>& buffer, int numSamples);
     void resetEventCursorsTo(int64_t sample);
+    static void processEffects(const std::vector<std::unique_ptr<EffectSlot>>& effects,
+                               juce::AudioBuffer<float>& buffer);
 
     juce::AudioDeviceManager deviceManager;
     Config cfg;
@@ -174,6 +206,9 @@ private:
 
     bool running = false;
     std::vector<std::unique_ptr<Track>> tracks;
+    std::vector<std::unique_ptr<EffectSlot>> masterEffects;
+    juce::AudioBuffer<float> masterFxScratch;
+    mutable juce::CriticalSection effectsLock;
 
     juce::TimeSliceThread recordThread { "tsov-record" };
     std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> recordWriter;

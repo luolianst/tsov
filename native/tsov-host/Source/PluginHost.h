@@ -37,6 +37,17 @@ public:
                                                              int blockSize,
                                                              juce::String& error);
 
+    // Creates an effect and configures its main buses as stereo in/out.
+    static std::unique_ptr<juce::AudioPluginInstance> createEffect(const juce::String& path,
+                                                                   double sampleRate,
+                                                                   int blockSize,
+                                                                   juce::String& error);
+
+    // Applies a JSON-style {key: normalisedValue} object to a plugin instance.
+    static bool applyParams(juce::AudioPluginInstance& instance,
+                            const juce::var& paramsObj,
+                            juce::String& error);
+
     // VST3 state blob persistence (plugin preset/kit/multi lives here).
     static bool loadState(juce::AudioPluginInstance& instance,
                           const juce::File& file,

@@ -270,11 +270,18 @@ void MixEngine::close()
 
 void MixEngine::releaseTracks()
 {
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
     for (auto& track : tracks)
     {
         if (track->plugin != nullptr)
             track->plugin->releaseResources();
+        for (auto& effect : track->effects)
+            if (effect->plugin != nullptr)
+                effect->plugin->releaseResources();
     }
+    for (auto& effect : masterEffects)
+        if (effect->plugin != nullptr)
+            effect->plugin->releaseResources();
 }
 
 int MixEngine::addTrack(std::unique_ptr<juce::AudioPluginInstance> instance,
@@ -365,7 +372,12 @@ int MixEngine::addAudioTrack(std::unique_ptr<juce::AudioBuffer<float>> audio,
 void MixEngine::clearTracks()
 {
     releaseTracks();
-    tracks.clear();
+    {
+        const juce::CriticalSection::ScopedLockType lock(effectsLock);
+        tracks.clear();
+        masterEffects.clear();
+        masterFxScratch.setSize(0, 0);
+    }
 }
 
 MixTrackInfo MixEngine::trackInfo(int index) const
@@ -438,6 +450,7 @@ void MixEngine::setNotes(int index, std::vector<MixNote> notes)
             return a.sample < b.sample;
         return a.message.isNoteOff() && !b.message.isNoteOff();
     });
+    track.midi.ensureSize(track.events.size() * 64 + 256);
 
     // Live edits only affect future triggers (N1): skip events already behind
     // the current playhead instead of replaying the whole track.
@@ -449,6 +462,140 @@ void MixEngine::setNotes(int index, std::vector<MixNote> notes)
                          {
                              return event.sample < value;
                          }));
+}
+
+bool MixEngine::addTrackEffect(int trackIndex,
+                               std::unique_ptr<juce::AudioPluginInstance> plugin,
+                               const juce::String& name,
+                               const juce::String& pluginPath,
+                               bool bypass)
+{
+    if (plugin == nullptr)
+        return false;
+
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    if (trackIndex < 0 || trackIndex >= (int) tracks.size())
+        return false;
+
+    const auto sampleRateNow = actualSampleRate.load();
+    const auto blockSizeNow = actualBlockSize.load();
+    if (sampleRateNow > 0.0 && blockSizeNow > 0)
+    {
+        plugin->prepareToPlay(sampleRateNow, blockSizeNow);
+        tracks[(size_t) trackIndex]->effectsScratch.setSize(2, blockSizeNow);
+    }
+
+    auto slot = std::make_unique<EffectSlot>();
+    slot->name = name.isEmpty() ? plugin->getName() : name;
+    slot->pluginPath = pluginPath;
+    slot->plugin = std::move(plugin);
+    slot->bypass = bypass;
+    tracks[(size_t) trackIndex]->effects.push_back(std::move(slot));
+    return true;
+}
+
+bool MixEngine::addMasterEffect(std::unique_ptr<juce::AudioPluginInstance> plugin,
+                                const juce::String& name,
+                                const juce::String& pluginPath,
+                                bool bypass)
+{
+    if (plugin == nullptr)
+        return false;
+
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    const auto sampleRateNow = actualSampleRate.load();
+    const auto blockSizeNow = actualBlockSize.load();
+    if (sampleRateNow > 0.0 && blockSizeNow > 0)
+    {
+        plugin->prepareToPlay(sampleRateNow, blockSizeNow);
+        masterFxScratch.setSize(2, blockSizeNow);
+    }
+
+    auto slot = std::make_unique<EffectSlot>();
+    slot->name = name.isEmpty() ? plugin->getName() : name;
+    slot->pluginPath = pluginPath;
+    slot->plugin = std::move(plugin);
+    slot->bypass = bypass;
+    masterEffects.push_back(std::move(slot));
+    return true;
+}
+
+bool MixEngine::setEffectBypass(const juce::String& target,
+                                int trackIndex,
+                                int fxIndex,
+                                bool bypass)
+{
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    if (target == "effect")
+    {
+        if (trackIndex < 0 || trackIndex >= (int) tracks.size())
+            return false;
+        auto& effects = tracks[(size_t) trackIndex]->effects;
+        if (fxIndex < 0 || fxIndex >= (int) effects.size())
+            return false;
+        effects[(size_t) fxIndex]->bypass = bypass;
+        return true;
+    }
+
+    if (target == "master_effect")
+    {
+        if (fxIndex < 0 || fxIndex >= (int) masterEffects.size())
+            return false;
+        masterEffects[(size_t) fxIndex]->bypass = bypass;
+        return true;
+    }
+
+    return false;
+}
+
+juce::AudioPluginInstance* MixEngine::findPlugin(const juce::String& target,
+                                                 int trackIndex,
+                                                 int fxIndex,
+                                                 juce::String* outName,
+                                                 juce::String* outPath) const
+{
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+
+    if (target == "track")
+    {
+        if (trackIndex < 0 || trackIndex >= (int) tracks.size())
+            return nullptr;
+        auto& track = *tracks[(size_t) trackIndex];
+        if (outName != nullptr)
+            *outName = track.name;
+        if (outPath != nullptr && track.plugin != nullptr)
+            *outPath = track.plugin->getPluginDescription().fileOrIdentifier;
+        return track.plugin.get();
+    }
+
+    if (target == "effect")
+    {
+        if (trackIndex < 0 || trackIndex >= (int) tracks.size())
+            return nullptr;
+        auto& effects = tracks[(size_t) trackIndex]->effects;
+        if (fxIndex < 0 || fxIndex >= (int) effects.size())
+            return nullptr;
+        auto& effect = *effects[(size_t) fxIndex];
+        if (outName != nullptr)
+            *outName = effect.name;
+        if (outPath != nullptr)
+            *outPath = effect.pluginPath;
+        return effect.plugin.get();
+    }
+
+    if (target == "master_effect")
+    {
+        if (fxIndex < 0 || fxIndex >= (int) masterEffects.size())
+            return nullptr;
+        auto& effect = *masterEffects[(size_t) fxIndex];
+        if (outName != nullptr)
+            *outName = effect.name;
+        if (outPath != nullptr)
+            *outPath = effect.pluginPath;
+        return effect.plugin.get();
+    }
+
+    return nullptr;
 }
 
 void MixEngine::buildTestPattern(Track& track, double sampleRate)
@@ -475,10 +622,12 @@ void MixEngine::buildTestPattern(Track& track, double sampleRate)
             return a.sample < b.sample;
         return a.message.isNoteOff() && !b.message.isNoteOff();
     });
+    track.midi.ensureSize(track.events.size() * 64 + 256);
 }
 
 void MixEngine::prepareTracks(double sampleRate, int blockSize)
 {
+    const juce::CriticalSection::ScopedLockType lock(effectsLock);
     for (auto& track : tracks)
     {
         if (track->audio != nullptr)
@@ -497,11 +646,28 @@ void MixEngine::prepareTracks(double sampleRate, int blockSize)
             track->plugin->prepareToPlay(sampleRate, blockSize);
             track->buffer.setSize(juce::jmax(2, track->plugin->getTotalNumOutputChannels()), blockSize);
         }
+        track->effectsScratch.setSize(2, blockSize);
+        for (auto& effect : track->effects)
+        {
+            if (effect->plugin != nullptr)
+                effect->plugin->prepareToPlay(sampleRate, blockSize);
+            effect->emptyMidi.clear();
+        }
         track->buffer.clear();
+        track->effectsScratch.clear();
         track->peak = 0.0f;
         track->eventCursor = 0;
         if (track->testPattern)
             buildTestPattern(*track, sampleRate);
+    }
+
+    masterFxScratch.setSize(2, blockSize);
+    masterFxScratch.clear();
+    for (auto& effect : masterEffects)
+    {
+        if (effect->plugin != nullptr)
+            effect->plugin->prepareToPlay(sampleRate, blockSize);
+        effect->emptyMidi.clear();
     }
 }
 
@@ -722,6 +888,9 @@ void MixEngine::audioDeviceIOCallbackWithContext(const float* const* inputChanne
         int chunk = numSamples - rendered;
         if (playing.load() && loopFinish > loopBegin && playhead.load() < loopFinish)
             chunk = (int) juce::jmin<int64_t>((int64_t) chunk, loopFinish - playhead.load());
+        const auto preparedBlock = actualBlockSize.load();
+        if (preparedBlock > 0)
+            chunk = juce::jmin(chunk, preparedBlock);
 
         if (chunk <= 0)
             break;
@@ -751,9 +920,26 @@ void MixEngine::audioDeviceIOCallbackWithContext(const float* const* inputChanne
     callbacks += 1;
 }
 
+void MixEngine::processEffects(const std::vector<std::unique_ptr<EffectSlot>>& effects,
+                               juce::AudioBuffer<float>& buffer)
+{
+    for (const auto& effect : effects)
+    {
+        if (effect == nullptr || effect->plugin == nullptr || effect->bypass.load())
+            continue;
+        if (effect->plugin->isSuspended())
+            continue;
+
+        effect->emptyMidi.clear();
+        effect->plugin->processBlock(buffer, effect->emptyMidi);
+    }
+}
+
 void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
 {
     buffer.clear();
+    const juce::CriticalSection::ScopedTryLockType effectsGuard(effectsLock);
+    const auto effectsSafe = effectsGuard.isLocked();
 
     if (playing.load() && !tracks.empty())
     {
@@ -769,11 +955,8 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
             if (! eventLock.isLocked())
                 continue;
 
-            const auto sourceChannelsWanted = track->plugin != nullptr
-                ? juce::jmax(2, track->plugin->getTotalNumOutputChannels())
-                : 2;
             if (track->buffer.getNumChannels() < 2 || track->buffer.getNumSamples() < numSamples)
-                track->buffer.setSize(sourceChannelsWanted, numSamples);
+                continue;
 
             track->buffer.clear();
             track->midi.clear();
@@ -828,10 +1011,37 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
             }
             else
             {
-                track->plugin->processBlock(track->buffer, track->midi);
+                if (! track->plugin->isSuspended())
+                    track->plugin->processBlock(track->buffer, track->midi);
             }
 
-            const auto peak = track->buffer.getMagnitude(0, numSamples);
+            const juce::AudioBuffer<float>* audibleBuffer = &track->buffer;
+            bool hasEnabledEffect = false;
+            if (effectsSafe)
+            {
+                for (const auto& effect : track->effects)
+                    if (effect != nullptr && effect->plugin != nullptr && ! effect->bypass.load())
+                    {
+                        hasEnabledEffect = true;
+                        break;
+                    }
+            }
+
+            if (hasEnabledEffect
+                && track->effectsScratch.getNumChannels() >= 2
+                && track->effectsScratch.getNumSamples() >= numSamples)
+            {
+                track->effectsScratch.clear();
+                for (int channel = 0; channel < 2; ++channel)
+                {
+                    const auto sourceChannel = juce::jmin(channel, track->buffer.getNumChannels() - 1);
+                    track->effectsScratch.copyFrom(channel, 0, track->buffer, sourceChannel, 0, numSamples);
+                }
+                processEffects(track->effects, track->effectsScratch);
+                audibleBuffer = &track->effectsScratch;
+            }
+
+            const auto peak = audibleBuffer->getMagnitude(0, numSamples);
             if (peak > track->peak.load())
                 track->peak = peak;
 
@@ -839,13 +1049,13 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
             const auto leftGain = track->gain.load() * std::cos(angle);
             const auto rightGain = track->gain.load() * std::sin(angle);
 
-            const auto sourceChannels = track->buffer.getNumChannels();
+            const auto sourceChannels = audibleBuffer->getNumChannels();
             for (int channel = 0; channel < buffer.getNumChannels(); ++channel)
             {
                 const auto sourceChannel = juce::jmin(channel, sourceChannels - 1);
                 const auto gain = channel == 0 ? leftGain
                                                : (channel == 1 ? rightGain : track->gain.load());
-                buffer.addFrom(channel, 0, track->buffer, sourceChannel, 0, numSamples, gain);
+                buffer.addFrom(channel, 0, *audibleBuffer, sourceChannel, 0, numSamples, gain);
             }
         }
     }
@@ -853,6 +1063,35 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
     const auto master = (float) cfg.masterGain;
     if (master != 1.0f)
         buffer.applyGain(master);
+
+    if (effectsSafe && ! masterEffects.empty())
+    {
+        bool hasEnabledEffect = false;
+        for (const auto& effect : masterEffects)
+            if (effect != nullptr && effect->plugin != nullptr && ! effect->bypass.load())
+            {
+                hasEnabledEffect = true;
+                break;
+            }
+
+        if (hasEnabledEffect
+            && masterFxScratch.getNumChannels() >= 2
+            && masterFxScratch.getNumSamples() >= numSamples)
+        {
+            masterFxScratch.clear();
+            for (int channel = 0; channel < 2; ++channel)
+            {
+                if (channel < buffer.getNumChannels())
+                    masterFxScratch.copyFrom(channel, 0, buffer, channel, 0, numSamples);
+                else if (buffer.getNumChannels() > 0)
+                    masterFxScratch.copyFrom(channel, 0, buffer, 0, 0, numSamples);
+            }
+
+            processEffects(masterEffects, masterFxScratch);
+            for (int channel = 0; channel < juce::jmin(2, buffer.getNumChannels()); ++channel)
+                buffer.copyFrom(channel, 0, masterFxScratch, channel, 0, numSamples);
+        }
+    }
 
     float peak = 0.0f;
     for (int channel = 0; channel < buffer.getNumChannels(); ++channel)

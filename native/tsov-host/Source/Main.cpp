@@ -4,10 +4,14 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <juce_gui_basics/juce_gui_basics.h>
 
-#include <cmath>
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdlib>
+#include <exception>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -29,6 +33,16 @@ void line(const juce::String& text)
     std::cout << text << std::endl;
 }
 
+struct MixEffectSpec
+{
+    juce::String type { "vst3" };
+    juce::String name;
+    juce::String plugin;
+    juce::String state;
+    juce::var params;
+    bool bypass = false;
+};
+
 struct MixTrackSpec
 {
     juce::String type { "vst3" };
@@ -42,6 +56,8 @@ struct MixTrackSpec
     double gain = 0.55;
     double pan = 0.0;
     int note = 60;
+    juce::var params;
+    std::vector<MixEffectSpec> effects;
 };
 
 juce::File resolveMixPath(const juce::File& base, const juce::String& path, bool fileOnly)
@@ -60,6 +76,7 @@ juce::File resolveMixPath(const juce::File& base, const juce::String& path, bool
 
 bool loadMixManifest(const juce::File& file,
                      std::vector<MixTrackSpec>& specs,
+                     std::vector<MixEffectSpec>& masterEffects,
                      juce::String& error,
                      bool allowEmpty = false)
 {
@@ -70,14 +87,90 @@ bool loadMixManifest(const juce::File& file,
     }
 
     const auto parsed = juce::JSON::parse(file.loadFileAsString());
-    auto* array = parsed.getArray();
+    const auto base = file.getParentDirectory();
+    auto tracksValue = parsed;
+    auto masterEffectsValue = juce::var();
+
+    if (auto* object = parsed.getDynamicObject())
+    {
+        tracksValue = object->getProperty("tracks");
+        masterEffectsValue = object->getProperty("master_effects");
+    }
+
+    auto* array = tracksValue.getArray();
     if (array == nullptr)
     {
-        error = "manifest must be a JSON array";
+        error = "manifest must be a JSON array or an object with a tracks array";
         return false;
     }
 
-    const auto base = file.getParentDirectory();
+    specs.clear();
+    masterEffects.clear();
+
+    auto parseEffects = [&base](const juce::var& value,
+                                std::vector<MixEffectSpec>& destination,
+                                const juce::String& context,
+                                juce::String& parseError) -> bool
+    {
+        if (value.isVoid())
+            return true;
+
+        auto* effects = value.getArray();
+        if (effects == nullptr)
+        {
+            parseError = context + " must be an array";
+            return false;
+        }
+
+        for (int effectIndex = 0; effectIndex < effects->size(); ++effectIndex)
+        {
+            auto* object = (*effects)[effectIndex].getDynamicObject();
+            if (object == nullptr)
+            {
+                parseError = context + "[" + juce::String(effectIndex) + "] must be an object";
+                return false;
+            }
+
+            MixEffectSpec effect;
+            effect.type = object->getProperty("type").toString().toLowerCase();
+            if (effect.type.isEmpty())
+                effect.type = "vst3";
+            if (effect.type != "vst3")
+            {
+                parseError = context + "[" + juce::String(effectIndex)
+                           + "] unsupported effect type: " + effect.type;
+                return false;
+            }
+
+            effect.plugin = resolveMixPath(base, object->getProperty("plugin").toString(), false).getFullPathName();
+            if (effect.plugin.isEmpty())
+            {
+                parseError = context + "[" + juce::String(effectIndex) + "] has no plugin";
+                return false;
+            }
+
+            effect.state = resolveMixPath(base, object->getProperty("state").toString(), true).getFullPathName();
+            effect.name = object->getProperty("name").toString();
+            if (effect.name.isEmpty())
+                effect.name = "fx-" + juce::String(effectIndex + 1);
+            effect.bypass = object->hasProperty("bypass")
+                          ? (bool) object->getProperty("bypass")
+                          : false;
+            if (object->hasProperty("params"))
+            {
+                effect.params = object->getProperty("params");
+                if (effect.params.getDynamicObject() == nullptr)
+                {
+                    parseError = context + "[" + juce::String(effectIndex) + "].params must be an object";
+                    return false;
+                }
+            }
+
+            destination.push_back(std::move(effect));
+        }
+        return true;
+    };
+
     int index = 0;
     for (const auto& item : *array)
     {
@@ -131,12 +224,30 @@ bool loadMixManifest(const juce::File& file,
             spec.pan = (double) object->getProperty("pan");
         if (object->hasProperty("note"))
             spec.note = (int) object->getProperty("note");
+        if (object->hasProperty("params"))
+        {
+            spec.params = object->getProperty("params");
+            if (spec.params.getDynamicObject() == nullptr)
+            {
+                error = "manifest item " + juce::String(index) + ".params must be an object";
+                return false;
+            }
+        }
+        if (! parseEffects(object->getProperty("effects"),
+                           spec.effects,
+                           "manifest item " + juce::String(index) + ".effects",
+                           error))
+            return false;
+
         spec.gain = juce::jlimit(0.0, 2.0, spec.gain);
         spec.pan = juce::jlimit(-1.0, 1.0, spec.pan);
         spec.note = juce::jlimit(0, 127, spec.note);
         specs.push_back(std::move(spec));
         ++index;
     }
+
+    if (! parseEffects(masterEffectsValue, masterEffects, "master_effects", error))
+        return false;
 
     if (specs.empty() && ! allowEmpty)
     {
@@ -171,6 +282,109 @@ std::unique_ptr<juce::AudioBuffer<float>> loadAudioAsset(const juce::File& file,
     return buffer;
 }
 
+bool applyStateAndParams(juce::AudioPluginInstance& instance,
+                         const juce::String& statePath,
+                         const juce::var& params,
+                         const juce::String& context,
+                         juce::String& error)
+{
+    if (statePath.isNotEmpty())
+    {
+        juce::String stateError;
+        if (! tsov::PluginHost::loadState(instance, juce::File(statePath), stateError))
+        {
+            error = context + " state load failed: " + stateError;
+            return false;
+        }
+    }
+
+    if (! params.isVoid())
+    {
+        juce::String paramsError;
+        if (! tsov::PluginHost::applyParams(instance, params, paramsError))
+        {
+            error = context + " params failed: " + paramsError;
+            return false;
+        }
+    }
+
+    return true;
+}
+
+std::unique_ptr<juce::AudioPluginInstance> createEffectFromSpec(const MixEffectSpec& spec,
+                                                               double sampleRate,
+                                                               int blockSize,
+                                                               const juce::String& context,
+                                                               juce::String& error)
+{
+    auto instance = tsov::PluginHost::createEffect(spec.plugin, sampleRate, blockSize, error);
+    if (instance == nullptr)
+    {
+        error = context + " load failed: " + error;
+        return {};
+    }
+
+    if (! applyStateAndParams(*instance, spec.state, spec.params, context, error))
+        return {};
+
+    return instance;
+}
+
+bool addEffectsToTrack(tsov::MixEngine& engine,
+                       int trackIndex,
+                       const std::vector<MixEffectSpec>& effects,
+                       double sampleRate,
+                       int blockSize,
+                       juce::String& error)
+{
+    for (int i = 0; i < (int) effects.size(); ++i)
+    {
+        const auto& spec = effects[(size_t) i];
+        const auto context = "track " + juce::String(trackIndex)
+                           + " effect " + juce::String(i);
+        auto instance = createEffectFromSpec(spec, sampleRate, blockSize, context, error);
+        if (instance == nullptr)
+            return false;
+
+        if (! engine.addTrackEffect(trackIndex,
+                                    std::move(instance),
+                                    spec.name,
+                                    spec.plugin,
+                                    spec.bypass))
+        {
+            error = context + " could not be added";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool addMasterEffectsToEngine(tsov::MixEngine& engine,
+                              const std::vector<MixEffectSpec>& effects,
+                              double sampleRate,
+                              int blockSize,
+                              juce::String& error)
+{
+    for (int i = 0; i < (int) effects.size(); ++i)
+    {
+        const auto& spec = effects[(size_t) i];
+        const auto context = "master effect " + juce::String(i);
+        auto instance = createEffectFromSpec(spec, sampleRate, blockSize, context, error);
+        if (instance == nullptr)
+            return false;
+
+        if (! engine.addMasterEffect(std::move(instance),
+                                     spec.name,
+                                     spec.plugin,
+                                     spec.bypass))
+        {
+            error = context + " could not be added";
+            return false;
+        }
+    }
+    return true;
+}
+
 bool addMixSpecToEngine(tsov::MixEngine& engine,
                         const MixTrackSpec& spec,
                         double sampleRate,
@@ -178,58 +392,59 @@ bool addMixSpecToEngine(tsov::MixEngine& engine,
                         bool testPattern,
                         juce::String& error)
 {
+    int trackIndex = -1;
+
     if (spec.type == "audio")
     {
         auto audio = loadAudioAsset(juce::File(spec.audio), error);
         if (audio == nullptr)
             return false;
-        if (engine.addAudioTrack(std::move(audio), spec.name,
-                                 (float) spec.gain, (float) spec.pan) < 0)
+        trackIndex = engine.addAudioTrack(std::move(audio), spec.name,
+                                          (float) spec.gain, (float) spec.pan);
+        if (trackIndex < 0)
         {
             error = "addAudioTrack failed";
             return false;
         }
-        return true;
     }
-
-    if (spec.type == "sf2")
+    else if (spec.type == "sf2")
     {
         auto synth = std::make_unique<tsov::SF2Synth>();
         if (! synth->load(spec.soundfont, spec.bank, spec.program, sampleRate, {}, error))
             return false;
-        if (engine.addSf2Track(std::move(synth), spec.name,
-                               (float) spec.gain, (float) spec.pan,
-                               spec.note - 60, testPattern) < 0)
+        trackIndex = engine.addSf2Track(std::move(synth), spec.name,
+                                        (float) spec.gain, (float) spec.pan,
+                                        spec.note - 60, testPattern);
+        if (trackIndex < 0)
         {
             error = "addSf2Track failed";
             return false;
         }
-        return true;
+    }
+    else
+    {
+        if (spec.type != "vst3")
+        {
+            error = "unsupported track type: " + spec.type;
+            return false;
+        }
+
+        auto instance = tsov::PluginHost::create(spec.plugin, sampleRate, blockSize, error);
+        if (instance == nullptr)
+            return false;
+        if (! applyStateAndParams(*instance, spec.state, spec.params, "track instrument", error))
+            return false;
+        trackIndex = engine.addTrack(std::move(instance), spec.name,
+                                     (float) spec.gain, (float) spec.pan,
+                                     spec.note - 60, testPattern);
+        if (trackIndex < 0)
+        {
+            error = "addTrack failed";
+            return false;
+        }
     }
 
-    if (spec.type != "vst3")
-    {
-        error = "unsupported track type: " + spec.type;
-        return false;
-    }
-
-    auto instance = tsov::PluginHost::create(spec.plugin, sampleRate, blockSize, error);
-    if (instance == nullptr)
-        return false;
-    if (spec.state.isNotEmpty())
-    {
-        juce::String stateError;
-        if (! tsov::PluginHost::loadState(*instance, juce::File(spec.state), stateError))
-            std::cerr << "state load failed: " << stateError << std::endl;
-    }
-    if (engine.addTrack(std::move(instance), spec.name,
-                        (float) spec.gain, (float) spec.pan,
-                        spec.note - 60, testPattern) < 0)
-    {
-        error = "addTrack failed";
-        return false;
-    }
-    return true;
+    return addEffectsToTrack(engine, trackIndex, spec.effects, sampleRate, blockSize, error);
 }
 
 juce::String juceVersion()
@@ -640,10 +855,11 @@ int runMixEngine(bool nullDevice,
     const auto trackCount = juce::jlimit(1, 16, requestedTracks);
 
     std::vector<MixTrackSpec> specs;
+    std::vector<MixEffectSpec> masterEffectSpecs;
     if (manifestPath.isNotEmpty())
     {
         juce::String manifestError;
-        if (! loadMixManifest(juce::File(manifestPath), specs, manifestError))
+        if (! loadMixManifest(juce::File(manifestPath), specs, masterEffectSpecs, manifestError))
         {
             std::cerr << "manifest load failed: " << manifestError << std::endl;
             return 6;
@@ -674,6 +890,15 @@ int runMixEngine(bool nullDevice,
         if (! addMixSpecToEngine(engine, specs[i], sampleRate, blockSize, true, loadError))
         {
             std::cerr << "track " << i << " load failed: " << loadError << std::endl;
+            return 4;
+        }
+    }
+    if (! masterEffectSpecs.empty())
+    {
+        juce::String masterLoadError;
+        if (! addMasterEffectsToEngine(engine, masterEffectSpecs, sampleRate, blockSize, masterLoadError))
+        {
+            std::cerr << "master effect load failed: " << masterLoadError << std::endl;
             return 4;
         }
     }
@@ -764,8 +989,357 @@ int runMixEngine(bool nullDevice,
     return 0;
 }
 
+struct EditorKey
+{
+    juce::String target;
+    int track = -1;
+    int fxIndex = -1;
+
+    bool operator== (const EditorKey& other) const
+    {
+        return target == other.target && track == other.track && fxIndex == other.fxIndex;
+    }
+};
+
+class PluginEditorWindow final : public juce::DocumentWindow
+{
+public:
+    PluginEditorWindow(const juce::String& title, juce::Colour background)
+        : DocumentWindow(title, background, DocumentWindow::allButtons)
+    {
+    }
+
+    void closeButtonPressed() override
+    {
+        if (onClose)
+            onClose();
+    }
+
+    std::function<void()> onClose;
+};
+
+class EditorManager
+{
+public:
+    struct OpenResult
+    {
+        bool ok = false;
+        bool alreadyOpen = false;
+        juce::String error;
+        juce::String plugin;
+        juce::String statePath;
+        int windowCount = 0;
+    };
+
+    explicit EditorManager(tsov::MixEngine& engineToUse)
+        : engine(engineToUse)
+    {
+    }
+
+    OpenResult open(const juce::String& target,
+                    int trackIndex,
+                    int fxIndex,
+                    const juce::String& statePath)
+    {
+        OpenResult result;
+        const auto normalisedTarget = target.toLowerCase();
+        if (normalisedTarget != "track"
+            && normalisedTarget != "effect"
+            && normalisedTarget != "master_effect")
+        {
+            result.error = "target must be track, effect, or master_effect";
+            return result;
+        }
+
+        juce::String pluginName;
+        juce::String pluginPath;
+        auto* plugin = engine.findPlugin(normalisedTarget, trackIndex, fxIndex, &pluginName, &pluginPath);
+        if (plugin == nullptr)
+        {
+            result.error = "plugin not found";
+            return result;
+        }
+
+        const EditorKey key { normalisedTarget, trackIndex, fxIndex };
+        {
+            const juce::CriticalSection::ScopedLockType lock(windowsLock);
+            for (auto& entry : windows)
+            {
+                if (! (entry.key == key))
+                    continue;
+
+                if (statePath.isNotEmpty())
+                    entry.statePath = statePath;
+                result.ok = true;
+                result.alreadyOpen = true;
+                result.plugin = entry.pluginName;
+                result.statePath = entry.statePath;
+                result.windowCount = (int) windows.size();
+                if (entry.window != nullptr)
+                    entry.window->toFront(true);
+                return result;
+            }
+        }
+
+        auto* editor = plugin->createEditorIfNeeded();
+        if (editor == nullptr)
+        {
+            result.error = "plugin did not provide an editor";
+            return result;
+        }
+
+        auto window = std::make_unique<PluginEditorWindow>(
+            "tsov-host - " + (pluginName.isEmpty() ? plugin->getName() : pluginName),
+            juce::Colours::darkgrey);
+        window->setUsingNativeTitleBar(true);
+        window->setContentOwned(editor, true);
+        window->setResizable(true, false);
+        window->centreWithSize(juce::jmax(480, editor->getWidth()),
+                               juce::jmax(320, editor->getHeight()));
+        window->onClose = [this, key]
+        {
+            juce::MessageManager::callAsync([this, key]
+            {
+                closeByKey(key);
+            });
+        };
+
+        {
+            const juce::CriticalSection::ScopedLockType lock(windowsLock);
+            Entry entry;
+            entry.key = key;
+            entry.pluginName = pluginName.isEmpty() ? plugin->getName() : pluginName;
+            entry.pluginPath = pluginPath;
+            entry.statePath = statePath;
+            entry.window = std::move(window);
+            windows.push_back(std::move(entry));
+            result.windowCount = (int) windows.size();
+        }
+
+        auto& addedWindow = windows.back().window;
+        addedWindow->setVisible(true);
+        addedWindow->toFront(true);
+
+        result.ok = true;
+        result.plugin = pluginName.isEmpty() ? plugin->getName() : pluginName;
+        result.statePath = statePath;
+        return result;
+    }
+
+    int close(const juce::String& target, int trackIndex, int fxIndex, bool all)
+    {
+        std::vector<EditorKey> keys;
+        {
+            const juce::CriticalSection::ScopedLockType lock(windowsLock);
+            for (const auto& entry : windows)
+            {
+                const auto matches = all
+                    || (target == "track"
+                        && entry.key.target == "track"
+                        && (trackIndex < 0 || entry.key.track == trackIndex))
+                    || (target == "effect"
+                        && entry.key.target == "effect"
+                        && (trackIndex < 0 || entry.key.track == trackIndex)
+                        && (fxIndex < 0 || entry.key.fxIndex == fxIndex))
+                    || (target == "master_effect"
+                        && entry.key.target == "master_effect"
+                        && (fxIndex < 0 || entry.key.fxIndex == fxIndex));
+                if (matches)
+                    keys.push_back(entry.key);
+            }
+        }
+
+        int closed = 0;
+        for (const auto& key : keys)
+            if (closeByKey(key))
+                ++closed;
+        return closed;
+    }
+
+    int closeAll()
+    {
+        return close({}, -1, -1, true);
+    }
+
+    juce::var statusObject() const
+    {
+        const juce::CriticalSection::ScopedLockType lock(windowsLock);
+
+        auto* result = new juce::DynamicObject();
+        result->setProperty("open", ! windows.empty());
+        result->setProperty("count", (int) windows.size());
+        result->setProperty("closed_epoch", (juce::int64) closedEpoch);
+        result->setProperty("last_closed_epoch", (juce::int64) closedEpoch);
+        result->setProperty("last_saved_plugin", lastSavedPlugin);
+        result->setProperty("last_saved_state_path", lastSavedStatePath);
+        result->setProperty("last_saved_ok", lastSavedOk);
+
+        juce::Array<juce::var> windowArray;
+        for (const auto& entry : windows)
+        {
+            auto* window = new juce::DynamicObject();
+            window->setProperty("target", entry.key.target);
+            window->setProperty("track", entry.key.track);
+            window->setProperty("fx_index", entry.key.fxIndex);
+            window->setProperty("plugin", entry.pluginName);
+            window->setProperty("state_path", entry.statePath);
+            windowArray.add(juce::var(window));
+        }
+        result->setProperty("windows", windowArray);
+
+        if (! windows.empty())
+        {
+            result->setProperty("plugin", windows.front().pluginName);
+            result->setProperty("state_path", windows.front().statePath);
+        }
+        else
+        {
+            result->setProperty("plugin", juce::String());
+            result->setProperty("state_path", juce::String());
+        }
+
+        return juce::var(result);
+    }
+
+private:
+    struct Entry
+    {
+        EditorKey key;
+        juce::String pluginName;
+        juce::String pluginPath;
+        juce::String statePath;
+        std::unique_ptr<PluginEditorWindow> window;
+    };
+
+    bool closeByKey(const EditorKey& key)
+    {
+        jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+
+        Entry entry;
+        bool found = false;
+        {
+            const juce::CriticalSection::ScopedLockType lock(windowsLock);
+            auto it = std::find_if(windows.begin(), windows.end(), [&key](const Entry& candidate)
+            {
+                return candidate.key == key;
+            });
+            if (it != windows.end())
+            {
+                entry = std::move(*it);
+                windows.erase(it);
+                ++closedEpoch;
+                found = true;
+            }
+        }
+
+        if (! found)
+            return false;
+
+        bool savedOk = true;
+        if (entry.statePath.isNotEmpty())
+        {
+            auto* plugin = engine.findPlugin(entry.key.target, entry.key.track, entry.key.fxIndex);
+            if (plugin == nullptr)
+            {
+                savedOk = false;
+            }
+            else
+            {
+                juce::String saveError;
+                savedOk = tsov::PluginHost::saveState(*plugin, juce::File(entry.statePath), saveError);
+                if (! savedOk)
+                    std::cerr << "editor state save failed: " << saveError << std::endl;
+            }
+        }
+
+        {
+            const juce::CriticalSection::ScopedLockType lock(windowsLock);
+            lastSavedPlugin = entry.pluginName;
+            lastSavedStatePath = entry.statePath;
+            lastSavedOk = savedOk;
+        }
+
+        if (entry.window != nullptr)
+        {
+            entry.window->setVisible(false);
+            entry.window->clearContentComponent();
+        }
+        return true;
+    }
+
+    tsov::MixEngine& engine;
+    mutable juce::CriticalSection windowsLock;
+    std::vector<Entry> windows;
+    juce::int64 closedEpoch = 0;
+    juce::String lastSavedPlugin;
+    juce::String lastSavedStatePath;
+    bool lastSavedOk = false;
+};
+
+struct MessageThreadCall
+{
+    std::function<void()> function;
+    juce::WaitableEvent done;
+    juce::String error;
+};
+
+bool runOnMessageThread(std::function<void()> function, juce::String& error)
+{
+    auto* messageManager = juce::MessageManager::getInstance();
+    if (messageManager->isThisTheMessageThread())
+    {
+        try
+        {
+            function();
+            return true;
+        }
+        catch (const std::exception& exception)
+        {
+            error = exception.what();
+        }
+        catch (...)
+        {
+            error = "unknown exception on message thread";
+        }
+        return false;
+    }
+
+    auto call = std::make_shared<MessageThreadCall>();
+    call->function = std::move(function);
+    if (! juce::MessageManager::callAsync([call]
+        {
+            try
+            {
+                call->function();
+            }
+            catch (const std::exception& exception)
+            {
+                call->error = exception.what();
+            }
+            catch (...)
+            {
+                call->error = "unknown exception on message thread";
+            }
+
+            call->done.signal();
+        }))
+    {
+        error = "could not post work to the message thread";
+        return false;
+    }
+
+    call->done.wait();
+    if (call->error.isNotEmpty())
+    {
+        error = call->error;
+        return false;
+    }
+    return true;
+}
+
 int runIpcServer(const juce::String& manifestPath,
                  int port,
+                 bool nullDevice,
                  const juce::String& deviceSubstring,
                  const juce::String& deviceTypeSubstring,
                  double sampleRate,
@@ -786,8 +1360,9 @@ int runIpcServer(const juce::String& manifestPath,
     config.monitorInput = monitorInput;
 
     std::vector<MixTrackSpec> specs;
+    std::vector<MixEffectSpec> masterEffectSpecs;
     juce::String manifestError;
-    if (! loadMixManifest(juce::File(manifestPath), specs, manifestError, true))
+    if (! loadMixManifest(juce::File(manifestPath), specs, masterEffectSpecs, manifestError, true))
     {
         std::cerr << "manifest load failed: " << manifestError << std::endl;
         return 6;
@@ -807,14 +1382,32 @@ int runIpcServer(const juce::String& manifestPath,
             return 4;
         }
     }
-
-    juce::String openError;
-    if (! engine.open(config, openError))
     {
-        std::cerr << "open failed: " << openError << std::endl;
-        return 3;
+        juce::String masterLoadError;
+        if (! addMasterEffectsToEngine(engine, masterEffectSpecs, sampleRate, blockSize, masterLoadError))
+        {
+            std::cerr << "master effect load failed: " << masterLoadError << std::endl;
+            return 4;
+        }
     }
-    engine.stop();
+
+    if (nullDevice)
+    {
+        engine.runNull(0);
+        engine.stop();
+    }
+    else
+    {
+        juce::String openError;
+        if (! engine.open(config, openError))
+        {
+            std::cerr << "open failed: " << openError << std::endl;
+            return 3;
+        }
+        engine.stop();
+    }
+
+    EditorManager editorManager(engine);
 
     juce::StreamingSocket listener;
     if (! listener.createListener(port, "127.0.0.1"))
@@ -851,7 +1444,8 @@ int runIpcServer(const juce::String& manifestPath,
         return juce::JSON::toString(juce::var(object), true) + "\n";
     };
 
-    juce::int64 revision = 0;
+    std::atomic<juce::int64> revision { 0 };
+    std::atomic<bool> running { true };
 
     auto parseNotes = [&engine, sampleRate](const juce::var& value,
                                              std::vector<tsov::MixNote>& notes,
@@ -1011,275 +1605,579 @@ int runIpcServer(const juce::String& manifestPath,
         return true;
     };
 
-    bool running = true;
-    while (running)
+    std::thread serverThread([&]
     {
-        std::unique_ptr<juce::StreamingSocket> client(listener.waitForNextConnection());
-        if (client == nullptr)
-            continue;
-
-        std::string pending;
-        while (running && client->isConnected())
+        while (running.load())
         {
-            if (client->waitUntilReady(true, 100) != 1)
+            if (listener.waitUntilReady(true, 100) != 1)
                 continue;
 
-            char buffer[4096];
-            const auto bytes = client->read(buffer, (int) sizeof(buffer), false);
-            if (bytes <= 0)
-                break;
-            pending.append(buffer, (size_t) bytes);
+            std::unique_ptr<juce::StreamingSocket> client(listener.waitForNextConnection());
+            if (client == nullptr)
+                continue;
 
-            size_t newline = 0;
-            while ((newline = pending.find('\n')) != std::string::npos)
+            std::string pending;
+            while (running.load() && client->isConnected())
             {
-                auto line = juce::String(pending.substr(0, newline)).trim();
-                pending.erase(0, newline + 1);
-                if (line.isEmpty())
+                if (client->waitUntilReady(true, 100) != 1)
                     continue;
 
-                const auto message = juce::JSON::parse(line);
-                auto* object = message.getDynamicObject();
-                if (object == nullptr)
-                {
-                    const auto response = makeError({}, -32700, "parse error");
-                    client->write(response.toRawUTF8(), response.getNumBytesAsUTF8());
-                    continue;
-                }
+                char buffer[4096];
+                const auto bytes = client->read(buffer, (int) sizeof(buffer), false);
+                if (bytes <= 0)
+                    break;
+                pending.append(buffer, (size_t) bytes);
 
-                const auto id = object->getProperty("id");
-                const auto method = object->getProperty("method").toString();
-                const auto params = object->getProperty("params");
-                juce::String response;
-
-                if (method == "hello")
+                size_t newline = 0;
+                while ((newline = pending.find('\n')) != std::string::npos)
                 {
-                    const auto protocol = (int) params.getProperty("protocol", 0);
-                    if (protocol != 0)
+                    auto line = juce::String(pending.substr(0, newline)).trim();
+                    pending.erase(0, newline + 1);
+                    if (line.isEmpty())
+                        continue;
+
+                    const auto message = juce::JSON::parse(line);
+                    auto* object = message.getDynamicObject();
+                    if (object == nullptr)
                     {
-                        response = makeError(id, -32000, "protocol mismatch");
+                        const auto response = makeError({}, -32700, "parse error");
                         client->write(response.toRawUTF8(), response.getNumBytesAsUTF8());
-                        running = false;
-                        break;
+                        continue;
                     }
 
-                    auto* result = new juce::DynamicObject();
-                    result->setProperty("protocol", 0);
-                    result->setProperty("host", "tsov-host");
-                    result->setProperty("version", "0.1.0");
-                    result->setProperty("sampleRate", engine.sampleRate());
-                    result->setProperty("blockSize", engine.blockSize());
-                    result->setProperty("outputLatencySamples", engine.outputLatencySamples());
-                    result->setProperty("tracks", engine.trackCount());
-                    result->setProperty("revision", revision);
-                    response = makeResponse(id, juce::var(result));
-                }
-                else if (method == "state")
-                {
-                    auto* result = new juce::DynamicObject();
-                    result->setProperty("playhead", (juce::int64) engine.playheadSamples());
-                    result->setProperty("playing", engine.isPlaying());
-                    result->setProperty("xruns", engine.xrunCount());
-                    result->setProperty("recording", engine.isRecording());
-                    result->setProperty("recordedFrames", (juce::int64) engine.recordedFrames());
-                    result->setProperty("recordDropouts", engine.recordingDropouts());
-                    result->setProperty("sampleRate", engine.sampleRate());
-                    result->setProperty("blockSize", engine.blockSize());
-                    result->setProperty("outputLatencySamples", engine.outputLatencySamples());
-                    result->setProperty("loopStart", (juce::int64) engine.loopStartSamples());
-                    result->setProperty("loopEnd", (juce::int64) engine.loopEndSamples());
-                    result->setProperty("masterPeak", engine.masterPeak());
-                    result->setProperty("inputPeak", engine.inputPeak());
-                    result->setProperty("revision", revision);
+                    const auto id = object->getProperty("id");
+                    const auto method = object->getProperty("method").toString();
+                    const auto params = object->getProperty("params");
+                    juce::String response;
 
-                    juce::Array<juce::var> tracks;
-                    for (int i = 0; i < engine.trackCount(); ++i)
+                    if (method == "hello")
                     {
-                        const auto info = engine.trackInfo(i);
-                        auto* track = new juce::DynamicObject();
-                        track->setProperty("name", info.name);
-                        track->setProperty("peak", engine.trackPeak(i));
-                        track->setProperty("notes", info.noteCount);
-                        track->setProperty("gain", info.gain);
-                        track->setProperty("pan", info.pan);
-                        track->setProperty("mute", info.mute);
-                        tracks.add(juce::var(track));
-                    }
-                    result->setProperty("tracks", tracks);
-                    response = makeResponse(id, juce::var(result));
-                }
-                else if (method == "load_graph")
-                {
-                    const auto expected = (juce::int64) params.getProperty("revision", revision + 1);
-                    if (expected < revision)
-                    {
-                        response = makeError(id, -32001,
-                                             "stale revision: current=" + juce::String(revision));
-                    }
-                    else
-                    {
-                        juce::String graphError;
-                        const auto graph = params.getProperty("graph", juce::var());
-                        if (! applyGraph(graph, graphError))
+                        const auto protocol = (int) params.getProperty("protocol", 0);
+                        if (protocol != 0)
                         {
-                            response = makeError(id, -32602, graphError);
+                            response = makeError(id, -32000, "protocol mismatch");
                         }
                         else
                         {
-                            revision = juce::jmax(revision + 1, expected);
                             auto* result = new juce::DynamicObject();
-                            result->setProperty("ok", true);
-                            result->setProperty("revision", revision);
-                            result->setProperty("tracks", engine.trackCount());
-                            response = makeResponse(id, juce::var(result));
-                        }
-                    }
-                }
-                else if (method == "patch")
-                {
-                    const auto expected = (juce::int64) params.getProperty("revision", revision);
-                    if (expected != revision)
-                    {
-                        response = makeError(id, -32001,
-                                             "stale revision: expected=" + juce::String(expected)
-                                             + " current=" + juce::String(revision));
-                    }
-                    else
-                    {
-                        juce::String opError;
-                        if (! applyOps(params.getProperty("ops", juce::var()), opError))
-                        {
-                            response = makeError(id, -32602, opError);
-                        }
-                        else
-                        {
-                            revision += 1;
-                            auto* result = new juce::DynamicObject();
-                            result->setProperty("ok", true);
-                            result->setProperty("revision", revision);
-                            response = makeResponse(id, juce::var(result));
-                        }
-                    }
-                }
-                else if (method == "transport")
-                {
-                    const auto action = params.getProperty(juce::Identifier("action"), {}).toString();
-                    auto* result = new juce::DynamicObject();
-                    if (action == "play")
-                    {
-                        engine.resume();
-                        result->setProperty("ok", true);
-                    }
-                    else if (action == "stop")
-                    {
-                        engine.stop();
-                        result->setProperty("ok", true);
-                    }
-                    else if (action == "seek")
-                    {
-                        const auto position = (juce::int64) params.getProperty("position", 0);
-                        engine.seek(position);
-                        result->setProperty("ok", true);
-                    }
-                    else if (action == "loop")
-                    {
-                        const auto start = (juce::int64) params.getProperty("start", 0);
-                        const auto end = (juce::int64) params.getProperty("end", 0);
-                        if (end > start)
-                            engine.setLoop(start, end);
-                        else
-                            engine.clearLoop();
-                        result->setProperty("ok", true);
-                    }
-                    else if (action == "release_device")
-                    {
-                        // Stop releases the WASAPI/ASIO device but keeps the whole
-                        // graph resident, so the next play only re-opens the device.
-                        engine.stop();
-                        engine.releaseDevice();
-                        result->setProperty("ok", true);
-                        result->setProperty("device_released", true);
-                    }
-                    else if (action == "acquire_device")
-                    {
-                        juce::String openError;
-                        const auto opened = engine.openDevice(openError);
-                        result->setProperty("ok", opened);
-                        if (! opened)
-                        {
-                            result->setProperty("error", openError);
-                        }
-                        else
-                        {
+                            result->setProperty("protocol", 0);
+                            result->setProperty("host", "tsov-host");
+                            result->setProperty("version", "0.1.0");
                             result->setProperty("sampleRate", engine.sampleRate());
                             result->setProperty("blockSize", engine.blockSize());
                             result->setProperty("outputLatencySamples", engine.outputLatencySamples());
+                            result->setProperty("tracks", engine.trackCount());
+                            result->setProperty("revision", revision.load());
+                            response = makeResponse(id, juce::var(result));
+                        }
+                    }
+                    else if (method == "state")
+                    {
+                        auto* result = new juce::DynamicObject();
+                        result->setProperty("playhead", (juce::int64) engine.playheadSamples());
+                        result->setProperty("playing", engine.isPlaying());
+                        result->setProperty("xruns", engine.xrunCount());
+                        result->setProperty("recording", engine.isRecording());
+                        result->setProperty("recordedFrames", (juce::int64) engine.recordedFrames());
+                        result->setProperty("recordDropouts", engine.recordingDropouts());
+                        result->setProperty("sampleRate", engine.sampleRate());
+                        result->setProperty("blockSize", engine.blockSize());
+                        result->setProperty("outputLatencySamples", engine.outputLatencySamples());
+                        result->setProperty("loopStart", (juce::int64) engine.loopStartSamples());
+                        result->setProperty("loopEnd", (juce::int64) engine.loopEndSamples());
+                        result->setProperty("masterPeak", engine.masterPeak());
+                        result->setProperty("inputPeak", engine.inputPeak());
+                        result->setProperty("revision", revision.load());
+
+                        juce::Array<juce::var> tracks;
+                        for (int i = 0; i < engine.trackCount(); ++i)
+                        {
+                            const auto info = engine.trackInfo(i);
+                            auto* track = new juce::DynamicObject();
+                            track->setProperty("name", info.name);
+                            track->setProperty("peak", engine.trackPeak(i));
+                            track->setProperty("notes", info.noteCount);
+                            track->setProperty("gain", info.gain);
+                            track->setProperty("pan", info.pan);
+                            track->setProperty("mute", info.mute);
+                            tracks.add(juce::var(track));
+                        }
+                        result->setProperty("tracks", tracks);
+                        result->setProperty("editor", editorManager.statusObject());
+                        response = makeResponse(id, juce::var(result));
+                    }
+                    else if (method == "load_graph")
+                    {
+                        juce::String uiError;
+                        const auto ran = runOnMessageThread([&]
+                        {
+                            const auto current = revision.load();
+                            const auto expected = (juce::int64) params.getProperty("revision", current + 1);
+                            if (expected < current)
+                            {
+                                response = makeError(id, -32001,
+                                                     "stale revision: current=" + juce::String(current));
+                                return;
+                            }
+
+                            juce::String graphError;
+                            const auto graph = params.getProperty("graph", juce::var());
+                            if (! applyGraph(graph, graphError))
+                            {
+                                response = makeError(id, -32602, graphError);
+                                return;
+                            }
+
+                            revision.store(juce::jmax(current + 1, expected));
+                            auto* result = new juce::DynamicObject();
+                            result->setProperty("ok", true);
+                            result->setProperty("revision", revision.load());
+                            result->setProperty("tracks", engine.trackCount());
+                            response = makeResponse(id, juce::var(result));
+                        }, uiError);
+                        if (! ran)
+                            response = makeError(id, -32603, "message thread: " + uiError);
+                    }
+                    else if (method == "patch")
+                    {
+                        juce::String uiError;
+                        const auto ran = runOnMessageThread([&]
+                        {
+                            const auto current = revision.load();
+                            const auto expected = (juce::int64) params.getProperty("revision", current);
+                            if (expected != current)
+                            {
+                                response = makeError(id, -32001,
+                                                     "stale revision: expected=" + juce::String(expected)
+                                                     + " current=" + juce::String(current));
+                                return;
+                            }
+
+                            juce::String opError;
+                            if (! applyOps(params.getProperty("ops", juce::var()), opError))
+                            {
+                                response = makeError(id, -32602, opError);
+                                return;
+                            }
+
+                            revision.fetch_add(1);
+                            auto* result = new juce::DynamicObject();
+                            result->setProperty("ok", true);
+                            result->setProperty("revision", revision.load());
+                            response = makeResponse(id, juce::var(result));
+                        }, uiError);
+                        if (! ran)
+                            response = makeError(id, -32603, "message thread: " + uiError);
+                    }
+                    else if (method == "transport")
+                    {
+                        const auto action = params.getProperty(juce::Identifier("action"), {}).toString();
+                        auto* result = new juce::DynamicObject();
+                        if (action == "play")
+                        {
+                            engine.resume();
+                            result->setProperty("ok", true);
+                        }
+                        else if (action == "stop")
+                        {
+                            engine.stop();
+                            result->setProperty("ok", true);
+                        }
+                        else if (action == "seek")
+                        {
+                            const auto position = (juce::int64) params.getProperty("position", 0);
+                            engine.seek(position);
+                            result->setProperty("ok", true);
+                        }
+                        else if (action == "loop")
+                        {
+                            const auto start = (juce::int64) params.getProperty("start", 0);
+                            const auto end = (juce::int64) params.getProperty("end", 0);
+                            if (end > start)
+                                engine.setLoop(start, end);
+                            else
+                                engine.clearLoop();
+                            result->setProperty("ok", true);
+                        }
+                        else if (action == "release_device")
+                        {
+                            juce::String uiError;
+                            const auto ran = runOnMessageThread([&]
+                            {
+                                engine.stop();
+                                engine.releaseDevice();
+                            }, uiError);
+                            if (ran)
+                            {
+                                result->setProperty("ok", true);
+                                result->setProperty("device_released", true);
+                            }
+                            else
+                            {
+                                response = makeError(id, -32603, "message thread: " + uiError);
+                            }
+                        }
+                        else if (action == "acquire_device")
+                        {
+                            juce::String openError;
+                            bool opened = false;
+                            juce::String uiError;
+                            const auto ran = runOnMessageThread([&]
+                            {
+                                opened = engine.openDevice(openError);
+                            }, uiError);
+                            if (! ran)
+                            {
+                                response = makeError(id, -32603, "message thread: " + uiError);
+                            }
+                            else
+                            {
+                                result->setProperty("ok", opened);
+                                if (! opened)
+                                    result->setProperty("error", openError);
+                                else
+                                {
+                                    result->setProperty("sampleRate", engine.sampleRate());
+                                    result->setProperty("blockSize", engine.blockSize());
+                                    result->setProperty("outputLatencySamples", engine.outputLatencySamples());
+                                }
+                            }
+                        }
+                        else
+                        {
+                            response = makeError(id, -32602, "unsupported transport action");
+                        }
+                        if (response.isEmpty())
+                            response = makeResponse(id, juce::var(result));
+                    }
+                    else if (method == "record_start")
+                    {
+                        const auto path = params.getProperty("path", {}).toString();
+                        const auto channels = (int) params.getProperty("channels", 1);
+                        if (path.isEmpty())
+                        {
+                            response = makeError(id, -32602, "record path required");
+                        }
+                        else
+                        {
+                            bool ok = false;
+                            juce::String recordError;
+                            juce::String uiError;
+                            const auto ran = runOnMessageThread([&]
+                            {
+                                ok = engine.startRecording(juce::File(path), channels, recordError);
+                            }, uiError);
+                            if (! ran)
+                            {
+                                response = makeError(id, -32603, "message thread: " + uiError);
+                            }
+                            else
+                            {
+                                auto* result = new juce::DynamicObject();
+                                result->setProperty("ok", ok);
+                                result->setProperty("path", path);
+                                if (! ok)
+                                    result->setProperty("error", recordError);
+                                response = makeResponse(id, juce::var(result));
+                            }
+                        }
+                    }
+                    else if (method == "record_stop")
+                    {
+                        juce::String uiError;
+                        const auto ran = runOnMessageThread([&]
+                        {
+                            engine.stopRecording();
+                        }, uiError);
+                        if (! ran)
+                        {
+                            response = makeError(id, -32603, "message thread: " + uiError);
+                        }
+                        else
+                        {
+                            auto* result = new juce::DynamicObject();
+                            result->setProperty("ok", true);
+                            result->setProperty("recordedFrames", (juce::int64) engine.recordedFrames());
+                            result->setProperty("dropouts", engine.recordingDropouts());
+                            response = makeResponse(id, juce::var(result));
+                        }
+                    }
+                    else if (method == "record_status")
+                    {
+                        auto* result = new juce::DynamicObject();
+                        result->setProperty("recording", engine.isRecording());
+                        result->setProperty("recordedFrames", (juce::int64) engine.recordedFrames());
+                        result->setProperty("dropouts", engine.recordingDropouts());
+                        result->setProperty("inputPeak", engine.inputPeak());
+                        response = makeResponse(id, juce::var(result));
+                    }
+                    else if (method == "open_editor")
+                    {
+                        const auto target = params.getProperty("target", {}).toString().toLowerCase();
+                        const auto defaultTrack = target == "master_effect" ? -1 : 0;
+                        const auto trackIndex = (int) params.getProperty("track", defaultTrack);
+                        const auto fxIndex = (int) params.getProperty("fx_index", 0);
+                        const auto statePath = params.getProperty("state_path", {}).toString();
+                        EditorManager::OpenResult opened;
+                        juce::String uiError;
+                        const auto ran = runOnMessageThread([&]
+                        {
+                            opened = editorManager.open(target, trackIndex, fxIndex, statePath);
+                        }, uiError);
+                        if (! ran)
+                        {
+                            response = makeError(id, -32603, "message thread: " + uiError);
+                        }
+                        else if (! opened.ok)
+                        {
+                            response = makeError(id, -32602, opened.error);
+                        }
+                        else
+                        {
+                            auto* result = new juce::DynamicObject();
+                            result->setProperty("ok", true);
+                            result->setProperty("already_open", opened.alreadyOpen);
+                            result->setProperty("plugin", opened.plugin);
+                            result->setProperty("state_path", opened.statePath);
+                            result->setProperty("window_count", opened.windowCount);
+                            response = makeResponse(id, juce::var(result));
+                        }
+                    }
+                    else if (method == "close_editor")
+                    {
+                        const auto target = params.getProperty("target", {}).toString().toLowerCase();
+                        const auto trackIndex = (int) params.getProperty("track", -1);
+                        const auto fxIndex = (int) params.getProperty("fx_index", -1);
+                        const auto all = (bool) params.getProperty("all", false);
+                        int closed = 0;
+                        juce::String uiError;
+                        const auto ran = runOnMessageThread([&]
+                        {
+                            closed = editorManager.close(target, trackIndex, fxIndex, all);
+                        }, uiError);
+                        if (! ran)
+                        {
+                            response = makeError(id, -32603, "message thread: " + uiError);
+                        }
+                        else
+                        {
+                            auto* result = new juce::DynamicObject();
+                            result->setProperty("ok", true);
+                            result->setProperty("closed", closed);
+                            result->setProperty("window_count", (int) editorManager.statusObject()
+                                                                 .getProperty("count", 0));
+                            response = makeResponse(id, juce::var(result));
+                        }
+                    }
+                    else if (method == "editor_status")
+                    {
+                        juce::var editorStatus;
+                        juce::String uiError;
+                        const auto ran = runOnMessageThread([&]
+                        {
+                            editorStatus = editorManager.statusObject();
+                        }, uiError);
+                        response = ran
+                            ? makeResponse(id, editorStatus)
+                            : makeError(id, -32603, "message thread: " + uiError);
+                    }
+                    else if (method == "apply_params")
+                    {
+                        const auto target = params.getProperty("target", {}).toString().toLowerCase();
+                        const auto defaultTrack = target == "master_effect" ? -1 : 0;
+                        const auto trackIndex = (int) params.getProperty("track", defaultTrack);
+                        const auto fxIndex = (int) params.getProperty("fx_index", 0);
+                        const auto values = params.getProperty(juce::Identifier("params"), {});
+                        juce::String pluginName;
+                        juce::String uiError;
+                        const auto ran = runOnMessageThread([&]
+                        {
+                            juce::String outName;
+                            auto* plugin = engine.findPlugin(target, trackIndex, fxIndex, &outName);
+                            if (plugin == nullptr)
+                            {
+                                uiError = "plugin not found";
+                                return;
+                            }
+                            pluginName = outName;
+                            juce::String paramsError;
+                            if (! tsov::PluginHost::applyParams(*plugin, values, paramsError))
+                                uiError = paramsError;
+                        }, uiError);
+                        if (! ran)
+                            response = makeError(id, -32603, "message thread: " + uiError);
+                        else if (uiError.isNotEmpty())
+                            response = makeError(id, -32602, uiError);
+                        else
+                        {
+                            auto* result = new juce::DynamicObject();
+                            result->setProperty("ok", true);
+                            result->setProperty("plugin", pluginName);
+                            response = makeResponse(id, juce::var(result));
+                        }
+                    }
+                    else if (method == "save_state")
+                    {
+                        const auto target = params.getProperty("target", {}).toString().toLowerCase();
+                        const auto defaultTrack = target == "master_effect" ? -1 : 0;
+                        const auto trackIndex = (int) params.getProperty("track", defaultTrack);
+                        const auto fxIndex = (int) params.getProperty("fx_index", 0);
+                        const auto path = params.getProperty("path", {}).toString();
+                        juce::String pluginName;
+                        juce::String uiError;
+                        const auto ran = runOnMessageThread([&]
+                        {
+                            if (path.isEmpty())
+                            {
+                                uiError = "state path required";
+                                return;
+                            }
+                            juce::String outName;
+                            auto* plugin = engine.findPlugin(target, trackIndex, fxIndex, &outName);
+                            if (plugin == nullptr)
+                            {
+                                uiError = "plugin not found";
+                                return;
+                            }
+                            pluginName = outName;
+                            juce::String saveError;
+                            if (! tsov::PluginHost::saveState(*plugin, juce::File(path), saveError))
+                                uiError = saveError;
+                        }, uiError);
+                        if (! ran)
+                            response = makeError(id, -32603, "message thread: " + uiError);
+                        else if (uiError.isNotEmpty())
+                            response = makeError(id, -32602, uiError);
+                        else
+                        {
+                            auto* result = new juce::DynamicObject();
+                            result->setProperty("ok", true);
+                            result->setProperty("plugin", pluginName);
+                            result->setProperty("path", path);
+                            response = makeResponse(id, juce::var(result));
+                        }
+                    }
+                    else if (method == "load_state")
+                    {
+                        const auto target = params.getProperty("target", {}).toString().toLowerCase();
+                        const auto defaultTrack = target == "master_effect" ? -1 : 0;
+                        const auto trackIndex = (int) params.getProperty("track", defaultTrack);
+                        const auto fxIndex = (int) params.getProperty("fx_index", 0);
+                        const auto path = params.getProperty("path", {}).toString();
+                        juce::String pluginName;
+                        juce::String uiError;
+                        const auto ran = runOnMessageThread([&]
+                        {
+                            if (path.isEmpty())
+                            {
+                                uiError = "state path required";
+                                return;
+                            }
+                            juce::String outName;
+                            auto* plugin = engine.findPlugin(target, trackIndex, fxIndex, &outName);
+                            if (plugin == nullptr)
+                            {
+                                uiError = "plugin not found";
+                                return;
+                            }
+                            pluginName = outName;
+                            juce::String loadError;
+                            if (! tsov::PluginHost::loadState(*plugin, juce::File(path), loadError))
+                                uiError = loadError;
+                        }, uiError);
+                        if (! ran)
+                            response = makeError(id, -32603, "message thread: " + uiError);
+                        else if (uiError.isNotEmpty())
+                            response = makeError(id, -32602, uiError);
+                        else
+                        {
+                            auto* result = new juce::DynamicObject();
+                            result->setProperty("ok", true);
+                            result->setProperty("plugin", pluginName);
+                            result->setProperty("path", path);
+                            response = makeResponse(id, juce::var(result));
+                        }
+                    }
+                    else if (method == "set_effect_bypass")
+                    {
+                        const auto target = params.getProperty("target", {}).toString().toLowerCase();
+                        const auto trackIndex = (int) params.getProperty("track", -1);
+                        const auto fxIndex = (int) params.getProperty("fx_index", -1);
+                        const auto bypass = (bool) params.getProperty("bypass", false);
+                        bool ok = false;
+                        juce::String uiError;
+                        const auto ran = runOnMessageThread([&]
+                        {
+                            ok = engine.setEffectBypass(target, trackIndex, fxIndex, bypass);
+                        }, uiError);
+                        if (! ran)
+                        {
+                            response = makeError(id, -32603, "message thread: " + uiError);
+                        }
+                        else
+                        {
+                            auto* result = new juce::DynamicObject();
+                            result->setProperty("ok", ok);
+                            result->setProperty("target", target);
+                            result->setProperty("track", trackIndex);
+                            result->setProperty("fx_index", fxIndex);
+                            result->setProperty("bypass", bypass);
+                            if (! ok)
+                                result->setProperty("error", "effect not found");
+                            response = makeResponse(id, juce::var(result));
+                        }
+                    }
+                    else if (method == "shutdown")
+                    {
+                        juce::String uiError;
+                        const auto ran = runOnMessageThread([&]
+                        {
+                            editorManager.closeAll();
+                            engine.stop();
+                            engine.releaseDevice();
+                            engine.close();
+                            engine.clearTracks();
+                            running.store(false);
+                            listener.close();
+                            juce::MessageManager::getInstance()->stopDispatchLoop();
+                        }, uiError);
+
+                        if (! ran)
+                        {
+                            response = makeError(id, -32603, "shutdown on message thread failed: " + uiError);
+                            running.store(false);
+                        }
+                        else
+                        {
+                            auto* result = new juce::DynamicObject();
+                            result->setProperty("ok", true);
+                            response = makeResponse(id, juce::var(result));
                         }
                     }
                     else
                     {
-                        response = makeError(id, -32602, "unsupported transport action");
+                        response = makeError(id, -32601, "method not found");
                     }
-                    if (response.isEmpty())
-                        response = makeResponse(id, juce::var(result));
-                }
-                else if (method == "record_start")
-                {
-                    auto* result = new juce::DynamicObject();
-                    const auto path = params.getProperty("path", {}).toString();
-                    const auto channels = (int) params.getProperty("channels", 1);
-                    if (path.isEmpty())
-                    {
-                        response = makeError(id, -32602, "record path required");
-                    }
-                    else
-                    {
-                        juce::String error;
-                        const auto ok = engine.startRecording(juce::File(path), channels, error);
-                        result->setProperty("ok", ok);
-                        result->setProperty("path", path);
-                        if (! ok)
-                            result->setProperty("error", error);
-                        response = makeResponse(id, juce::var(result));
-                    }
-                }
-                else if (method == "record_stop")
-                {
-                    engine.stopRecording();
-                    auto* result = new juce::DynamicObject();
-                    result->setProperty("ok", true);
-                    result->setProperty("recordedFrames", (juce::int64) engine.recordedFrames());
-                    result->setProperty("dropouts", engine.recordingDropouts());
-                    response = makeResponse(id, juce::var(result));
-                }
-                else if (method == "record_status")
-                {
-                    auto* result = new juce::DynamicObject();
-                    result->setProperty("recording", engine.isRecording());
-                    result->setProperty("recordedFrames", (juce::int64) engine.recordedFrames());
-                    result->setProperty("dropouts", engine.recordingDropouts());
-                    result->setProperty("inputPeak", engine.inputPeak());
-                    response = makeResponse(id, juce::var(result));
-                }
-                else if (method == "shutdown")
-                {
-                    auto* result = new juce::DynamicObject();
-                    result->setProperty("ok", true);
-                    response = makeResponse(id, juce::var(result));
-                    running = false;
-                }
-                else
-                {
-                    response = makeError(id, -32601, "method not found");
-                }
 
-                if (response.isNotEmpty())
-                    client->write(response.toRawUTF8(), response.getNumBytesAsUTF8());
-                if (! running)
-                    break;
+                    if (response.isNotEmpty())
+                        client->write(response.toRawUTF8(), response.getNumBytesAsUTF8());
+                    if (! running.load())
+                        break;
+                }
             }
         }
-    }
+    });
+
+    juce::MessageManager::getInstance()->runDispatchLoop();
+
+    running.store(false);
+    listener.close();
+    if (serverThread.joinable())
+        serverThread.join();
+
+    editorManager.closeAll();
+    engine.close();
+    engine.clearTracks();
 
     std::cout << "ipc_shutdown=ok" << std::endl;
     std::cout.flush();
@@ -1400,7 +2298,7 @@ int main(int argc, char** argv)
     if (mixTestPath.isNotEmpty() || mixManifestPath.isNotEmpty())
     {
         if (serve)
-            return runIpcServer(mixManifestPath, ipcPort, deviceSubstring, deviceTypeSubstring, sampleRate, blockSize, mixGain, inputChannels, monitorInput);
+            return runIpcServer(mixManifestPath, ipcPort, nullDevice, deviceSubstring, deviceTypeSubstring, sampleRate, blockSize, mixGain, inputChannels, monitorInput);
         return runMixEngine(nullDevice, deviceSubstring, deviceTypeSubstring, mixTestPath, mixManifestPath, duration, sampleRate, blockSize, mixTracks, monitorInput, recordPath, mixGain, crashAfter);
     }
     if (run)
