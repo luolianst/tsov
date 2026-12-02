@@ -55,18 +55,92 @@ function render() {
   el.appendChild(ft);
 }
 
-/* ---- P62b：打开插件界面 + 关窗自动重渲 ---- */
+/* ---- P62b / W3：打开插件界面（乐器 + VST3 效果器，live 多窗口边播边调） ---- */
 
 let watchTimer = 0;
+let settledOpenCount = 0;
+let pendingOpenCount = 0;
+let knownClosedEpoch = 0;
+const seenLiveWindows = new Map();
 
-/* 评审轮 C1 修复（2026-10-15）：① 监视表以「打开请求是否已落定」为门控——
-   加载期（重插件冷加载 >1.5s）服务端 editor-status 仍报 open=false，旧实现据此
-   误判「已关」：多一次空重渲 + 清表后真关窗不再自动重渲。落定后才允许把
-   open=false 判为关窗（仍覆盖「打开即关」的瞬时场景）。② 命令层拒绝不 reject
-   （/batch 对 applied=0 返 HTTP 200）——旧 catch 为死代码；改用 applied 判定，
-   被拒时按服务端实况分流：有窗（单窗锁）→ 保留监视并改提示；无窗 → 停表报错，
-   防一次空重渲。
-   证据：output/v02-p62b-c1-2026-10-15/（慢加载仿真 正/负双跑）。 */
+function liveWinKey(w) {
+  return String(w.target || 'track') + ':' + Number(w.track || 0) + ':' + Number(w.fx_index || 0);
+}
+
+function toSyncTarget(rawTarget) {
+  const s = String(rawTarget || 'track');
+  if (s === 'master_effect' || s === 'master') return 'master';
+  if (s === 'effect' || s === 'track_effect') return 'effect';
+  return 'instrument';
+}
+
+async function syncClosedLiveWindow(w) {
+  if (!store.project || !w || !w.state_path) return;
+  const target = toSyncTarget(w.target);
+  try {
+    await api.syncEditorState(store.project, {
+      target,
+      track: Number(w.track || 0),
+      fx_index: Number(w.fx_index || 0),
+      state_path: String(w.state_path),
+    });
+    toast(t('已保存插件状态（免重启同步）'));
+  } catch (e) { /* 静默：离线重渲可兜底 */ }
+  bus.dispatch('editor_closed', {
+    mode: 'live',
+    target,
+    track: Number(w.track || 0),
+    fx_index: Number(w.fx_index || 0),
+    plugin: w.plugin || null,
+    state_path: w.state_path || null,
+  });
+}
+
+async function openEditorCommand(label, ops, liveHint) {
+  if (!store.project) return;
+  pendingOpenCount++;
+  startEditorWatch(() => pendingOpenCount === 0 && settledOpenCount > 0);
+  let ok = false;
+  let errMsg = '';
+  try {
+    const r = await api.postBatch(store.project, label, ops, null);
+    ok = !!(r && r.applied > 0);   /* 命令层拒绝 = HTTP 200 + applied:0（不 reject） */
+    if (!ok && r && Array.isArray(r.errors) && r.errors.length) errMsg = String(r.errors[0]);
+  } catch (e) {
+    errMsg = (e && e.message) || String(e);
+  } finally {
+    pendingOpenCount = Math.max(0, pendingOpenCount - 1);
+  }
+  if (ok) {
+    settledOpenCount++;
+    try {
+      const st = await api.editorStatus(store.project);
+      if (st && st.mode === 'live') {
+        knownClosedEpoch = Number(st.closed_epoch || knownClosedEpoch || 0);
+        for (const w of (st.windows || [])) {
+          if (w && w.state_path) seenLiveWindows.set(liveWinKey(w), w);
+        }
+        toast(liveHint || t('实时插件界面已打开 —— 可直接点播放/循环边听边调，支持多窗口同时打开'));
+        return;
+      }
+    } catch (e) { /* 查状态异常仍保留监视 */ }
+    toast(t('插件界面已打开 —— 完成界面内操作（如点 START / 解锁）后关闭窗口：自动重渲后即可试听最新声音'));
+    return;
+  }
+  let open = false;
+  let mode = 'worker';
+  try {
+    const st = await api.editorStatus(store.project);
+    open = !!(st && st.open);
+    mode = (st && st.mode) || 'worker';
+  } catch (e) { /* 查不到按失败处理 */ }
+  if (open && mode !== 'live') {
+    toast(t('已有插件界面打开中 —— 请先完成该窗口的操作并关闭（一次只能开一个）'));
+    return;
+  }
+  if (!open && seenLiveWindows.size === 0 && pendingOpenCount === 0) stopEditorWatch();
+  toast(t('打开插件界面失败：') + errMsg);
+}
 
 async function openEditorFor(ws) {
   const w = ws.find((x) => typeof x.track === 'number');
@@ -74,44 +148,40 @@ async function openEditorFor(ws) {
   await openPluginEditor(w.track);
 }
 
-/* P62b-5a（c+）：常驻开窗入口（警告卡与轨道面板共用这一个动作路径） */
+/* P62b-5a（c+）：vst3 音源轨常驻开窗入口 */
 export async function openPluginEditor(trackIndex) {
   if (typeof trackIndex !== 'number' || !store.project) return;
-  let settled = false;   /* 本次打开请求已落定（成功/失败都算） */
-  startEditorWatch(() => settled);
-  let ok = false;
-  let errMsg = '';
-  try {
-    const r = await api.postBatch(store.project, t('打开插件界面'),
-      [{ op: 'open_instrument_editor', track: trackIndex }], null);
-    ok = !!(r && r.applied > 0);   /* 命令层拒绝 = HTTP 200 + applied:0（不 reject） */
-    if (!ok && r && Array.isArray(r.errors) && r.errors.length) errMsg = String(r.errors[0]);
-  } catch (e) {
-    errMsg = (e && e.message) || String(e);
-  }
-  settled = true;
-  if (ok) {
-    toast(t('插件界面已打开 —— 完成界面内操作（如点 START / 解锁）后关闭窗口：自动重渲后即可试听最新声音'));
-    return;
-  }
-  /* 未开成：按服务端实况分流——有窗（单窗锁拒）→ 保留监视；无窗 → 停表报错 */
-  let open = false;
-  try { open = !!(await api.editorStatus(store.project)).open; } catch (e) { /* 查不到按失败处理 */ }
-  if (open) {
-    toast(t('已有插件界面打开中 —— 请先完成该窗口的操作并关闭（一次只能开一个）'));
-    return;
-  }
-  stopEditorWatch();
-  toast(t('打开插件界面失败：') + errMsg);
+  await openEditorCommand(
+    t('打开插件界面'),
+    [{ op: 'open_instrument_editor', track: trackIndex }],
+    t('实时插件界面已打开 —— 可直接点播放/循环边听边调，支持多窗口同时打开')
+  );
 }
 
-function stopEditorWatch() { clearInterval(watchTimer); watchTimer = 0; }
+/* W3（P63）：VST3 效果器轨/Master 常驻开窗入口 */
+export async function openEffectEditor(target, trackIndex, fxIndex) {
+  if (!store.project || typeof fxIndex !== 'number') return;
+  const tgt = target === 'master' ? 'master' : 'track';
+  const trk = tgt === 'master' ? 0 : Number(trackIndex || 0);
+  await openEditorCommand(
+    t('打开效果器界面'),
+    [{ op: 'open_effect_editor', track: trk, value: { target: tgt, index: fxIndex } }],
+    t('实时效果器界面已打开 —— 可直接边播边调箱模/参数，支持多窗口同时打开')
+  );
+}
+
+function stopEditorWatch() {
+  clearInterval(watchTimer);
+  watchTimer = 0;
+  settledOpenCount = 0;
+  seenLiveWindows.clear();
+}
 
 /* P62b-6（Ⓐ）：编辑器监视是否活跃（playback.js 播放提示用）。 */
 export function isEditorWatchActive() { return watchTimer !== 0; }
 
 function startEditorWatch(isSettled) {
-  stopEditorWatch();
+  if (watchTimer) return;
   const t0 = Date.now();
   watchTimer = setInterval(async () => {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -119,9 +189,31 @@ function startEditorWatch(isSettled) {
     try {
       const r = await api.editorStatus(store.project);
       if (!isSettled()) return;   /* C1：落定前 open=false 是「加载中」正常态，不得判关窗 */
+      if (r && r.mode === 'live') {
+        const currentKeys = new Set();
+        for (const w of (r.windows || [])) {
+          const k = liveWinKey(w);
+          currentKeys.add(k);
+          seenLiveWindows.set(k, w);
+        }
+        const closedList = [];
+        for (const [k, prev] of seenLiveWindows.entries()) {
+          if (!currentKeys.has(k)) closedList.push([k, prev]);
+        }
+        for (const [k, prev] of closedList) {
+          seenLiveWindows.delete(k);
+          await syncClosedLiveWindow(prev);
+        }
+        const ep = Number(r.closed_epoch || 0);
+        if (ep > knownClosedEpoch) knownClosedEpoch = ep;
+        if (!r.open && seenLiveWindows.size === 0 && pendingOpenCount === 0) {
+          stopEditorWatch();
+        }
+        return;
+      }
       if (!r.open) {
         stopEditorWatch();
-        const payload = { plugin: r.plugin || null, state_path: r.state_path || null };
+        const payload = { mode: 'worker', plugin: r.plugin || null, state_path: r.state_path || null };
         /* S2.7 G1：P62b 关窗已保存 state；若 live sidecar 在跑，重启并加载同一 state。 */
         if (payload.plugin && payload.state_path && store.project) {
           try { await api.reloadLiveState(store.project, payload.plugin, payload.state_path); } catch (e) { /* 静默：旧路径仍可重渲 */ }

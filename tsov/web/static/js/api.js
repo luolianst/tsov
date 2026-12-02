@@ -92,6 +92,8 @@ export const api = {
   /* S2.7 G1：编辑器关窗 state → sidecar 重载（未启动返回 not_started） */
   reloadLiveState: (name, plugin, statePath) => post('/api/projects/' + encodeURIComponent(name) + '/live/reload-state',
     { plugin, state_path: statePath }),
+  /* W3：live 多窗口编辑器关窗 state → EditBatch 写回工程 + 免重启缓存失效 */
+  syncEditorState: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/live/sync-editor-state', body || {}),
   play: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/play', body || {}),
   seek: (name, position) => post('/api/projects/' + encodeURIComponent(name) + '/seek', { position: Number(position) || 0 }),
   /* P86j：预热实时宿主（打开工程后后台跑，第一次点宿主播不用等冷启动） */

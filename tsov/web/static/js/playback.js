@@ -441,8 +441,13 @@ export async function playHost() {
     toast(t('正在启动音频引擎…'));
     const r = await api.play(store.project, body);
     if (r && r.mode === 'live') {
-      if (r.device_fallback) toast(t('独占模式不可用，已用共享模式播放（延迟可能略高）'));
-      else toast(t('实时播放中（sidecar；⏹ 停止）…'));
+      if (Array.isArray(r.skipped_offline_effects) && r.skipped_offline_effects.length) {
+        toast(t('实时播放中（内置效果仅离线导出生效：') + r.skipped_offline_effects.join('、') + t('）'));
+      } else if (r.device_fallback) {
+        toast(t('独占模式不可用，已用共享模式播放（延迟可能略高）'));
+      } else {
+        toast(t('实时播放中（sidecar；⏹ 停止）…'));
+      }
     } else {
       toast(t('宿主播放完毕（') + r.duration + 's）');
     }
@@ -555,7 +560,10 @@ export function init(opts) {
     setMetronome(!store.metronome);
     toast(store.metronome ? t('节拍器开') : t('节拍器关'));
   });
-  bus.on('editor_closed', () => { rerender({ autoPlay: true }); });   /* P62b：插件界面关闭 → 自动重渲；P62b-6（Ⓑ）：成功后自动试听 */
+  bus.on('editor_closed', (d) => {
+    if (d && d.mode === 'live') return;
+    rerender({ autoPlay: true });
+  });   /* P62b：离线界面关闭 → 自动重渲；W3 live 模式免重启同步、不打断实时播放 */
   bus.on('markers', () => {
     if (loopBtn) loopBtn.classList.toggle('on', store.loopOn);
     if (metroBtn) metroBtn.classList.toggle('on', store.metronome);

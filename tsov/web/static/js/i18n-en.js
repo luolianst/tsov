@@ -1245,4 +1245,12 @@ export const EN = {
   '音频与服务端连通正常': 'Audio context & backend check passed',
   '浏览器 AudioContext 不可用，请检查输出设备或权限': 'Browser AudioContext unavailable — check audio device or permissions',
   '轨道列表': 'Track list',
+  /* W3（A4）：live 效果器与多窗口调音 */
+  '已保存插件状态（免重启同步）': 'Plugin state saved (hot-synced without restart)',
+  '实时插件界面已打开 —— 可直接点播放/循环边听边调，支持多窗口同时打开': 'Live plugin editor opened — press Play/Loop to audition changes in real time; multiple windows supported',
+  '打开效果器界面': 'Open effect editor',
+  '实时效果器界面已打开 —— 可直接边播边调箱模/参数，支持多窗口同时打开': 'Live effect editor opened — tweak amp/params while playing; multiple windows supported',
+  '打开该 VST3 效果器界面（支持边播边调与多窗口同时打开）': 'Open this VST3 effect editor (supports live tweaking & multiple windows)',
+  '实时播放中（内置效果仅离线导出生效：': 'Live playback active (built-in offline effects apply on render/export: ',
+  '）': ')',
 };

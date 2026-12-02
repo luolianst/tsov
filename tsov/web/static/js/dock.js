@@ -7,7 +7,7 @@ import { api } from './api.js';
 import { store, setError, setSelection, refTag } from './state.js';
 import { themeName, trackColorFor } from './theme.js';
 import { initChain, enterChain } from './chain.js';
-import { openPluginEditor } from './warnings.js';
+import { openEffectEditor, openPluginEditor } from './warnings.js';
 import { askDialog } from './dialog.js';
 
 let dockEl = null, chanPane = null, fxPane = null, srcPane = null, mixPane = null, hintEl = null;
@@ -118,6 +118,17 @@ function renderFx() {
     gear.title = t('编辑该效果参数（范围=注册表；一命令提交，可撤销）');
     gear.onclick = (e) => { e.stopPropagation(); fxEdit = (fxEdit === i ? null : i); renderFx(); };
     slot.appendChild(gear);
+    if (fx.type === 'vst3' && (isTrackTarget || fxTarget.mode === 'master')) {
+      const edBtn = document.createElement('button');
+      edBtn.className = 'fx-ed';
+      edBtn.textContent = '🎛';
+      edBtn.title = t('打开该 VST3 效果器界面（支持边播边调与多窗口同时打开）');
+      edBtn.onclick = (e) => {
+        e.stopPropagation();
+        openEffectEditor(tbase.target, isTrackTarget ? cur.index : 0, i);
+      };
+      slot.appendChild(edBtn);
+    }
     slot.appendChild(x);
     wrap.appendChild(slot);
     if (i < chain.length - 1) {

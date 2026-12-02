@@ -1276,11 +1276,11 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .src-lib-item[draggable="true"] { cursor: grab; }
 .src-lib-item[draggable="true"]:active { cursor: grabbing; }
 
-.fx-gear {
-  border: none; background: none; cursor: pointer; font-size: 12px;
+.fx-gear, .fx-ed {
+  border: none; background: none; cursor: pointer; font-size: var(--fs-md);
   padding: 0 2px; opacity: 0.75;
 }
-.fx-gear:hover { opacity: 1; }
+.fx-gear:hover, .fx-ed:hover { opacity: 1; }
 .fx-edit {
   margin: 8px 10px 4px; padding: 8px 10px; border: 1px solid var(--border);
   border-radius: var(--r-card); background: var(--bg-elev);
