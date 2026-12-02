@@ -1103,6 +1103,20 @@ class LiveTransport:
             f"效果槽 {score_fx_idx} 不是可进入实时宿主的 VST3 效果"
         )
 
+    def _keep_device_for_editor(self, client: HostClient) -> None:
+        """Keep audio running while a plugin editor is open for live auditioning."""
+
+        if self._release_timer is not None:
+            self._release_timer.cancel()
+            self._release_timer = None
+        if self._stop.is_set() and hasattr(client, "transport"):
+            try:
+                self._acquire_device(client)
+            except Exception:  # noqa: BLE001 —— 设备暂忙时仍允许纯界面编辑
+                pass
+            if self._client is client:
+                self._schedule_idle_shutdown(client, self._play_gen)
+
     def open_instrument_editor(self, score, track_idx: int) -> dict[str, Any]:
         """Open a track instrument in the active ``tsov-host`` sidecar."""
 
@@ -1132,10 +1146,7 @@ class LiveTransport:
             )
             if not isinstance(result, dict):
                 raise LiveEditorError("实时宿主 open_editor 未返回状态对象")
-            if self._stop.is_set() and hasattr(client, "transport"):
-                self._release_device()
-                if self._client is client:
-                    self._schedule_idle_shutdown(client, self._play_gen)
+            self._keep_device_for_editor(client)
             return {
                 **result,
                 "ok": bool(result.get("ok", True)),
@@ -1191,10 +1202,7 @@ class LiveTransport:
             )
             if not isinstance(result, dict):
                 raise LiveEditorError("实时宿主 open_editor 未返回状态对象")
-            if self._stop.is_set() and hasattr(client, "transport"):
-                self._release_device()
-                if self._client is client:
-                    self._schedule_idle_shutdown(client, self._play_gen)
+            self._keep_device_for_editor(client)
             return {
                 **result,
                 "ok": bool(result.get("ok", True)),
@@ -1329,6 +1337,17 @@ class LiveTransport:
                 fx_index=host_fx,
             )
             epoch = note_editor_saved(plugin, str(source.resolve()))
+            if self._stop.is_set() and hasattr(client, "transport"):
+                editor_status_fn = getattr(client, "editor_status", None)
+                ed = {}
+                if callable(editor_status_fn):
+                    try:
+                        ed = editor_status_fn() or {}
+                    except Exception:  # noqa: BLE001
+                        ed = {}
+                if not (bool(ed.get("open")) or bool(ed.get("windows"))):
+                    self._schedule_release()
+                    self._schedule_idle_shutdown(client, self._play_gen)
             pid = getattr(getattr(client, "proc", None), "pid", None)
             return {
                 **(loaded if isinstance(loaded, dict) else {}),

@@ -941,18 +941,19 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
     const juce::CriticalSection::ScopedTryLockType effectsGuard(effectsLock);
     const auto effectsSafe = effectsGuard.isLocked();
 
-    if (playing.load() && !tracks.empty())
+    const auto isPlaying = playing.load();
+    if (! tracks.empty())
     {
-        const auto start = playhead.load();
+        const auto start = isPlaying ? playhead.load() : 0;
         const auto blockEnd = start + numSamples;
 
         for (auto& track : tracks)
         {
             if (track->mute || (track->plugin == nullptr && track->sf2 == nullptr && track->audio == nullptr))
                 continue;
-
-            const juce::SpinLock::ScopedTryLockType eventLock(track->eventsLock);
-            if (! eventLock.isLocked())
+            // Stopped transport still processes live VST3 instruments so GUI keyboard
+            // auditioning and effect tails stay audible while editing plugin windows.
+            if (! isPlaying && track->plugin == nullptr)
                 continue;
 
             if (track->buffer.getNumChannels() < 2 || track->buffer.getNumSamples() < numSamples)
@@ -961,13 +962,20 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
             track->buffer.clear();
             track->midi.clear();
 
-            while (track->eventCursor < track->events.size()
-                   && track->events[track->eventCursor].sample < blockEnd)
+            if (isPlaying)
             {
-                const auto& event = track->events[track->eventCursor];
-                const auto offset = (int) juce::jlimit<int64_t>((int64_t) 0, (int64_t) (numSamples - 1), event.sample - start);
-                track->midi.addEvent(event.message, offset);
-                ++track->eventCursor;
+                const juce::SpinLock::ScopedTryLockType eventLock(track->eventsLock);
+                if (! eventLock.isLocked())
+                    continue;
+
+                while (track->eventCursor < track->events.size()
+                       && track->events[track->eventCursor].sample < blockEnd)
+                {
+                    const auto& event = track->events[track->eventCursor];
+                    const auto offset = (int) juce::jlimit<int64_t>((int64_t) 0, (int64_t) (numSamples - 1), event.sample - start);
+                    track->midi.addEvent(event.message, offset);
+                    ++track->eventCursor;
+                }
             }
 
             if (track->audio != nullptr)

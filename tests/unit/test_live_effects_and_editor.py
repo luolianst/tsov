@@ -714,3 +714,41 @@ def test_idle_shutdown_skips_when_editor_window_open(monkeypatch):
     time.sleep(0.22)
     assert client.stopped is True
     assert transport._client is None
+
+
+def test_open_editor_acquires_device_and_sync_schedules_release(tmp_path, monkeypatch):
+    from tsov.webapp.live_transport import LiveTransport
+    from tsov.webapp.state import EventBus
+
+    monkeypatch.setenv("TSOV_LIVE_RELEASE_DELAY", "0.05")
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    project = _Project(_score(plugin, None, master=False), tmp_path)
+
+    class _TransportSpyClient(_FakeClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.actions: list[str] = []
+
+        def transport(self, action, **params):
+            self.actions.append(str(action))
+            return {"ok": True, "sampleRate": 44100.0, "blockSize": 128}
+
+    fake = _TransportSpyClient()
+    transport = LiveTransport(EventBus())
+    _bind_transport(transport, project, fake, tmp_path / "manifest.json")
+
+    res = transport.open_instrument_editor(project.score, 0)
+    transport._cancel_idle_shutdown()
+    assert res["ok"] is True
+    assert "acquire_device" in fake.actions
+    assert "release_device" not in fake.actions
+
+    state = tmp_path / "saved.state"
+    state.write_bytes(b"ok")
+    fake.editor_status_result = {"open": False, "windows": []}
+    transport.sync_editor_state(project, "instrument", 0, 0, str(state))
+    transport._cancel_idle_shutdown()
+    import time
+
+    time.sleep(0.15)
+    assert "release_device" in fake.actions
