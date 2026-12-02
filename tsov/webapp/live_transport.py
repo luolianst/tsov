@@ -23,11 +23,18 @@ import soundfile as sf
 
 from ..host.audio_source import AudioClipSource
 from ..host.cache import StemStore
+from ..host.effect import resolve_vst3_binary
 from ..host.freeze import freeze_state
 from ..host.host_client import HostClient
 from ..host.live import score_to_graph
+from ..host.live_editor import (
+    LiveEditorError,
+    LiveEditorUnavailable,
+    register_live_editor_provider,
+    unregister_live_editor_provider,
+)
 from ..host.sfizz_state import ensure_sfizz_state
-from ..host.vst_worker import editor_state_path
+from ..host.vst_worker import editor_state_path, note_editor_saved
 from ..midi.export import DRUM_BANK, GM_PROGRAMS
 from .helpers import score_duration
 from .state import EventBus
@@ -126,7 +133,11 @@ class LiveTransport:
         self._project_name = ""
         self._manifest: Path | None = None
         self._manifest_tracks: list[dict[str, Any]] = []
+        self._manifest_master_effects: list[dict[str, Any]] = []
+        self._manifest_state_signatures: dict[tuple[str, int, int], tuple | None] = {}
+        self._skipped_offline_effects: list[str] = []
         self._selected: list[int] = []
+        self._active_project = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._stop.set()          # 初始=未播放（prewarm 用它判断能不能动设备）
@@ -139,9 +150,128 @@ class LiveTransport:
 
     # ---------------- lifecycle ----------------
 
+    def activate_project(self, project) -> None:
+        """Remember the Web project that editor buttons should target."""
+
+        with self._lock:
+            self._active_project = project
+
+    def sync_live_state(self, project) -> dict[str, Any] | None:
+        """Project callback: apply tunable/effect changes without process restart."""
+
+        with self._lock:
+            if self._client is None or self._project_name != project.name:
+                return None
+            self._ensure_client(project)
+            return {
+                "ok": True,
+                "mode": "live",
+                "skipped_offline_effects": list(self._skipped_offline_effects),
+            }
+
+    @staticmethod
+    def _numeric_params(raw: dict | None) -> dict[str, float]:
+        return {
+            str(key): float(value)
+            for key, value in dict(raw or {}).items()
+            if isinstance(value, (int, float)) and not isinstance(value, str)
+        }
+
+    @staticmethod
+    def _resolve_existing_state(raw: str | Path | None, project) -> str | None:
+        if not raw:
+            return None
+        path = Path(str(raw))
+        if not path.is_absolute():
+            path = project.root / path
+        try:
+            return str(path.resolve()) if path.is_file() else None
+        except OSError:
+            return None
+
+    def _editor_state_for(
+        self,
+        project,
+        *,
+        plugin: str,
+        target: str,
+        track_idx: int,
+        fx_idx: int,
+    ) -> Path:
+        digest = hashlib.sha1(
+            f"{project.name}|{target}|{track_idx}|{fx_idx}|{plugin}".encode("utf-8")
+        ).hexdigest()[:12]
+        stem = "".join(
+            ch if ch.isalnum() or ch in "-_." else "_" for ch in Path(plugin).stem
+        )[:48] or "plugin"
+        root = project.root.parent / ".tsov-editor"
+        root.mkdir(parents=True, exist_ok=True)
+        return root / f"{stem}-{digest}.state"
+
+    def _manifest_effects_for(
+        self,
+        project,
+        effects: list,
+        *,
+        target: str,
+        track_idx: int,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for fx_idx, fx in enumerate(effects or []):
+            kind = str(getattr(fx, "type", "") or "").strip()
+            if kind != "vst3":
+                label = f"{target}[{track_idx}] / [{fx_idx}] {kind or 'unknown'}"
+                self._skipped_offline_effects.append(
+                    f"{label}：内置效果仅离线导出生效"
+                )
+                continue
+            raw_params = dict(getattr(fx, "params", None) or {})
+            raw_plugin = str(raw_params.get("path") or "").strip()
+            if not raw_plugin:
+                raise LiveUnsupported(
+                    f"{target}[{track_idx}] 效果槽 [{fx_idx}] 是 VST3 但缺少插件路径"
+                )
+            plugin = resolve_vst3_binary(raw_plugin)
+            try:
+                plugin = str(Path(plugin).resolve())
+            except OSError:
+                plugin = str(plugin)
+            if not Path(plugin).exists():
+                raise LiveUnsupported(
+                    f"{target}[{track_idx}] 效果槽 [{fx_idx}] VST3 不存在：{raw_plugin}"
+                )
+            state_path = self._resolve_existing_state(raw_params.get("state_path"), project)
+            if state_path is None:
+                fallback = self._editor_state_for(
+                    project,
+                    plugin=plugin,
+                    target=target,
+                    track_idx=track_idx,
+                    fx_idx=fx_idx,
+                )
+                if fallback.is_file():
+                    state_path = str(fallback.resolve())
+                else:
+                    fallback = editor_state_path(plugin)
+                    if fallback.is_file():
+                        state_path = str(fallback.resolve())
+            item: dict[str, Any] = {
+                "type": "vst3",
+                "plugin": plugin,
+                "params": self._numeric_params(raw_params),
+                "bypass": not bool(getattr(fx, "enabled", True)),
+                "name": Path(plugin).stem or f"effect-{fx_idx + 1}",
+            }
+            if state_path:
+                item["state"] = state_path
+            out.append(item)
+        return out
+
     def _manifest_for(self, project) -> tuple[list[dict[str, Any]], list[int]]:
         tracks: list[dict[str, Any]] = []
+        master_effects: list[dict[str, Any]] = []
         selected: list[int] = []
+        self._skipped_offline_effects = []
         sample_rate = int(float(os.environ.get("TSOV_LIVE_SAMPLE_RATE", "44100")))
         for index, track in enumerate(project.score.tracks):
             kind = str(getattr(track, "kind", "midi") or "midi")
@@ -157,6 +287,14 @@ class LiveTransport:
                     "pan": float(track.pan),
                     "note": 60,
                 })
+                effects = self._manifest_effects_for(
+                    project,
+                    list(getattr(track.instrument, "effects", None) or []),
+                    target="track",
+                    track_idx=index,
+                )
+                if effects:
+                    tracks[-1]["effects"] = effects
                 selected.append(index)
                 continue
             if kind != "midi":
@@ -178,6 +316,7 @@ class LiveTransport:
                     "pan": float(track.pan),
                     "note": 60,
                 })
+                # Frozen assets already contain the offline effect chain.
                 selected.append(index)
                 continue
             if not track.notes:
@@ -204,10 +343,22 @@ class LiveTransport:
                 if plugin is None or not plugin.exists():
                     raise LiveUnsupported(f"VST3 插件不存在：{track.name} / {program}")
                 if state_path is None:
-                    saved = editor_state_path(str(plugin))
+                    saved = self._editor_state_for(
+                        project,
+                        plugin=str(plugin),
+                        target="instrument",
+                        track_idx=index,
+                        fx_idx=0,
+                    )
+                    if not saved.is_file():
+                        saved = editor_state_path(str(plugin))
                     if saved.is_file():
-                        state_path = str(saved)
-                item.update({"type": "vst3", "plugin": str(plugin)})
+                        state_path = str(saved.resolve())
+                item.update({
+                    "type": "vst3",
+                    "plugin": str(plugin),
+                    "params": self._numeric_params(getattr(track.instrument, "params", None)),
+                })
                 if state_path:
                     item["state"] = state_path
             elif program.startswith("vst2:") or program.lower().endswith(".dll"):
@@ -251,9 +402,24 @@ class LiveTransport:
                     }
                 )
 
+            effects = self._manifest_effects_for(
+                project,
+                list(getattr(track.instrument, "effects", None) or []),
+                target="track",
+                track_idx=index,
+            )
+            if effects:
+                item["effects"] = effects
             tracks.append(item)
             selected.append(index)
 
+        master_effects = self._manifest_effects_for(
+            project,
+            list(getattr(getattr(project.score, "master", None), "effects", None) or []),
+            target="master",
+            track_idx=0,
+        )
+        self._manifest_master_effects = master_effects
         if not selected:
             raise LiveUnsupported("工程没有可实时播放的 MIDI 轨")
         return tracks, selected
@@ -315,13 +481,218 @@ class LiveTransport:
                 continue
         return removed
 
+    @staticmethod
+    def _manifest_document(
+        tracks: list[dict[str, Any]],
+        master_effects: list[dict[str, Any]],
+    ) -> list[dict[str, Any]] | dict[str, list[dict[str, Any]]]:
+        """Preserve the historical array form unless master effects need the object form."""
+
+        if master_effects:
+            return {"tracks": tracks, "master_effects": master_effects}
+        return tracks
+
+    @staticmethod
+    def _read_manifest_parts(
+        data: Any,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if isinstance(data, list):
+            return [dict(x) for x in data if isinstance(x, dict)], []
+        if isinstance(data, dict):
+            tracks = [dict(x) for x in data.get("tracks") or [] if isinstance(x, dict)]
+            master = [dict(x) for x in data.get("master_effects") or [] if isinstance(x, dict)]
+            return tracks, master
+        return [], []
+
+    @staticmethod
+    def _state_signature(item: dict[str, Any]) -> tuple[str, int, int] | None:
+        raw = str(item.get("state") or "").strip()
+        if not raw:
+            return None
+        path = Path(raw)
+        try:
+            st = path.stat()
+            return str(path.resolve()), int(st.st_mtime_ns), int(st.st_size)
+        except OSError:
+            return None
+
+    @classmethod
+    def _state_signatures(
+        cls,
+        tracks: list[dict[str, Any]],
+        master_effects: list[dict[str, Any]],
+    ) -> dict[tuple[str, int, int], tuple | None]:
+        out: dict[tuple[str, int, int], tuple | None] = {}
+        for engine_track, item in enumerate(tracks):
+            if str(item.get("type") or "") == "vst3":
+                out[("track", engine_track, 0)] = cls._state_signature(item)
+            for fx_index, fx in enumerate(item.get("effects") or []):
+                out[("effect", engine_track, fx_index)] = cls._state_signature(fx)
+        for fx_index, fx in enumerate(master_effects):
+            out[("master_effect", 0, fx_index)] = cls._state_signature(fx)
+        return out
+
+    @classmethod
+    def _structural_signature(
+        cls,
+        tracks: list[dict[str, Any]],
+        master_effects: list[dict[str, Any]],
+    ) -> tuple:
+        def plugin_chain(item: dict[str, Any]) -> tuple:
+            return tuple(
+                (
+                    str(fx.get("type") or ""),
+                    str(fx.get("plugin") or ""),
+                )
+                for fx in (item.get("effects") or [])
+            )
+
+        track_sig = tuple(
+            (
+                str(item.get("type") or ""),
+                str(item.get("plugin") or ""),
+                str(item.get("soundfont") or ""),
+                int(item.get("bank", 0) or 0),
+                int(item.get("program", 0) or 0),
+                str(item.get("path") or ""),
+                plugin_chain(item),
+            )
+            for item in tracks
+        )
+        master_sig = tuple(
+            (str(fx.get("type") or ""), str(fx.get("plugin") or ""))
+            for fx in master_effects
+        )
+        return track_sig, master_sig
+
+    def _apply_manifest_hot_updates(
+        self,
+        client: HostClient,
+        previous_tracks: list[dict[str, Any]],
+        current_tracks: list[dict[str, Any]],
+        previous_master: list[dict[str, Any]],
+        current_master: list[dict[str, Any]],
+        previous_state_signatures: dict[tuple[str, int, int], tuple | None],
+        current_state_signatures: dict[tuple[str, int, int], tuple | None],
+    ) -> list[str]:
+        """Push only params/bypass/state deltas; structure must already match."""
+
+        actions: list[str] = []
+
+        def update_slot(
+            old: dict[str, Any],
+            new: dict[str, Any],
+            *,
+            target: str,
+            engine_track: int,
+            fx_index: int,
+        ) -> None:
+            old_params = dict(old.get("params") or {})
+            new_params = dict(new.get("params") or {})
+            if old_params != new_params:
+                client.apply_params(target, new_params, track=engine_track, fx_index=fx_index)
+                actions.append(f"{target}:{engine_track}:{fx_index}:params")
+            state_key = (target, engine_track, fx_index)
+            if (
+                previous_state_signatures.get(state_key)
+                != current_state_signatures.get(state_key)
+                and new.get("state")
+            ):
+                client.load_state(
+                    target,
+                    str(new["state"]),
+                    track=engine_track,
+                    fx_index=fx_index,
+                )
+                actions.append(f"{target}:{engine_track}:{fx_index}:state")
+            if "bypass" in old or "bypass" in new:
+                old_bypass = bool(old.get("bypass", False))
+                new_bypass = bool(new.get("bypass", False))
+                if old_bypass != new_bypass:
+                    client.set_effect_bypass(
+                        target,
+                        fx_index,
+                        new_bypass,
+                        track=engine_track,
+                    )
+                    actions.append(f"{target}:{engine_track}:{fx_index}:bypass")
+
+        for engine_track, (old_item, new_item) in enumerate(
+            zip(previous_tracks, current_tracks)
+        ):
+            if str(new_item.get("type") or "") == "vst3":
+                update_slot(
+                    old_item,
+                    new_item,
+                    target="track",
+                    engine_track=engine_track,
+                    fx_index=0,
+                )
+            old_effects = list(old_item.get("effects") or [])
+            new_effects = list(new_item.get("effects") or [])
+            for fx_index, (old_fx, new_fx) in enumerate(zip(old_effects, new_effects)):
+                update_slot(
+                    old_fx,
+                    new_fx,
+                    target="effect",
+                    engine_track=engine_track,
+                    fx_index=fx_index,
+                )
+
+        for fx_index, (old_fx, new_fx) in enumerate(zip(previous_master, current_master)):
+            update_slot(
+                old_fx,
+                new_fx,
+                target="master_effect",
+                engine_track=0,
+                fx_index=fx_index,
+            )
+        return actions
+
     def _ensure_client(self, project) -> HostClient:
+        self.activate_project(project)
         if self._client is not None and self._project_name == project.name:
+            previous_tracks = list(self._manifest_tracks)
+            previous_master_effects = list(self._manifest_master_effects)
+            previous_state_signatures = dict(self._manifest_state_signatures)
             self._validate_live_sources(project)
-            tracks, _selected = self._manifest_for(project)
-            if tracks == self._manifest_tracks:
-                self._prune_assets(project, tracks)
-                return self._client
+            tracks, selected = self._manifest_for(project)
+            master_effects = list(self._manifest_master_effects)
+            current_state_signatures = self._state_signatures(tracks, master_effects)
+            if self._structural_signature(tracks, master_effects) == self._structural_signature(
+                previous_tracks,
+                previous_master_effects,
+            ):
+                try:
+                    self._apply_manifest_hot_updates(
+                        self._client,
+                        previous_tracks,
+                        tracks,
+                        previous_master_effects,
+                        master_effects,
+                        previous_state_signatures,
+                        current_state_signatures,
+                    )
+                except Exception as exc:  # noqa: BLE001 - old sidecar/no method => rebuild
+                    self._last_error = (
+                        f"live hot-update failed, rebuilding sidecar: {type(exc).__name__}: {exc}"
+                    )
+                else:
+                    self._manifest_tracks = tracks
+                    self._manifest_master_effects = master_effects
+                    self._manifest_state_signatures = current_state_signatures
+                    self._selected = selected
+                    if self._manifest is not None:
+                        self._manifest.write_text(
+                            json.dumps(
+                                self._manifest_document(tracks, master_effects),
+                                ensure_ascii=False,
+                                indent=2,
+                            ),
+                            encoding="utf-8",
+                        )
+                    self._prune_assets(project, tracks)
+                    return self._client
             # manifest 级变化（音频 clip / 冻结资产）不进食活图 → 必须重建 sidecar。
         self._shutdown_client()
 
@@ -330,7 +701,15 @@ class LiveTransport:
         out_dir = project.root.parent / ".tsov-live"
         out_dir.mkdir(parents=True, exist_ok=True)
         manifest = out_dir / f"{project.name}-{uuid.uuid4().hex[:8]}.json"
-        manifest.write_text(json.dumps(tracks, ensure_ascii=False, indent=2), encoding="utf-8")
+        master_effects = list(self._manifest_master_effects)
+        manifest.write_text(
+            json.dumps(
+                self._manifest_document(tracks, master_effects),
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
         device = os.environ.get("TSOV_LIVE_DEVICE", "GP-50")
         sample_rate = float(os.environ.get("TSOV_LIVE_SAMPLE_RATE", "44100"))
@@ -371,11 +750,14 @@ class LiveTransport:
             self._last_error = f"独占设备不可用，已回退 {used_type}（共享模式）"
         if len(selected) == len(project.score.tracks):
             project.attach_live(client)
+            project._live_sync_callback = self.sync_live_state
         self._client = client
         self._project = project
         self._project_name = project.name
         self._manifest = manifest
         self._manifest_tracks = tracks
+        self._manifest_master_effects = master_effects
+        self._manifest_state_signatures = self._state_signatures(tracks, master_effects)
         self._selected = selected
         return client
 
@@ -390,6 +772,9 @@ class LiveTransport:
         self._project = None
         self._project_name = ""
         self._manifest_tracks = []
+        self._manifest_master_effects = []
+        self._manifest_state_signatures = {}
+        self._skipped_offline_effects = []
         self._selected = []
         self._loop = None
         self._stop.set()
@@ -408,6 +793,7 @@ class LiveTransport:
                 pass
         if old_project is not None and getattr(old_project, "_live_client", None) is old:
             old_project._live_client = None
+            old_project._live_sync_callback = None
         if self._manifest is not None:
             self._manifest.unlink(missing_ok=True)
             self._manifest = None
@@ -558,6 +944,8 @@ class LiveTransport:
                 "device_type": self._device_type,
                 "device_fallback": bool(self._device_type and self._device_type != self._device_types()[0]),
             }
+            if self._skipped_offline_effects:
+                payload["skipped_offline_effects"] = list(self._skipped_offline_effects)
             self.bus.publish(project.name, "playback_start", {
                 "duration": duration, "start": float(start),
                 "loop": list(loop) if loop else None, "mode": "live",
@@ -634,6 +1022,416 @@ class LiveTransport:
             self._shutdown_client()
         return {"ok": True}
 
+    # ---------------- live editor provider protocol ----------------
+
+    def _editor_project(self) -> Any | None:
+        return self._active_project if self._active_project is not None else self._project
+
+    def _engine_track(self, score_track_idx: int) -> int:
+        try:
+            return self._selected.index(int(score_track_idx))
+        except ValueError as exc:
+            raise LiveEditorUnavailable(
+                f"轨 {score_track_idx} 未进入当前实时图，无法打开 live 编辑器"
+            ) from exc
+
+    @staticmethod
+    def _track_vst3_plugin(project, track_idx: int) -> str:
+        if not (0 <= track_idx < len(project.score.tracks)):
+            raise LiveEditorError(f"轨下标越界：{track_idx}（共 {len(project.score.tracks)} 轨）")
+        program = str(getattr(project.score.tracks[track_idx].instrument, "program", "") or "")
+        if not program.startswith("vst3:"):
+            raise LiveEditorUnavailable(
+                f"轨 {track_idx} 不是 VST3 音源（program={program!r}）"
+            )
+        return program[len("vst3:"):]
+
+    @staticmethod
+    def _effect_vst3_plugin(project, target: str, track_idx: int, fx_idx: int) -> str:
+        if target == "master":
+            effects = list(getattr(getattr(project.score, "master", None), "effects", None) or [])
+        else:
+            if not (0 <= track_idx < len(project.score.tracks)):
+                raise LiveEditorError(f"轨下标越界：{track_idx}")
+            effects = list(project.score.tracks[track_idx].instrument.effects or [])
+        if not (0 <= fx_idx < len(effects)):
+            raise LiveEditorError(
+                f"效果槽越界：{fx_idx}（{'master' if target == 'master' else f'track[{track_idx}]'} 共 {len(effects)} 个）"
+            )
+        eff = effects[fx_idx]
+        if str(getattr(eff, "type", "") or "") != "vst3":
+            raise LiveEditorUnavailable(
+                f"效果槽 {fx_idx} 不是 VST3（type={getattr(eff, 'type', None)!r}）"
+            )
+        plugin = str((getattr(eff, "params", None) or {}).get("path") or "").strip()
+        if not plugin:
+            raise LiveEditorError(f"VST3 效果槽 {fx_idx} 缺少 path")
+        return plugin
+
+    @staticmethod
+    def _host_effect_index(project, target: str, track_idx: int, score_fx_idx: int) -> int:
+        """Map score-chain index to the sidecar's VST3-only effect-chain index."""
+
+        if target == "master":
+            effects = list(getattr(getattr(project.score, "master", None), "effects", None) or [])
+        else:
+            if not (0 <= track_idx < len(project.score.tracks)):
+                raise LiveEditorError(f"轨下标越界：{track_idx}")
+            effects = list(project.score.tracks[track_idx].instrument.effects or [])
+        if not (0 <= score_fx_idx < len(effects)):
+            raise LiveEditorError(f"效果槽越界：{score_fx_idx}")
+        host_index = 0
+        for idx, eff in enumerate(effects):
+            if (
+                str(getattr(eff, "type", "") or "") != "vst3"
+                or not str((getattr(eff, "params", None) or {}).get("path") or "").strip()
+            ):
+                continue
+            if idx == score_fx_idx:
+                return host_index
+            host_index += 1
+        raise LiveEditorUnavailable(
+            f"效果槽 {score_fx_idx} 不是可进入实时宿主的 VST3 效果"
+        )
+
+    def open_instrument_editor(self, score, track_idx: int) -> dict[str, Any]:
+        """Open a track instrument in the active ``tsov-host`` sidecar."""
+
+        del score  # command-layer copies are not the active project identity
+        with self._lock:
+            project = self._editor_project()
+            if project is None:
+                raise LiveEditorUnavailable("没有活动工程，无法打开实时插件编辑器")
+            plugin = self._track_vst3_plugin(project, int(track_idx))
+            try:
+                client = self._ensure_client(project)
+            except Exception as exc:  # noqa: BLE001
+                raise LiveEditorUnavailable(f"实时宿主未就绪：{exc}") from exc
+            engine_track = self._engine_track(int(track_idx))
+            state_path = self._editor_state_for(
+                project,
+                plugin=plugin,
+                target="instrument",
+                track_idx=int(track_idx),
+                fx_idx=0,
+            )
+            result = client.open_editor(
+                "track",
+                track=engine_track,
+                fx_index=0,
+                state_path=str(state_path),
+            )
+            if not isinstance(result, dict):
+                raise LiveEditorError("实时宿主 open_editor 未返回状态对象")
+            if self._stop.is_set() and hasattr(client, "transport"):
+                self._release_device()
+                if self._client is client:
+                    self._schedule_idle_shutdown(client, self._play_gen)
+            return {
+                **result,
+                "ok": bool(result.get("ok", True)),
+                "mode": "live",
+                "target": "instrument",
+                "track": engine_track,
+                "score_track": int(track_idx),
+                "fx_index": 0,
+                "state_path": str(state_path),
+            }
+
+    def open_effect_editor(
+        self,
+        score,
+        target: str,
+        track_idx: int,
+        fx_idx: int,
+    ) -> dict[str, Any]:
+        """Open a track/master VST3 effect in the active multi-window sidecar."""
+
+        del score
+        target = str(target or "track").strip()
+        if target == "bus":
+            raise LiveEditorUnavailable("总线效果器暂不支持实时编辑器")
+        if target not in ("track", "master"):
+            raise LiveEditorError(f"未知 effect editor target：{target!r}")
+        with self._lock:
+            project = self._editor_project()
+            if project is None:
+                raise LiveEditorUnavailable("没有活动工程，无法打开实时效果编辑器")
+            plugin = self._effect_vst3_plugin(project, target, int(track_idx), int(fx_idx))
+            try:
+                client = self._ensure_client(project)
+            except Exception as exc:  # noqa: BLE001
+                raise LiveEditorUnavailable(f"实时宿主未就绪：{exc}") from exc
+            engine_track = self._engine_track(int(track_idx)) if target == "track" else 0
+            state_path = self._editor_state_for(
+                project,
+                plugin=plugin,
+                target=target,
+                track_idx=int(track_idx),
+                fx_idx=int(fx_idx),
+            )
+            host_fx = self._host_effect_index(
+                project, target, int(track_idx), int(fx_idx)
+            )
+            host_target = "effect" if target == "track" else "master_effect"
+            result = client.open_editor(
+                host_target,
+                track=engine_track,
+                fx_index=host_fx,
+                state_path=str(state_path),
+            )
+            if not isinstance(result, dict):
+                raise LiveEditorError("实时宿主 open_editor 未返回状态对象")
+            if self._stop.is_set() and hasattr(client, "transport"):
+                self._release_device()
+                if self._client is client:
+                    self._schedule_idle_shutdown(client, self._play_gen)
+            return {
+                **result,
+                "ok": bool(result.get("ok", True)),
+                "mode": "live",
+                "target": target,
+                "track": engine_track,
+                "fx_index": int(fx_idx),
+                "host_fx_index": host_fx,
+                "state_path": str(state_path),
+            }
+
+    def save_live_state(
+        self,
+        target: str,
+        track_idx: int,
+        fx_idx: int,
+        state_path: str,
+    ) -> dict[str, Any]:
+        """Snapshot fresh in-process state without closing the editor/sidecar."""
+
+        with self._lock:
+            project = self._editor_project()
+            client = self._client
+            if project is None or client is None or self._project_name != project.name:
+                raise LiveEditorUnavailable("实时宿主未运行，不能抓取 live state")
+            target = str(target or "instrument").strip()
+            out = Path(state_path).expanduser()
+            out.parent.mkdir(parents=True, exist_ok=True)
+            if target in ("instrument", "track-instrument"):
+                plugin = self._track_vst3_plugin(project, int(track_idx))
+                engine_track = self._engine_track(int(track_idx))
+                result = client.save_state(
+                    "track",
+                    str(out),
+                    track=engine_track,
+                    fx_index=0,
+                )
+            elif target in ("master", "master_effect"):
+                plugin = self._effect_vst3_plugin(project, "master", 0, int(fx_idx))
+                host_fx = self._host_effect_index(project, "master", 0, int(fx_idx))
+                result = client.save_state(
+                    "master_effect",
+                    str(out),
+                    track=0,
+                    fx_index=host_fx,
+                )
+            elif target in ("track", "effect"):
+                plugin = self._effect_vst3_plugin(project, "track", int(track_idx), int(fx_idx))
+                engine_track = self._engine_track(int(track_idx))
+                host_fx = self._host_effect_index(
+                    project, "track", int(track_idx), int(fx_idx)
+                )
+                result = client.save_state(
+                    "effect",
+                    str(out),
+                    track=engine_track,
+                    fx_index=host_fx,
+                )
+            else:
+                raise LiveEditorError(f"未知 live state target：{target!r}")
+            if not out.is_file() or out.stat().st_size <= 0:
+                raise LiveEditorError(f"实时宿主未写出有效 state：{out}")
+            epoch = note_editor_saved(plugin, str(out))
+            return {
+                **(result if isinstance(result, dict) else {}),
+                "ok": True,
+                "mode": "live",
+                "state_path": str(out.resolve()),
+                "editor_epoch": epoch,
+            }
+
+    def sync_editor_state(
+        self,
+        project,
+        target: str,
+        track_idx: int,
+        fx_idx: int,
+        state_path: str,
+    ) -> dict[str, Any]:
+        """Acknowledge an in-process save, invalidate caches, and keep the PID."""
+
+        source = Path(state_path).expanduser()
+        if not source.is_file() or source.stat().st_size <= 0:
+            return {
+                "ok": False,
+                "reason": "state_missing",
+                "state_path": str(source),
+            }
+        target = str(target or "instrument").strip()
+        target = {
+            "track": "instrument",
+            "track_instrument": "instrument",
+            "master_effect": "master",
+            "track_effect": "effect",
+        }.get(target, target)
+        if target == "instrument":
+            plugin = self._track_vst3_plugin(project, int(track_idx))
+        elif target == "master":
+            plugin = self._effect_vst3_plugin(project, "master", 0, int(fx_idx))
+        else:
+            plugin = self._effect_vst3_plugin(project, "track", int(track_idx), int(fx_idx))
+        with self._lock:
+            client = self._client
+            if client is None or self._project_name != project.name:
+                epoch = note_editor_saved(plugin, str(source.resolve()))
+                return {
+                    "ok": True,
+                    "mode": "worker",
+                    "restarted": False,
+                    "reason": "live_not_started",
+                    "state_path": str(source.resolve()),
+                    "editor_epoch": epoch,
+                }
+            if target == "instrument":
+                engine_track = self._engine_track(int(track_idx))
+                host_target = "track"
+                host_fx = 0
+            elif target == "master":
+                engine_track = 0
+                host_target = "master_effect"
+                host_fx = self._host_effect_index(project, "master", 0, int(fx_idx))
+            else:
+                engine_track = self._engine_track(int(track_idx))
+                host_target = "effect"
+                host_fx = self._host_effect_index(
+                    project, "track", int(track_idx), int(fx_idx)
+                )
+            loaded = client.load_state(
+                host_target,
+                str(source.resolve()),
+                track=engine_track,
+                fx_index=host_fx,
+            )
+            epoch = note_editor_saved(plugin, str(source.resolve()))
+            pid = getattr(getattr(client, "proc", None), "pid", None)
+            return {
+                **(loaded if isinstance(loaded, dict) else {}),
+                "ok": True,
+                "mode": "live",
+                "restarted": False,
+                "client_pid": pid,
+                "state_path": str(source.resolve()),
+                "editor_epoch": epoch,
+            }
+
+    def _normalize_editor_windows(self, windows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Expose score indices while retaining sidecar/engine indices."""
+
+        project = self._editor_project()
+        if project is None:
+            return windows
+        out: list[dict[str, Any]] = []
+        for raw in windows:
+            window = dict(raw)
+            target = str(window.get("target") or "")
+            engine_track = int(window.get("track", 0) or 0)
+            host_fx = int(window.get("fx_index", 0) or 0)
+            window["engine_track"] = engine_track
+            if target in ("track", "effect") and 0 <= engine_track < len(self._selected):
+                score_track = int(self._selected[engine_track])
+                window["track"] = score_track
+                if target == "effect" and 0 <= score_track < len(project.score.tracks):
+                    effects = list(project.score.tracks[score_track].instrument.effects or [])
+                    state_path = str(window.get("state_path") or "").strip()
+                    for score_fx, _effect in enumerate(effects):
+                        expected = self._editor_state_for(
+                            project,
+                            plugin=str(
+                                (getattr(_effect, "params", None) or {}).get("path")
+                                or str(window.get("plugin") or "")
+                            ),
+                            target="track",
+                            track_idx=score_track,
+                            fx_idx=score_fx,
+                        )
+                        if state_path and expected.resolve() == Path(state_path).resolve():
+                            window["host_fx_index"] = host_fx
+                            window["fx_index"] = score_fx
+                            break
+            elif target == "master_effect":
+                effects = list(getattr(project.score.master, "effects", None) or [])
+                state_path = str(window.get("state_path") or "").strip()
+                for score_fx, effect in enumerate(effects):
+                    expected = self._editor_state_for(
+                        project,
+                        plugin=str(
+                            (getattr(effect, "params", None) or {}).get("path")
+                            or str(window.get("plugin") or "")
+                        ),
+                        target="master",
+                        track_idx=0,
+                        fx_idx=score_fx,
+                    )
+                    if state_path and expected.resolve() == Path(state_path).resolve():
+                        window["host_fx_index"] = host_fx
+                        window["fx_index"] = score_fx
+                        break
+            out.append(window)
+        return out
+
+    def editor_status(self, project_name: str = "") -> dict[str, Any]:
+        """Merge live multi-window status, falling back to the worker bridge."""
+
+        with self._lock:
+            client = self._client
+            current_name = self._project_name
+        if client is None or (project_name and current_name != project_name):
+            from ..host.vst_worker import editor_status as worker_editor_status
+
+            status = dict(worker_editor_status() or {})
+            status["mode"] = "worker"
+            status["project"] = str(project_name or current_name or "")
+            status["active"] = False
+            status.setdefault("open", False)
+            status.setdefault("path", None)
+            status.setdefault("windows", [])
+            status.setdefault("count", len(status["windows"]))
+            return status
+        try:
+            status = dict(client.editor_status() or {})
+        except Exception as exc:  # noqa: BLE001
+            from ..host.vst_worker import editor_status as worker_editor_status
+
+            status = dict(worker_editor_status() or {})
+            status.update({
+                "mode": "worker",
+                "active": False,
+                "live_error": f"{type(exc).__name__}: {exc}",
+            })
+        else:
+            windows = self._normalize_editor_windows(list(status.get("windows") or []))
+            status["windows"] = windows
+            status["count"] = int(status.get("count", len(windows)) or len(windows))
+            status["open"] = bool(status.get("open", bool(windows)))
+            status["mode"] = "live"
+            status["active"] = True
+            status["client_pid"] = getattr(getattr(client, "proc", None), "pid", None)
+            if "last_closed_epoch" in status and "closed_epoch" not in status:
+                status["closed_epoch"] = status["last_closed_epoch"]
+        status.setdefault("open", False)
+        status.setdefault("path", None)
+        status.setdefault("windows", [])
+        status.setdefault("count", len(status["windows"]))
+        status["project"] = str(project_name or current_name)
+        return status
+
     def seek(self, project_name: str, position: float) -> dict:
         with self._lock:
             client = self._client
@@ -659,7 +1457,8 @@ class LiveTransport:
             if self._manifest is None or not self._manifest.is_file():
                 return {"ok": False, "reason": "manifest_missing"}
 
-            tracks = json.loads(self._manifest.read_text(encoding="utf-8"))
+            manifest_data = json.loads(self._manifest.read_text(encoding="utf-8"))
+            tracks, master_effects = self._read_manifest_parts(manifest_data)
             target = Path(plugin)
             targets = {str(target.resolve())}
             if target.is_dir():
@@ -674,8 +1473,17 @@ class LiveTransport:
                     changed = True
             if not changed:
                 return {"ok": False, "reason": "track_not_found", "plugin": plugin}
-            self._manifest.write_text(json.dumps(tracks, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._manifest.write_text(
+                json.dumps(
+                    self._manifest_document(tracks, master_effects),
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
             self._manifest_tracks = tracks
+            self._manifest_master_effects = master_effects
+            self._manifest_state_signatures = self._state_signatures(tracks, master_effects)
 
             try:
                 previous = client.state()
@@ -758,4 +1566,6 @@ class LiveTransport:
 
     def close(self) -> None:
         with self._lock:
+            unregister_live_editor_provider(self)
             self._shutdown_client()
+            self._active_project = None

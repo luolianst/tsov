@@ -197,10 +197,75 @@ def _apply_load_instrument_preset(track, c: EditCommand) -> str | None:
     return None
 
 
-def _apply_open_instrument_editor(score: Score, c: EditCommand) -> str | None:
-    """P62b：打开 vst3: 音源轨的插件编辑器窗口（过桥；不写谱——副作用在 worker 侧）。
+def _apply_save_instrument_state(track, c: EditCommand) -> str | None:
+    """Persist a live/worker editor snapshot as the track's state preset.
 
-    worker 单窗口锁 / 非 vst3 轨 / worker 不可用 → 错误文本（命令层批语义）。
+    value = ``{"state_path": str, "kind"?: "state"}``.  The score schema stays
+    unchanged: the reference is the existing ``instrument.preset`` field.
+    """
+
+    if _vst3_plugin_path(track) is None:
+        return (
+            "save_instrument_state 仅适用于 vst3: 音源轨"
+            f"（当前 program={track.instrument.program!r}）"
+        )
+    v = c.value if isinstance(c.value, dict) else {}
+    state_path = str(v.get("state_path") or "").strip()
+    if not state_path:
+        return "save_instrument_state 需要 state_path"
+    kind = str(v.get("kind") or "state").strip()
+    if kind != "state":
+        return f"save_instrument_state 仅接受 kind='state'，收到 {kind!r}"
+    track.instrument.preset = {"kind": "state", "path": state_path}
+    return None
+
+
+def _apply_set_effect_state(score: Score, c: EditCommand) -> str | None:
+    """Persist a VST3 effect snapshot through the existing effect.params field."""
+
+    v = c.value if isinstance(c.value, dict) else {}
+    from .mix_fx import _effect_target_list
+
+    target = str(v.get("target") or "track").strip()
+    track = None
+    if target == "track":
+        if (
+            c.track is None
+            or isinstance(c.track, bool)
+            or not isinstance(c.track, int)
+            or not (0 <= c.track < len(score.tracks))
+        ):
+            return f"set_effect_state 轨下标非法：{c.track!r}"
+        track = score.tracks[c.track]
+    effects, err = _effect_target_list(score, track, v)
+    if err:
+        return f"set_effect_state {err}"
+    idx = c.index if c.index is not None else v.get("index")
+    try:
+        idx = int(idx)
+    except (TypeError, ValueError):
+        return f"set_effect_state 需要 index：{idx!r}"
+    if not (0 <= idx < len(effects)):
+        return f"set_effect_state 越界：index {idx}（共 {len(effects)} 个效果）"
+    eff = effects[idx]
+    if str(getattr(eff, "type", "") or "") != "vst3":
+        return f"set_effect_state 仅适用于 vst3 效果（槽 {idx} type={eff.type!r}）"
+    state_path = str(v.get("state_path") or "").strip()
+    if not state_path:
+        return "set_effect_state 需要 state_path"
+    params = dict(getattr(eff, "params", None) or {})
+    params["state_path"] = state_path
+    eff.params = params
+    return None
+
+
+def _apply_open_instrument_editor(score: Score, c: EditCommand) -> str | None:
+    """Open a VST3 instrument editor, preferring the active live sidecar.
+
+    A registered live provider can open multiple in-process sidecar windows while
+    audio keeps playing.  When no live provider handles the track (headless CLI,
+    worker-only Web startup, tests), the historical ``vst_worker`` bridge remains
+    the seamless fallback.
     """
     ti = int(c.track or 0)
     if not (0 <= ti < len(score.tracks)):
@@ -208,12 +273,108 @@ def _apply_open_instrument_editor(score: Score, c: EditCommand) -> str | None:
     prog = str(getattr(score.tracks[ti].instrument, "program", "") or "")
     if not prog.startswith("vst3:"):
         return f"open_instrument_editor 仅适用于 vst3: 音源轨（track[{ti}] program={prog!r}）"
+    v = c.value if isinstance(c.value, dict) else {}
+    from ..live_editor import LiveEditorUnavailable, get_live_editor_provider
+
+    provider = get_live_editor_provider()
+    if provider is not None:
+        try:
+            opened = provider.open_instrument_editor(score, ti)
+            if isinstance(opened, dict):
+                return None
+            return "open_instrument_editor：live provider 未返回状态对象"
+        except LiveEditorUnavailable:
+            pass
+        except (NotImplementedError, AttributeError):
+            pass
+        except Exception as exc:  # noqa: BLE001 - live errors must stay readable
+            return f"open_instrument_editor（live）：{exc}"
+
     from .. import vst_worker
 
-    v = c.value if isinstance(c.value, dict) else {}
     try:
-        vst_worker.open_editor(prog[len("vst3:"):], sr=int(v.get("sr") or 44100))
+        kwargs: dict = {"sr": int(v.get("sr") or 44100)}
+        if v.get("state_path"):
+            kwargs["state_path"] = str(v["state_path"])
+        vst_worker.open_editor(prog[len("vst3:"):], **kwargs)
     except Exception as exc:  # noqa: BLE001 —— worker 侧错误 → 校验错误（同批语义）
         return f"open_instrument_editor：{exc}"
+    return None
+
+
+def _apply_open_effect_editor(score: Score, c: EditCommand) -> str | None:
+    """Open a track/master VST3 effect editor through live-first routing.
+
+    value = ``{"target": "track"|"master", "index": int}``.  Bus effects are
+    deliberately reported as unsupported by the live editor instead of silently
+    falling back to a different target.
+    """
+
+    v = c.value if isinstance(c.value, dict) else {}
+    target = str(v.get("target") or "track").strip()
+    if target == "bus":
+        return "open_effect_editor：总线效果器暂不支持实时编辑器（仅支持轨道/Master VST3）"
+    if target not in ("track", "master"):
+        return f"open_effect_editor：未知 target={target!r}（track / master）"
+
+    idx_raw = c.index if c.index is not None else v.get("index")
+    try:
+        fx_idx = int(idx_raw)
+    except (TypeError, ValueError):
+        return f"open_effect_editor 需要 index：{idx_raw!r}"
+
+    if target == "track":
+        if c.track is None or isinstance(c.track, bool) or not isinstance(c.track, int):
+            return f"open_effect_editor：非法轨下标 {c.track!r}"
+        if not (0 <= c.track < len(score.tracks)):
+            return f"open_effect_editor：轨下标越界：{c.track}"
+        track_idx = int(c.track)
+        effects = score.tracks[track_idx].instrument.effects
+        label = f"track[{track_idx}] {score.tracks[track_idx].name}"
+    else:
+        track_idx = int(c.track or 0)
+        effects = getattr(getattr(score, "master", None), "effects", None)
+        if effects is None:
+            return "open_effect_editor：master 不存在"
+        label = "master"
+
+    if not (0 <= fx_idx < len(effects)):
+        return f"open_effect_editor：效果槽越界 index {fx_idx}（{label} 共 {len(effects)} 个）"
+    eff = effects[fx_idx]
+    if str(getattr(eff, "type", "") or "") != "vst3":
+        return (
+            f"open_effect_editor 仅适用于 VST3 效果器"
+            f"（{label} / 槽 {fx_idx} type={eff.type!r}；内置效果仅离线导出生效）"
+        )
+
+    from ..live_editor import LiveEditorUnavailable, get_live_editor_provider
+
+    provider = get_live_editor_provider()
+    if provider is not None:
+        try:
+            opened = provider.open_effect_editor(score, target, track_idx, fx_idx)
+            if isinstance(opened, dict):
+                return None
+            return "open_effect_editor：live provider 未返回状态对象"
+        except LiveEditorUnavailable:
+            pass
+        except (NotImplementedError, AttributeError):
+            pass
+        except Exception as exc:  # noqa: BLE001
+            return f"open_effect_editor（live）：{exc}"
+
+    params = dict(getattr(eff, "params", None) or {})
+    plugin = str(params.get("path") or "").strip()
+    if not plugin:
+        return f"open_effect_editor：VST3 效果缺少 path（{label} / 槽 {fx_idx}）"
+    from .. import vst_worker
+
+    try:
+        kwargs: dict = {"sr": int(v.get("sr") or 44100)}
+        if v.get("state_path"):
+            kwargs["state_path"] = str(v["state_path"])
+        vst_worker.open_editor(plugin, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        return f"open_effect_editor：无实时编辑器且 standalone plugin-editor 不可用：{exc}"
     return None
 

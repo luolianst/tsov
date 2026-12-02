@@ -128,7 +128,7 @@ def register(app: FastAPI) -> None:
         """命令层批编辑。**拒绝语义契约（W9·P62b-6）**：全部命令被拒 = HTTP 200 +
         `applied:0` + errors（**不做 4xx reject**）——消费方一律按 `applied` / `changed`
         判定，勿以 catch 判失败（C1 实锤坑：旧 catch 为死代码）。
-        副作用型 op（如 open_instrument_editor）成功但谱面无变化 → `applied>0` 且
+         副作用型 op（如 open_instrument_editor / open_effect_editor）成功但谱面无变化 → `applied>0` 且
         `changed:false`：不落盘 / 不记快照 / 不广播（C4 同门槛）。"""
         proj = st().get_project(name)
         batch = EditBatch(label=body.label)

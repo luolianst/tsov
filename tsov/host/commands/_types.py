@@ -30,6 +30,7 @@ class BatchResult:
 _FROZEN_ALLOWED_OPS = {
     "set_track_mix", "rename_track", "set_track_folder", "move_track",
     "remove_track", "add_lane", "remove_lane", "freeze_track", "unfreeze_track",
+    "open_instrument_editor",
 }
 
 

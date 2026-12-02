@@ -20,6 +20,7 @@ import math
 import re
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 from ..core.notes import Note, Voice
@@ -638,15 +639,18 @@ def tool_apply_effect(args: dict) -> str:
 
 
 def tool_fx(args: dict) -> str:
-    """聚合效果链管理入口（add / set_params / remove / preset / apply_card / save_card），经命令层落定并按需注入参数上下文。"""
+    """聚合效果链管理入口（add / set_params / remove / preset / apply_card / save_card / open_editor）。"""
     from ..host.command import EditBatch
     from ..host.effect import inspect_effect_params
     from ..host.preset_apply import build_apply_card_batch, save_card_from_score
 
     action = str(args.get("action") or "").strip().lower()
-    if action not in ("add", "set_params", "remove", "preset", "apply_card", "save_card"):
+    if action not in (
+        "add", "set_params", "remove", "preset", "apply_card", "save_card", "open_editor",
+    ):
         raise ValueError(
-            f"fx action 非法：{action!r}（支持 add / set_params / remove / preset / apply_card / save_card）"
+            f"fx action 非法：{action!r}"
+            "（支持 add / set_params / remove / preset / apply_card / save_card / open_editor）"
         )
     if action == "preset":
         if not args.get("preset"):
@@ -654,6 +658,35 @@ def tool_fx(args: dict) -> str:
         return tool_apply_effect(args)
 
     score = _load(args["score_path"])
+    if action == "open_editor":
+        target, ti, ref, effects, label = _resolve_fx_target(score, args)
+        if target == "bus":
+            raise ValueError("总线效果器暂不支持实时编辑器（仅支持轨道/Master VST3）")
+        if args.get("index") is None:
+            raise ValueError("fx action='open_editor' 需要 index（效果槽下标）")
+        try:
+            idx = int(args["index"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"index 非法：{args.get('index')!r}") from exc
+        if not (0 <= idx < len(effects)):
+            raise ValueError(f"效果槽越界：index {idx}（{label} 共 {len(effects)} 个）")
+        batch = EditBatch(label="fx_open_editor")
+        val = {"target": target, "index": idx}
+        if ref is not None:
+            val["ref"] = ref
+        batch.add(
+            "open_effect_editor",
+            track=ti if target == "track" else 0,
+            index=idx,
+            value=val,
+        )
+        _new_score, result = batch.apply(score)
+        if not result.ok:
+            raise ValueError("；".join(result.errors))
+        eff = effects[idx]
+        plugin = str((getattr(eff, "params", None) or {}).get("path") or eff.type)
+        return f"{label} 已打开效果编辑器：槽 [{idx}] {Path(plugin).stem}（实时优先，worker 兜底）"
+
     if action == "apply_card":
         card_id = str(args.get("card_id") or "").strip()
         if not card_id:
@@ -705,24 +738,82 @@ def tool_fx(args: dict) -> str:
         idx_arg = int(args["index"]) if args.get("index") is not None else None
         raw_tags = args.get("tags")
         tags = [str(x).strip() for x in raw_tags] if isinstance(raw_tags, list) else None
-        card = save_card_from_score(
-            score,
-            role=role,
-            target=target,
-            track=ti,
-            ref=args.get("ref"),
-            index=idx_arg,
-            name=str(args.get("name") or ""),
-            card_id=str(args.get("card_id") or ""),
-            tags=tags,
-            notes=str(args.get("notes") or ""),
-            capture_state=bool(args.get("capture_state", True)),
-        )
+        project_name = str(
+            args.get("_live_project")
+            or (Path(args["score_path"]).parent.name if Path(args["score_path"]).name == "score.json" else "")
+        ).strip()
+        if not project_name:
+            candidate_root = Path(args["score_path"]).parent
+            if any((candidate_root / marker).is_dir() for marker in (".git", ".agent-actions", ".stem-cache")):
+                project_name = candidate_root.name
+        state_override = None
+        live_error = ""
+        live_expected = False
+        snapshot_path: Path | None = None
+        try:
+            try:
+                from ..host.live_editor import get_live_editor_provider
+
+                provider = get_live_editor_provider()
+                status = provider.editor_status(project_name) if provider is not None else {}
+                if (
+                    provider is not None
+                    and str(status.get("mode") or "") == "live"
+                    and bool(status.get("active", True))
+                    and bool(args.get("capture_state", True))
+                ):
+                    live_expected = True
+                    snapshot_path = (
+                        Path(args["score_path"]).parent
+                        / ".tsov-editor"
+                        / f"card-{uuid.uuid4().hex[:10]}.state"
+                    ).resolve()
+                    snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+                    state_override = snapshot_path
+                    if role == "instrument":
+                        provider.save_live_state("instrument", int(ti), 0, str(state_override))
+                    elif target == "master":
+                        provider.save_live_state("master", 0, int(idx_arg), str(state_override))
+                    else:
+                        provider.save_live_state("track", int(ti), int(idx_arg), str(state_override))
+                    if not state_override.is_file() or state_override.stat().st_size <= 0:
+                        raise ValueError("provider 未写出有效 state")
+            except Exception as exc:  # noqa: BLE001 - explicit stale-state warning below
+                if live_expected:
+                    raise ValueError(f"实时编辑器 state 抓取失败：{type(exc).__name__}: {exc}") from exc
+                live_error = f"{type(exc).__name__}: {exc}"
+                state_override = None
+
+            card = save_card_from_score(
+                score,
+                role=role,
+                target=target,
+                track=ti,
+                ref=args.get("ref"),
+                index=idx_arg,
+                name=str(args.get("name") or ""),
+                card_id=str(args.get("card_id") or ""),
+                tags=tags,
+                notes=str(args.get("notes") or ""),
+                capture_state=bool(args.get("capture_state", True)),
+                state_override=state_override,
+            )
+        finally:
+            if snapshot_path is not None:
+                try:
+                    snapshot_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         bp = card.base_preset or {}
         carrier = f"{bp.get('kind', 'none')}+{len(card.param_diff)}参" if bp else f"{len(card.param_diff)}参"
+        live_note = (
+            " ｜ 已抓取实时 state"
+            if state_override is not None
+            else (f" ｜ 实时 state 抓取失败：{live_error}" if live_error else "")
+        )
         return (
             f"已保存预设卡 [{card.card_id}] {card.name}（role={card.role}，"
-            f"plugin={card.plugin_name or card.effect_type}，载体={carrier}）"
+            f"plugin={card.plugin_name or card.effect_type}，载体={carrier}）{live_note}"
         )
 
     target, ti, ref, effects_before, label = _resolve_fx_target(score, args)
@@ -1336,8 +1427,8 @@ def tool_open_instrument_editor(args: dict) -> str:
     tr = score.tracks[ti]
     plugin = str(tr.instrument.program)
     pname = Path(plugin[len("vst3:"):]).stem if plugin.startswith("vst3:") else plugin
-    return (f"已打开插件界面：track[{ti}] {tr.name}（{pname}）——请在窗口内完成交互"
-            f"（如点击界面内按钮）；关闭窗口后重新渲染即可恢复出声。")
+    return (f"已打开插件界面：track[{ti}] {tr.name}（{pname}）——实时宿主可用时可直接边播边调；"
+            f"关闭窗口后 state 会回写工程并失效旧缓存。")
 
 
 # ---------------------------------------------------------------------------
@@ -1503,17 +1594,18 @@ def register_compose_tools(registry: ToolRegistry) -> None:
 
     registry.register(ToolSpec(
         name="fx",
-        description=("管理效果链与预设卡（add/set_params/remove/preset/apply_card/save_card）："
-                     "支持内置效果、VST3 source_id 与双载体预设卡；add/apply_card 返回按需参数上下文"),
+        description=("管理效果链与预设卡（add/set_params/remove/preset/apply_card/save_card/open_editor）："
+                     "支持内置效果、VST3 source_id 与双载体预设卡；open_editor 实时优先且不新增工具槽；"
+                     "save_card 有 live 编辑器时会先抓取最新 state"),
         parameters={"type": "object", "properties": {
             "score_path": {"type": "string"},
-            "action": {"type": "string", "enum": ["add", "set_params", "remove", "preset", "apply_card", "save_card"]},
+            "action": {"type": "string", "enum": ["add", "set_params", "remove", "preset", "apply_card", "save_card", "open_editor"]},
             "target": {"type": "string", "enum": ["track", "bus", "master"], "description": "目标层（缺省 track）"},
             "track": {"description": "轨索引或轨名（target=track 时必填）"},
             "ref": {"type": "string", "description": "总线名（target=bus 时必填）"},
             "type": {"type": "string", "description": "add 用：内置效果名（reverb/brickwall 等）或 vst3"},
             "source_id": {"type": "string", "description": "add / apply_card 用：VST3 source_id"},
-            "index": {"type": "integer", "description": "set_params / remove / save_card / apply_card 覆盖用：效果槽下标"},
+            "index": {"type": "integer", "description": "set_params / remove / save_card / apply_card / open_editor 用：效果槽下标"},
             "params": {"type": "object", "description": "add 可选初始参数 / set_params 必填部分更新字典"},
             "preset": {"type": "string", "description": "preset 用：内置效果预设名"},
             "card_id": {"type": "string", "description": "apply_card / save_card 用：用户预设卡 ID"},

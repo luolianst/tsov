@@ -51,6 +51,7 @@ TOOL_LABELS: dict[str, str] = {
     "set_instrument_param": "设插件参数",
     "load_instrument_preset": "载入预设",
     "open_instrument_editor": "打开插件界面",
+    "open_effect_editor": "打开效果界面",
 }
 
 READ_TOOLS: frozenset[str] = frozenset({

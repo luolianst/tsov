@@ -258,12 +258,18 @@ def build_server(store: ProjectStore) -> Server:
                 work_in.write_text(
                     json.dumps(proj.score.to_dict(), ensure_ascii=False), encoding="utf-8"
                 )
-                hargs = {**args, "score_path": str(work_in), "output": str(work_out)}
+                hargs = {
+                    **args,
+                    "score_path": str(work_in),
+                    "output": str(work_out),
+                    "_live_project": proj_name,
+                }
                 if "path" not in _KEEP_PROPS.get(name, ()):
                     hargs.pop("path", None)
                 handler_msg = spec.handler(hargs)
+                fx_action = str(args.get("action") or "").strip().lower() if name == "fx" else ""
                 if name == "open_instrument_editor" or (
-                    name == "fx" and str(args.get("action") or "").strip().lower() == "save_card"
+                    name == "fx" and fx_action in ("save_card", "open_editor")
                 ):
                     # 动作型工具（写外部用户目录或开弹窗，不产谱、不判「新旧谱一致」失败）
                     text = _dump({

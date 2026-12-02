@@ -82,6 +82,7 @@ from .commands import (
     _apply_move_folder,
     _apply_move_track,
     _apply_note_op,
+    _apply_open_effect_editor,
     _apply_open_instrument_editor,
     _apply_part_op,
     _apply_remove_bookmark,
@@ -91,11 +92,13 @@ from .commands import (
     _apply_remove_track,
     _apply_rename_track,
     _apply_scale_time,
+    _apply_save_instrument_state,
     _apply_set_audio_clips,
     _apply_set_audio_track,
     _apply_set_automation,
     _apply_set_bookmark,
     _apply_set_effect_params,
+    _apply_set_effect_state,
     _apply_set_folder_mix,
     _apply_set_instrument,
     _apply_set_instrument_param,
@@ -125,6 +128,7 @@ from .commands import (
     _sync_parts,
     _validate_clip,
     _vst3_plugin_path,
+    SIDE_EFFECT_OPS,
     scale_score_times,
 )
 
@@ -170,6 +174,9 @@ _SCORE_OPS = {
     "set_automation": _apply_set_automation,
     "add_bus": _apply_add_bus,
     "remove_bus": _apply_remove_bus,
+    "open_effect_editor": _apply_open_effect_editor,
+    "set_effect_state": _apply_set_effect_state,
+    "save_effect_state": _apply_set_effect_state,
 }
 
 _TRACK_SCORE_OPS = {
@@ -196,6 +203,8 @@ _TRACK_ONLY_OPS = {
     "mount_source": _apply_mount_source,
     "set_instrument_param": _apply_set_instrument_param,
     "load_instrument_preset": _apply_load_instrument_preset,
+    "save_instrument_state": _apply_save_instrument_state,
+    "set_instrument_state": _apply_save_instrument_state,
 }
 
 _SCORE_AFTER_GUARD_OPS = {
@@ -212,6 +221,17 @@ _PART_OPS = {
 
 
 _BUS_MASTER_FX_OPS = {"add_effect", "remove_effect", "set_effect_params"}
+
+
+# Public dispatch table for diagnostics/tests and future command tooling.
+# ``_apply_one`` keeps the target-aware routing below, but every supported op
+# must be present here so command discovery cannot silently drift.
+HANDLERS = {
+    **_SCORE_OPS,
+    **_TRACK_SCORE_OPS,
+    **_TRACK_ONLY_OPS,
+    **_SCORE_AFTER_GUARD_OPS,
+}
 
 
 def _apply_one(score: Score, c: EditCommand) -> str | None:

@@ -228,6 +228,7 @@ def save_card_from_score(
     tags: list[str] | None = None,
     notes: str = "",
     capture_state: bool = True,
+    state_override: str | Path | None = None,
     library: PresetCardLibrary | None = None,
     source_library: SourceLibrary | None = None,
 ) -> PresetCard:
@@ -254,6 +255,11 @@ def save_card_from_score(
         blob_ext = ".rawstate"
         blob_kind = "raw_state"
         source_file: Path | None = None
+        override = (
+            Path(state_override).expanduser().resolve()
+            if capture_state and state_override
+            else None
+        )
 
         if eff.type == "vst3":
             matched = _match_source_by_path(eff_path, slib)
@@ -262,7 +268,11 @@ def save_card_from_score(
                 plugin_name = matched.name
             elif eff_path:
                 plugin_name = Path(eff_path).stem
-            if capture_state:
+            if override is not None and override.is_file() and override.stat().st_size > 0:
+                blob_bytes = override.read_bytes()
+                blob_ext = override.suffix.lower() or ".state"
+                blob_kind = "raw_state"
+            elif capture_state:
                 try:
                     blob_bytes, _snap = capture_vst3_effect_state(eff)
                 except ValueError:
@@ -308,8 +318,15 @@ def save_card_from_score(
 
         source_file = None
         blob_kind = "state"
+        override = (
+            Path(state_override).expanduser().resolve()
+            if capture_state and state_override
+            else None
+        )
         preset = getattr(tr.instrument, "preset", None) or {}
-        if capture_state and isinstance(preset, dict) and preset.get("path"):
+        if capture_state and override is not None and override.is_file():
+            source_file = override
+        elif capture_state and isinstance(preset, dict) and preset.get("path"):
             p = Path(str(preset["path"])).expanduser()
             if p.is_file():
                 source_file = p

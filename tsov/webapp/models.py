@@ -63,6 +63,16 @@ class ReloadStateIn(BaseModel):
     state_path: str
 
 
+class SyncEditorStateIn(BaseModel):
+    """W2：live/worker 编辑器 state 回写（live 快路径不重启 sidecar）。"""
+
+    target: str = "instrument"       # instrument/track | effect/track_effect | master/master_effect
+    track: int = 0
+    index: int = 0
+    fx_index: int | None = None
+    state_path: str
+
+
 class SourceScanIn(BaseModel):
     """S4.1：扫描音源库；roots 缺省 = sources.json / 内置默认。"""
 

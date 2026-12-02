@@ -85,9 +85,11 @@ class WebState:
         self.chains_lock = threading.Lock()
         self._engine = None  # HostEngine 懒加载（soundfont 依赖）
         from .live_transport import LiveTransport  # 延迟导入：避免 state ↔ live_transport 循环
+        from ..host.live_editor import register_live_editor_provider
         from .record_sidecar import RecordSidecar
 
         self.live = LiveTransport(self.bus)  # S2.3：sidecar 实时播放/30Hz 播放头
+        register_live_editor_provider(self.live)
         self.record_sidecar = RecordSidecar()  # S2.9：录音也走 sidecar（旧 _recorder 兜底）
 
     # ---------------- 工程 ----------------
@@ -165,6 +167,9 @@ class WebState:
             if proj is None:
                 proj = Project.open(root)
                 self.projects[name] = proj
+        activate = getattr(self.live, "activate_project", None)
+        if callable(activate):
+            activate(proj)
         if reloaded:
             # 谱面已换 → sidecar 活图（和 manifest）都旧了，丢弃；下次 /play 重建
             try:

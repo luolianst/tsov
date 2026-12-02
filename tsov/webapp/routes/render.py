@@ -277,8 +277,8 @@ def register(app: FastAPI) -> None:
 
     @app.get("/api/projects/{name}/instrument/editor-status")
     def instrument_editor_status(name: str) -> dict:
-        """插件编辑器窗口状态（worker 级；轻量、不拉起 worker）。"""
+        """插件编辑器窗口状态（live 多窗口优先，worker 兜底；不拉起进程）。"""
         st().get_project(name)   # 工程存在性校验（与其余端点 404 语义一致）
-        from ...host.vst_worker import editor_status
+        from ...host.live_editor import resolve_live_or_worker_editor_status
 
-        return editor_status()
+        return resolve_live_or_worker_editor_status(name)

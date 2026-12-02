@@ -1,0 +1,678 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from tsov.agent.tools_compose import tool_fx
+from tsov.agent.tools import build_default_registry
+from tsov.core.notes import Note
+from tsov.core.score import Effect, Instrument, Score, Track
+from tsov.host.command import EditBatch
+from tsov.host.host_client import HostClient
+from tsov.host.live_editor import (
+    LiveEditorUnavailable,
+    get_live_editor_provider,
+    register_live_editor_provider,
+    resolve_live_or_worker_editor_status,
+)
+from tsov.host.project import Project
+from tsov.preset_cards import PresetCardLibrary
+from tsov.webapp.app import create_app
+from tsov.webapp.live_transport import LiveTransport
+from tsov.webapp.state import EventBus
+
+
+@pytest.fixture(autouse=True)
+def _clean_live_provider():
+    register_live_editor_provider(None)
+    yield
+    register_live_editor_provider(None)
+
+
+class _Project:
+    def __init__(self, score: Score, root: Path, name: str = "p") -> None:
+        self.score = score
+        self.root = root
+        self.name = name
+
+    def attach_live(self, client) -> None:
+        self._live_client = client
+
+
+class _FakeClient:
+    def __init__(self) -> None:
+        self.info = {"sampleRate": 44100.0}
+        self.revision = 1
+        self.proc = SimpleNamespace(pid=4321)
+        self.started = 0
+        self.stopped = 0
+        self.restarts = 0
+        self.graphs: list[dict] = []
+        self.params_calls: list[tuple] = []
+        self.bypass_calls: list[tuple] = []
+        self.load_state_calls: list[tuple] = []
+        self.save_state_calls: list[tuple] = []
+        self.open_editor_calls: list[tuple] = []
+        self.editor_status_result: dict = {
+            "open": False,
+            "count": 0,
+            "windows": [],
+            "last_closed_epoch": 2,
+            "last_saved_state_path": "",
+        }
+
+    def start(self):
+        self.started += 1
+        return self.info
+
+    def stop(self):
+        self.stopped += 1
+
+    def restart(self):
+        self.restarts += 1
+        return self.info
+
+    def load_graph(self, graph, revision=0):
+        self.graphs.append(graph)
+        self.revision = max(1, int(revision) + 1)
+        return {"ok": True, "revision": self.revision}
+
+    def apply_params(self, target, params, track=0, fx_index=0):
+        self.params_calls.append((target, dict(params), int(track), int(fx_index)))
+        return {"ok": True}
+
+    def set_effect_bypass(self, target, fx_index, bypass, track=0):
+        self.bypass_calls.append((target, int(fx_index), bool(bypass), int(track)))
+        return {"ok": True}
+
+    def load_state(self, target, state_path, track=0, fx_index=0):
+        self.load_state_calls.append((target, str(state_path), int(track), int(fx_index)))
+        return {"ok": True}
+
+    def save_state(self, target, state_path, track=0, fx_index=0):
+        Path(state_path).parent.mkdir(parents=True, exist_ok=True)
+        Path(state_path).write_bytes(b"FRESH-LIVE-STATE")
+        self.save_state_calls.append((target, str(state_path), int(track), int(fx_index)))
+        return {"ok": True}
+
+    def open_editor(self, target, track=0, fx_index=0, state_path=None):
+        self.open_editor_calls.append((target, int(track), int(fx_index), str(state_path or "")))
+        Path(str(state_path)).parent.mkdir(parents=True, exist_ok=True)
+        Path(str(state_path)).write_bytes(b"LIVE")
+        return {
+            "ok": True,
+            "target": target,
+            "track": int(track),
+            "fx_index": int(fx_index),
+            "state_path": str(state_path or ""),
+        }
+
+    def editor_status(self):
+        return dict(self.editor_status_result)
+
+    def state(self):
+        return {"playing": False, "playhead": 0}
+
+    def transport(self, action, **params):
+        return {"ok": True, "action": action}
+
+
+def _note(pitch: int = 60) -> Note:
+    return Note(start=0.0, end=0.5, pitch_midi=pitch, pitch_hz=261.63, velocity=0.8)
+
+
+def _plugin(root: Path, name: str = "Fx.vst3") -> Path:
+    path = root / name
+    path.write_bytes(b"fake-vst3")
+    return path
+
+
+def _score(plugin: Path, fx: Path | None = None, *, master: bool = True) -> Score:
+    fx = fx or plugin
+    track_effect = Effect(
+        type="vst3",
+        params={"path": str(fx), "Mix": 0.35, "text": "ignored"},
+    )
+    track_effect.enabled = True
+    score = Score(
+        title="live",
+        tracks=[
+            Track(
+                name="lead",
+                instrument=Instrument(
+                    backend="vst3",
+                    program=f"vst3:{plugin}",
+                    params={"Cutoff": 0.4, "Label": "ignored"},
+                    effects=[track_effect],
+                ),
+                notes=[_note()],
+            )
+        ],
+    )
+    if master:
+        score.master.effects.append(Effect(type="vst3", params={"path": str(fx), "Drive": 0.2}))
+    return score
+
+
+def _bind_transport(
+    transport: LiveTransport,
+    project: _Project,
+    client: _FakeClient,
+    manifest: Path,
+) -> None:
+    tracks, selected = transport._manifest_for(project)
+    transport._client = client
+    transport._project = project
+    transport._project_name = project.name
+    transport._active_project = project
+    transport._selected = selected
+    transport._manifest = manifest
+    transport._manifest_tracks = tracks
+    transport._manifest_master_effects = list(transport._manifest_master_effects)
+    manifest.write_text(
+        json.dumps(
+            transport._manifest_document(tracks, transport._manifest_master_effects),
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_host_client_live_editor_rpc_methods():
+    client = HostClient("manifest.json")
+    calls: list[tuple[str, dict]] = []
+    client.request = lambda method, params=None: calls.append((method, dict(params or {}))) or {"ok": True}
+
+    client.open_editor(
+        "effect",
+        track=2,
+        fx_index=3,
+        state_path="C:/state/effect.state",
+    )
+    client.close_editor(target="track", track=2, fx_index=0, all=False)
+    client.editor_status()
+    client.apply_params("track", {"Cutoff": 0.7}, track=1)
+    client.save_state("master_effect", "C:/state/master.state", fx_index=4)
+    client.load_state("effect", "C:/state/effect.state", track=2, fx_index=3)
+    client.set_effect_bypass("effect", 3, True, track=2)
+
+    assert calls[0] == (
+        "open_editor",
+        {
+            "target": "effect",
+            "track": 2,
+            "fx_index": 3,
+            "state_path": "C:/state/effect.state",
+        },
+    )
+    assert calls[1] == (
+        "close_editor",
+        {"all": False, "target": "track", "track": 2, "fx_index": 0},
+    )
+    assert calls[2][0] == "editor_status"
+    assert calls[3] == (
+        "apply_params",
+        {"target": "track", "track": 1, "fx_index": 0, "params": {"Cutoff": 0.7}},
+    )
+    assert calls[4] == (
+        "save_state",
+        {
+            "target": "master_effect",
+            "track": 0,
+            "fx_index": 4,
+            "path": "C:/state/master.state",
+        },
+    )
+    assert calls[5] == (
+        "load_state",
+        {
+            "target": "effect",
+            "track": 2,
+            "fx_index": 3,
+            "path": "C:/state/effect.state",
+        },
+    )
+    assert calls[6] == (
+        "set_effect_bypass",
+        {"target": "effect", "track": 2, "fx_index": 3, "bypass": True},
+    )
+
+
+def test_manifest_track_master_effects_params_state_and_offline_notice(tmp_path):
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    fx = _plugin(tmp_path, "Fx.vst3")
+    state = tmp_path / "lead.state"
+    state.write_bytes(b"state")
+    score = _score(plugin, fx)
+    score.tracks[0].instrument.preset = {"kind": "state", "path": str(state)}
+    score.tracks[0].instrument.effects[0].params["state_path"] = str(state)
+    score.tracks[0].instrument.effects.append(Effect(type="reverb", params={"room_size": 0.5}))
+    score.master.effects.append(Effect(type="brickwall", params={"ceiling_db": -1.0}))
+    transport = LiveTransport(EventBus())
+    project = _Project(score, tmp_path)
+
+    tracks, selected = transport._manifest_for(project)
+
+    assert selected == [0]
+    assert tracks[0]["params"] == {"Cutoff": 0.4}
+    assert tracks[0]["effects"][0]["type"] == "vst3"
+    assert tracks[0]["effects"][0]["params"] == {"Mix": 0.35}
+    assert tracks[0]["effects"][0]["bypass"] is False
+    assert Path(tracks[0]["effects"][0]["state"]).is_file()
+    assert transport._manifest_master_effects[0]["type"] == "vst3"
+    assert transport._manifest_master_effects[0]["params"] == {"Drive": 0.2}
+    assert any("reverb" in x for x in transport._skipped_offline_effects)
+    assert any("brickwall" in x for x in transport._skipped_offline_effects)
+
+    document = transport._manifest_document(
+        tracks,
+        transport._manifest_master_effects,
+    )
+    assert isinstance(document, dict)
+    assert document["tracks"] == tracks
+    assert document["master_effects"] == transport._manifest_master_effects
+    # Historical no-master manifests remain arrays for old readers/tests.
+    assert transport._manifest_document(tracks, []) == tracks
+
+
+def test_play_returns_skipped_offline_effect_notice(tmp_path, monkeypatch):
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    score = _score(plugin, plugin, master=False)
+    score.tracks[0].instrument.effects.insert(0, Effect(type="reverb", params={}))
+    project = _Project(score, tmp_path)
+    fake = _FakeClient()
+    transport = LiveTransport(EventBus())
+
+    def _ensure(_project):
+        transport._manifest_for(project)
+        return fake
+
+    monkeypatch.setattr(transport, "_ensure_client", _ensure)
+    result = transport.play(project)
+    transport.stop("p", release_now=True)
+    transport._cancel_idle_shutdown()
+
+    assert result["skipped_offline_effects"]
+    assert any("reverb" in item for item in result["skipped_offline_effects"])
+
+
+def test_ensure_client_hot_updates_params_bypass_and_state_without_restart(
+    tmp_path, monkeypatch
+):
+    import tsov.webapp.live_transport as lt
+
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    fx = _plugin(tmp_path, "Fx.vst3")
+    inst_state = tmp_path / "inst.state"
+    fx_state = tmp_path / "fx.state"
+    master_state = tmp_path / "master.state"
+    inst_state.write_bytes(b"inst-1")
+    fx_state.write_bytes(b"fx-1")
+    master_state.write_bytes(b"master-1")
+    score = _score(plugin, fx)
+    score.tracks[0].instrument.preset = {"kind": "state", "path": str(inst_state)}
+    score.tracks[0].instrument.effects[0].params["state_path"] = str(fx_state)
+    score.master.effects[0].params["state_path"] = str(master_state)
+    project = _Project(score, tmp_path)
+    fake = _FakeClient()
+    monkeypatch.setattr(lt, "HostClient", lambda *a, **k: fake)
+    monkeypatch.setenv("TSOV_LIVE_DEVICE_FALLBACK", "0")
+    transport = LiveTransport(EventBus())
+
+    assert transport._ensure_client(project) is fake
+    assert fake.started == 1
+
+    score.tracks[0].instrument.params["Cutoff"] = 0.8
+    score.tracks[0].instrument.effects[0].params["Mix"] = 0.6
+    score.tracks[0].instrument.effects[0].enabled = False
+    score.master.effects[0].params["Drive"] = 0.9
+    score.master.effects[0].enabled = False
+    inst_state.write_bytes(b"inst-2-longer")
+    fx_state.write_bytes(b"fx-2-longer")
+    master_state.write_bytes(b"master-2-longer")
+
+    assert transport._ensure_client(project) is fake
+    assert fake.started == 1
+    assert fake.restarts == 0
+    assert ("track", {"Cutoff": 0.8}, 0, 0) in fake.params_calls
+    assert ("effect", {"Mix": 0.6}, 0, 0) in fake.params_calls
+    assert ("effect", 0, True, 0) in fake.bypass_calls
+    assert ("master_effect", {"Drive": 0.9}, 0, 0) in fake.params_calls
+    assert ("master_effect", 0, True, 0) in fake.bypass_calls
+    assert any(
+        call[:2] == ("track", str(inst_state.resolve())) for call in fake.load_state_calls
+    ), fake.load_state_calls
+    assert any(
+        call[:2] == ("effect", str(fx_state.resolve())) for call in fake.load_state_calls
+    ), fake.load_state_calls
+    assert any(
+        call[:2] == ("master_effect", str(master_state.resolve()))
+        for call in fake.load_state_calls
+    ), fake.load_state_calls
+
+
+def test_live_provider_open_instrument_and_effect_with_multi_window_status(tmp_path):
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    fx = _plugin(tmp_path, "Fx.vst3")
+    project = _Project(_score(plugin, fx), tmp_path)
+    fake = _FakeClient()
+    fake.editor_status_result = {
+        "open": True,
+        "count": 2,
+        "windows": [
+            {"target": "track", "track": 0, "fx_index": 0, "plugin": "Inst"},
+            {"target": "effect", "track": 0, "fx_index": 0, "plugin": "Fx"},
+        ],
+        "last_closed_epoch": 3,
+        "last_saved_plugin": "Fx",
+        "last_saved_state_path": str(tmp_path / "saved.state"),
+    }
+    transport = LiveTransport(EventBus())
+    _bind_transport(transport, project, fake, tmp_path / "manifest.json")
+
+    inst = transport.open_instrument_editor(project.score, 0)
+    eff = transport.open_effect_editor(project.score, "track", 0, 0)
+    status = transport.editor_status("p")
+    transport._cancel_idle_shutdown()
+
+    assert inst["ok"] and eff["ok"]
+    assert fake.open_editor_calls[0][0] == "track"
+    assert fake.open_editor_calls[1][0] == "effect"
+    assert Path(inst["state_path"]).parent == tmp_path.parent / ".tsov-editor"
+    assert Path(eff["state_path"]).is_relative_to(tmp_path.parent / ".tsov-editor")
+    assert status["mode"] == "live" and status["active"] is True
+    assert status["count"] == 2 and len(status["windows"]) == 2
+    assert status["closed_epoch"] == 3
+
+
+def test_effect_editor_maps_score_index_past_offline_builtin(tmp_path):
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    fx = _plugin(tmp_path, "Fx.vst3")
+    score = _score(plugin, fx, master=False)
+    score.tracks[0].instrument.effects.insert(0, Effect(type="reverb", params={"room_size": 0.5}))
+    project = _Project(score, tmp_path)
+    fake = _FakeClient()
+    transport = LiveTransport(EventBus())
+    _bind_transport(transport, project, fake, tmp_path / "manifest.json")
+
+    result = transport.open_effect_editor(project.score, "track", 0, 1)
+    transport._cancel_idle_shutdown()
+
+    assert result["fx_index"] == 1
+    assert result["host_fx_index"] == 0
+    assert fake.open_editor_calls[0][0:3] == ("effect", 0, 0)
+
+
+class _Provider:
+    def __init__(self) -> None:
+        self.instrument_calls: list[tuple] = []
+        self.effect_calls: list[tuple] = []
+        self.state_calls: list[tuple] = []
+        self.active = True
+        self.mode = "live"
+
+    def open_instrument_editor(self, score, track_idx):
+        self.instrument_calls.append((score, track_idx))
+        return {"ok": True, "target": "track", "track": track_idx}
+
+    def open_effect_editor(self, score, target, track_idx, fx_idx):
+        self.effect_calls.append((score, target, track_idx, fx_idx))
+        return {"ok": True, "target": target, "track": track_idx, "fx_index": fx_idx}
+
+    def editor_status(self, project_name=""):
+        return {
+            "mode": self.mode,
+            "active": self.active,
+            "open": True,
+            "project": project_name,
+            "windows": [],
+        }
+
+    def save_live_state(self, target, track_idx, fx_idx, state_path):
+        Path(state_path).write_bytes(b"FRESH-PROVIDER-STATE")
+        self.state_calls.append((target, track_idx, fx_idx, state_path))
+        return {"ok": True, "state_path": state_path}
+
+
+def test_command_open_editors_use_live_provider_and_keep_score_unchanged(tmp_path):
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    fx = _plugin(tmp_path, "Fx.vst3")
+    score = _score(plugin, fx)
+    provider = _Provider()
+    register_live_editor_provider(provider)
+
+    new_score, result = EditBatch().add("open_instrument_editor", track=0).apply(score)
+    assert result.ok and new_score.to_dict() == score.to_dict()
+    assert provider.instrument_calls[0][1] == 0
+
+    new_score, result = EditBatch().add(
+        "open_effect_editor",
+        track=0,
+        value={"target": "track", "index": 0},
+    ).apply(score)
+    assert result.ok and new_score.to_dict() == score.to_dict()
+    assert provider.effect_calls[0][1:] == ("track", 0, 0)
+
+    new_score, result = EditBatch().add(
+        "open_effect_editor",
+        track=0,
+        value={"target": "master", "index": 0},
+    ).apply(score)
+    assert result.ok and new_score.to_dict() == score.to_dict()
+    assert provider.effect_calls[1][1:] == ("master", 0, 0)
+
+
+def test_command_editors_fall_back_to_vst_worker_when_live_unavailable(tmp_path, monkeypatch):
+    import tsov.host.vst_worker as vw
+
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    fx = _plugin(tmp_path, "Fx.vst3")
+    score = _score(plugin, fx)
+
+    class _Unavailable:
+        def open_instrument_editor(self, score, track_idx):
+            raise LiveEditorUnavailable("no live host")
+
+        def open_effect_editor(self, score, target, track_idx, fx_idx):
+            raise LiveEditorUnavailable("no live host")
+
+        def editor_status(self, project_name=""):
+            return {"mode": "worker", "active": False}
+
+        def save_live_state(self, *args):
+            raise LiveEditorUnavailable("no live host")
+
+    register_live_editor_provider(_Unavailable())
+    opened: list[str] = []
+    monkeypatch.setattr(vw, "open_editor", lambda path, **kwargs: opened.append(path) or {"opened": True})
+
+    _, inst = EditBatch().add("open_instrument_editor", track=0).apply(score)
+    _, eff = EditBatch().add(
+        "open_effect_editor",
+        track=0,
+        value={"target": "track", "index": 0},
+    ).apply(score)
+
+    assert inst.ok and eff.ok
+    assert opened == [str(plugin), str(fx)]
+
+
+def test_state_persistence_ops_are_journaled_and_undoable(tmp_path):
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    fx = _plugin(tmp_path, "Fx.vst3")
+    inst_state = tmp_path / "inst.state"
+    fx_state = tmp_path / "fx.state"
+    inst_state.write_bytes(b"inst")
+    fx_state.write_bytes(b"fx")
+    project = Project.create("editor-undo", _score(plugin, fx), parent=tmp_path)
+    batch = EditBatch(label="save editor states")
+    batch.add(
+        "save_instrument_state",
+        track=0,
+        value={"state_path": str(inst_state)},
+    )
+    batch.add(
+        "set_effect_state",
+        track=0,
+        index=0,
+        value={"target": "track", "index": 0, "state_path": str(fx_state)},
+    )
+
+    result = project.apply_batch(batch)
+    assert result["ok"] and result["changed"] is True
+    assert project.score.tracks[0].instrument.preset["path"] == str(inst_state)
+    assert project.score.tracks[0].instrument.effects[0].params["state_path"] == str(fx_state)
+    assert project.undo() is True
+    assert project.score.tracks[0].instrument.preset is None
+    assert "state_path" not in project.score.tracks[0].instrument.effects[0].params
+    assert project.redo() is True
+    assert project.score.tracks[0].instrument.preset["path"] == str(inst_state)
+    assert project.score.tracks[0].instrument.effects[0].params["state_path"] == str(fx_state)
+
+
+def test_fx_open_editor_tool_uses_command_path(tmp_path):
+    plugin = _plugin(tmp_path, "Fx.vst3")
+    score = _score(plugin, plugin, master=False)
+    score_path = tmp_path / "score.json"
+    score_path.write_text(json.dumps(score.to_dict(), ensure_ascii=False), encoding="utf-8")
+    provider = _Provider()
+    register_live_editor_provider(provider)
+
+    message = tool_fx({
+        "score_path": str(score_path),
+        "action": "open_editor",
+        "target": "track",
+        "track": 0,
+        "index": 0,
+    })
+
+    assert "已打开效果编辑器" in message
+    assert provider.effect_calls[0][1:] == ("track", 0, 0)
+    assert "open_editor" in build_default_registry().get("fx").parameters["properties"]["action"]["enum"]
+    assert "open_effect_editor" not in {spec.name for spec in build_default_registry().specs()}
+
+
+def test_fx_save_card_snapshots_fresh_live_state(tmp_path, monkeypatch):
+    plugin = _plugin(tmp_path, "Fx.vst3")
+    score = _score(plugin, plugin, master=False)
+    score_path = tmp_path / "score.json"
+    score_path.write_text(json.dumps(score.to_dict(), ensure_ascii=False), encoding="utf-8")
+    presets = tmp_path / "presets"
+    monkeypatch.setenv("TSOV_PRESETS_DIR", str(presets))
+    provider = _Provider()
+    register_live_editor_provider(provider)
+
+    message = tool_fx({
+        "score_path": str(score_path),
+        "action": "save_card",
+        "target": "track",
+        "track": 0,
+        "index": 0,
+        "card_id": "live-fx-card",
+        "name": "Live FX",
+    })
+
+    assert "已抓取实时 state" in message
+    assert provider.state_calls
+    card = PresetCardLibrary(presets).get("live-fx-card")
+    blob = PresetCardLibrary(presets).resolve_blob_path(card)
+    assert blob is not None and blob.read_bytes() == b"FRESH-PROVIDER-STATE"
+
+
+def test_editor_status_and_sync_endpoint_keep_live_pid(tmp_path):
+    import tsov.host.vst_worker as vw
+
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    score = _score(plugin, plugin, master=False)
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    (project_dir / "score.json").write_text(
+        json.dumps(score.to_dict(), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    app = create_app(tmp_path)
+    state = app.state.tsov
+    proj = state.get_project("proj")
+    fake = _FakeClient()
+    fake.editor_status_result = {
+        "open": True,
+        "count": 2,
+        "windows": [
+            {"target": "track", "track": 0, "fx_index": 0},
+            {"target": "effect", "track": 0, "fx_index": 0},
+        ],
+        "last_closed_epoch": 5,
+    }
+    last_closed = tmp_path.parent / ".tsov-editor" / "closed.state"
+    last_closed.parent.mkdir(parents=True, exist_ok=True)
+    last_closed.write_bytes(b"closed")
+    manifest = tmp_path.parent / ".tsov-live" / "proj-test.json"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    _bind_transport(state.live, proj, fake, manifest)
+
+    with TestClient(app) as client:
+        status = client.get("/api/projects/proj/instrument/editor-status")
+        assert status.status_code == 200, status.text
+        body = status.json()
+        assert body["mode"] == "live" and body["active"] is True
+        assert body["count"] == 2 and len(body["windows"]) == 2
+        assert body["closed_epoch"] == 5
+
+        synced = client.post(
+            "/api/projects/proj/live/sync-editor-state",
+            json={
+                "target": "track",
+                "track": 0,
+                "index": 0,
+                "state_path": str(last_closed),
+            },
+        )
+        assert synced.status_code == 200, synced.text
+        payload = synced.json()
+        assert payload["mode"] == "live" and payload["restarted"] is False
+        assert payload["client_pid"] == 4321
+        assert fake.restarts == 0
+        assert fake.load_state_calls[-1][0] == "track"
+        assert proj.score.tracks[0].instrument.preset["path"] == str(last_closed)
+        assert vw.plugin_epoch(str(plugin)) >= 1
+
+        effect_state = tmp_path / "effect.state"
+        effect_state.write_bytes(b"effect-state")
+        synced_fx = client.post(
+            "/api/projects/proj/live/sync-editor-state",
+            json={
+                "target": "effect",
+                "track": 0,
+                "fx_index": 0,
+                "state_path": str(effect_state),
+            },
+        )
+        assert synced_fx.status_code == 200, synced_fx.text
+        assert synced_fx.json()["restarted"] is False
+        assert proj.score.tracks[0].instrument.effects[0].params["state_path"] == str(
+            effect_state
+        )
+        assert fake.load_state_calls[-1][0] == "effect"
+
+
+def test_live_editor_registry_and_worker_status_fallback(monkeypatch):
+    import tsov.host.vst_worker as vw
+
+    provider = _Provider()
+    register_live_editor_provider(provider)
+    assert get_live_editor_provider() is provider
+    live = resolve_live_or_worker_editor_status("demo")
+    assert live["mode"] == "live" and live["project"] == "demo"
+
+    provider.active = False
+    monkeypatch.setattr(
+        vw,
+        "editor_status",
+        lambda: {"open": False, "path": None, "worker_pid": None},
+    )
+    worker = resolve_live_or_worker_editor_status("demo")
+    assert worker["mode"] == "worker" and worker["active"] is False

@@ -11,7 +11,7 @@
 `tsov/host/` 是产品内可交互的回放心脏 + 编辑真相（ADR-0003 DAW 心智落地），对外控制协议沿用 daw-cli 心智。
 """
 
-from .command import BatchResult, EditBatch, EditCommand
+from .command import BatchResult, EditBatch, EditCommand, SIDE_EFFECT_OPS
 from .device import mix_graph, play, write_wav
 from .diff import NoteDiff, diff_notes
 from .engine import HostEngine
@@ -31,6 +31,7 @@ __all__ = [
     "EditBatch",
     "EditCommand",
     "BatchResult",
+    "SIDE_EFFECT_OPS",
     "NoteDiff",
     "diff_notes",
     "SoundSource",

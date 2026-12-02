@@ -51,7 +51,10 @@ from .plugins import (
     _apply_freeze_track,
     _apply_load_instrument_preset,
     _apply_mount_source,
+    _apply_open_effect_editor,
     _apply_open_instrument_editor,
+    _apply_save_instrument_state,
+    _apply_set_effect_state,
     _apply_set_instrument,
     _apply_set_instrument_param,
     _apply_unfreeze_track,
@@ -78,3 +81,12 @@ from .tracks import (
     _lane_next_id,
     _materialize_lanes,
 )
+
+
+# ADR-0017: these ops execute through EditBatch but intentionally leave the
+# score dict unchanged.  Project.apply_batch still returns applied>0 and
+# changed=false, preserving undo/redo semantics and avoiding empty snapshots.
+SIDE_EFFECT_OPS = frozenset({
+    "open_instrument_editor",
+    "open_effect_editor",
+})

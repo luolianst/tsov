@@ -77,7 +77,15 @@ def track_key(track, samplerate: int) -> str:
         "instance": _vst_plugin_epoch(str(inst.program)),
         "params": {str(k): v for k, v in dict(inst.params or {}).items()},
         "preset": (dict(inst.preset) if inst.preset else None),
-        "effects": [e.to_dict() if hasattr(e, "to_dict") else dict(e) for e in (inst.effects or [])],
+        "effects": [
+            {
+                **(e.to_dict() if hasattr(e, "to_dict") else dict(e)),
+                "instance": _vst_plugin_epoch(
+                    "vst3:" + str((getattr(e, "params", None) or {}).get("path") or "")
+                ) if str(getattr(e, "type", "") or "") == "vst3" else 0,
+            }
+            for e in (inst.effects or [])
+        ],
         "notes": [
             [round(float(n.start), 6), round(float(n.end), 6), int(n.pitch_midi), round(float(n.velocity), 6)]
             for n in track.notes

@@ -547,6 +547,7 @@ class VstWorker:
 
 _GLOBAL: VstWorker | None = None
 _GLOBAL_LOCK = threading.Lock()
+_EDITOR_EPOCHS_FALLBACK: dict[str, int] = {}
 
 
 def get_worker() -> VstWorker | None:
@@ -609,14 +610,41 @@ def plugin_epoch(plugin_path: str) -> int:
 
     轻量、**不拉起 worker**；无 worker / 未记录 → 0。
     """
-    w = _GLOBAL
-    if w is None:
-        return 0
     try:
         apath = str(Path(plugin_path).resolve())
     except (OSError, ValueError):
         apath = str(plugin_path)
+    w = _GLOBAL
+    if w is None:
+        with _GLOBAL_LOCK:
+            return int(_EDITOR_EPOCHS_FALLBACK.get(apath, 0))
     return int(w._editor_epochs.get(apath, 0))
+
+
+def note_editor_saved(plugin_path: str, state_path: str | None = None) -> int:
+    """Record a live-sidecar editor save in the worker epoch ledger.
+
+    The live editor runs in ``tsov-host`` rather than ``vst_worker``, but stem
+    cache invalidation still keys off this lightweight epoch.  This helper does
+    not start a worker; when none exists it returns 0.
+    """
+
+    try:
+        apath = str(Path(plugin_path).resolve())
+    except (OSError, ValueError):
+        apath = str(plugin_path)
+    with _GLOBAL_LOCK:
+        epoch = int(_EDITOR_EPOCHS_FALLBACK.get(apath, 0)) + 1
+        _EDITOR_EPOCHS_FALLBACK[apath] = epoch
+        w = _GLOBAL
+    if w is not None:
+        with w._lock:
+            w._editor_epochs[apath] = max(int(w._editor_epochs.get(apath, 0)), epoch)
+            w._editor_last_plugin = apath
+            if state_path:
+                w._editor_state_paths[apath] = str(Path(state_path).resolve())
+            epoch = int(w._editor_epochs[apath])
+    return epoch
 
 
 # ---------------------------------------------------------------------------

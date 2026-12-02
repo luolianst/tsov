@@ -65,6 +65,7 @@ class Project:
         self._journal: ActionJournal | None = None   # 快照窗口（懒建，M-V7 D2）
         self._live_client = None                     # S2.2：可选 sidecar IPC 客户端
         self._live_bridge = None                     # S2.5：增量活图桥（E1 ops）
+        self._live_sync_callback = None              # W2：LiveTransport 参数/旁路热更新回调
         self._lock = threading.RLock()               # P0 A2：写路径互斥
         self._disk_mtime = 0                         # 磁盘 score.json 的 mtime（供 Web 缓存失效判定）
         ensure_parts(self.score)                       # S3.1：统一默认 Part（幂等）
@@ -105,9 +106,10 @@ class Project:
             project._disk_mtime = 0
         return project
 
-    def attach_live(self, client) -> "Project":
+    def attach_live(self, client, *, sync_callback=None) -> "Project":
         """绑定 sidecar IPC 客户端；之后每次 apply_batch/apply_score/undo/redo 同步活图。"""
         self._live_client = client
+        self._live_sync_callback = sync_callback
         # LiveTransport loads the initial graph before attaching; seed the bridge
         # baseline so subsequent edits go through E1 patch instead of a full snapshot.
         from .live import LiveBridge
@@ -126,7 +128,12 @@ class Project:
                     self._live_client,
                     self.score if int(getattr(self._live_client, "revision", 0)) > 0 else None,
                 )
-            return self._live_bridge.sync(self.score)
+            result = self._live_bridge.sync(self.score)
+            if self._live_sync_callback is not None:
+                manifest = self._live_sync_callback(self)
+                if manifest is not None:
+                    result = {**result, "manifest": manifest}
+            return result
         except Exception as exc:  # noqa: BLE001 sidecar 不在线不能阻断编辑落盘
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 

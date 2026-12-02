@@ -54,7 +54,7 @@ class HostClient:
         self.revision = 0
         self._io_lock = threading.Lock()
 
-    def start(self, timeout: float = 15.0) -> dict[str, Any]:
+    def start(self, timeout: float = 30.0) -> dict[str, Any]:
         if not self.manifest.exists():
             raise HostError(f"manifest not found: {self.manifest}")
         cmd = [
@@ -103,6 +103,8 @@ class HostClient:
         if self.sock is None:
             self.stop()
             raise HostError("cannot connect to host IPC")
+        # 1s connect timeout would otherwise truncate heavy VST3 calls (open_editor / acquire_device).
+        self.sock.settimeout(30.0)
         self._reader = self.sock.makefile("r", encoding="utf-8", newline="\n")
         self.info = self.request("hello", {"protocol": 0, "client": "tsov-python"})
         self.revision = int(self.info.get("revision", 0))
@@ -157,6 +159,113 @@ class HostClient:
 
     def record_status(self) -> dict[str, Any]:
         return self.request("record_status")
+
+    # ---------------- live plugin editor / state (W1 protocol) ----------------
+
+    def open_editor(
+        self,
+        target: str,
+        track: int = 0,
+        fx_index: int = 0,
+        state_path: str | None = None,
+    ) -> dict[str, Any]:
+        """Open a track instrument/effect or master-effect editor in the sidecar."""
+        params: dict[str, Any] = {
+            "target": str(target),
+            "track": int(track),
+            "fx_index": int(fx_index),
+        }
+        if state_path:
+            params["state_path"] = str(state_path)
+        return self.request("open_editor", params)
+
+    def close_editor(
+        self,
+        target: str | None = None,
+        track: int | None = None,
+        fx_index: int | None = None,
+        all: bool = False,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"all": bool(all)}
+        if target is not None:
+            params["target"] = str(target)
+        if track is not None:
+            params["track"] = int(track)
+        if fx_index is not None:
+            params["fx_index"] = int(fx_index)
+        return self.request("close_editor", params)
+
+    def editor_status(self) -> dict[str, Any]:
+        return self.request("editor_status")
+
+    def apply_params(
+        self,
+        target: str,
+        params: dict[str, float],
+        track: int = 0,
+        fx_index: int = 0,
+    ) -> dict[str, Any]:
+        return self.request(
+            "apply_params",
+            {
+                "target": str(target),
+                "track": int(track),
+                "fx_index": int(fx_index),
+                "params": {str(k): float(v) for k, v in params.items()},
+            },
+        )
+
+    def save_state(
+        self,
+        target: str,
+        state_path: str,
+        track: int = 0,
+        fx_index: int = 0,
+    ) -> dict[str, Any]:
+        return self.request(
+            "save_state",
+            {
+                "target": str(target),
+                "track": int(track),
+                "fx_index": int(fx_index),
+                # tsov-host's state RPC historically names this field ``path``.
+                "path": str(state_path),
+            },
+        )
+
+    def load_state(
+        self,
+        target: str,
+        state_path: str,
+        track: int = 0,
+        fx_index: int = 0,
+    ) -> dict[str, Any]:
+        return self.request(
+            "load_state",
+            {
+                "target": str(target),
+                "track": int(track),
+                "fx_index": int(fx_index),
+                "path": str(state_path),
+            },
+        )
+
+    def set_effect_bypass(
+        self,
+        target: str,
+        fx_index: int,
+        bypass: bool,
+        track: int = 0,
+    ) -> dict[str, Any]:
+        return self.request(
+            "set_effect_bypass",
+            {
+                "target": str(target),
+                "track": int(track),
+                "fx_index": int(fx_index),
+                "bypass": bool(bypass),
+            },
+        )
 
     def shutdown(self) -> None:
         if self.sock is not None:

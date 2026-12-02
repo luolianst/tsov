@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import FastAPI, HTTPException
 
 from ..live_transport import LiveUnsupported
-from ..models import PlayIn, ReloadStateIn, SeekIn
+from ...host.command import EditBatch
+from ..helpers import project_state
+from ..models import PlayIn, ReloadStateIn, SeekIn, SyncEditorStateIn
 from ..state import WebState
 
 
@@ -57,6 +61,86 @@ def register(app: FastAPI) -> None:
         """G1：插件编辑器关窗保存的 state → 更新 manifest 并重启 sidecar。"""
         st().get_project(name)
         return st().live.reload_editor_state(name, body.plugin, body.state_path)
+
+    @app.post("/api/projects/{name}/live/sync-editor-state")
+    def sync_editor_state(name: str, body: SyncEditorStateIn) -> dict:
+        """Persist editor state through EditBatch and hot-sync the live sidecar.
+
+        This is the W3 close-window fast path: a live editor has already updated
+        the in-process plugin, so no PID restart is needed.
+        """
+
+        state = st()
+        proj = state.get_project(name)
+        target = str(body.target or "instrument").strip().lower()
+        fx_index = int(body.fx_index if body.fx_index is not None else body.index)
+        state_path = str(body.state_path or "").strip()
+        if not state_path:
+            raise HTTPException(400, "state_path 不能为空")
+        state_file = Path(state_path).expanduser()
+        if not state_file.is_absolute():
+            state_file = proj.root / state_file
+        state_path = str(state_file.resolve())
+
+        batch = EditBatch(label="sync_editor_state")
+        sync_target = ""
+        if target in ("instrument", "track"):
+            track = int(body.track)
+            batch.add(
+                "save_instrument_state",
+                track=track,
+                value={"kind": "state", "state_path": state_path},
+            )
+            sync_target = "instrument"
+        elif target in ("effect", "track_effect"):
+            track = int(body.track)
+            batch.add(
+                "set_effect_state",
+                track=track,
+                index=fx_index,
+                value={
+                    "target": "track",
+                    "index": fx_index,
+                    "state_path": state_path,
+                },
+            )
+            sync_target = "effect"
+        elif target in ("master", "master_effect"):
+            batch.add(
+                "set_effect_state",
+                track=0,
+                index=fx_index,
+                value={
+                    "target": "master",
+                    "index": fx_index,
+                    "state_path": state_path,
+                },
+            )
+            sync_target = "master"
+        else:
+            raise HTTPException(
+                400,
+                f"未知 target：{body.target!r}（instrument / track / master）",
+            )
+
+        result = proj.apply_batch(batch, commit_message="同步插件编辑器状态", source="user")
+        if int(result.get("applied") or 0) == 0:
+            raise HTTPException(400, "；".join(result.get("errors") or ["编辑器状态未写回"]))
+        try:
+            synced = state.live.sync_editor_state(
+                proj,
+                sync_target,
+                int(body.track),
+                fx_index,
+                state_path,
+            )
+        except Exception as exc:  # noqa: BLE001 - preserve score, surface IPC/plugin error
+            raise HTTPException(409, f"编辑器状态同步失败：{type(exc).__name__}: {exc}") from exc
+        if not synced.get("ok"):
+            raise HTTPException(400, str(synced.get("reason") or "编辑器状态同步失败"))
+        if result.get("changed"):
+            state.bus.publish(name, "state_updated", project_state(proj))
+        return {**synced, "score_changed": bool(result.get("changed")), "state": proj.score.to_dict()}
 
     @app.post("/api/projects/{name}/play/stop")
     def play_stop(name: str, release: bool = False) -> dict:

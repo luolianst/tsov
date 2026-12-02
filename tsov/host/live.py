@@ -51,6 +51,8 @@ class LiveBridge:
     The first sync (or a structural change: track count/name/tempo/time signature)
     uses a full ``load_graph``. Subsequent note/mix-only edits send E1 ops through
     ``patch`` and advance the server revision without re-sending the whole score.
+    W2 VST3 params/bypass/state are deliberately absent from this graph: Project's
+    optional live-sync callback hands those deltas to LiveTransport's RPC hot path.
     """
 
     def __init__(self, client: Any, score: Score | None = None) -> None:
