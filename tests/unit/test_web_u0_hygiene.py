@@ -34,3 +34,10 @@ def test_main_js_empty_project_prompt_and_error_autohide():
     assert "「＋ 新建」或「📥 导入」" not in js
     assert "点 ☰ 文件 → 新建 / 导入" in js
     assert "8000" in js and "clipboard" in js
+
+
+def test_api_and_playback_skip_background_render_under_live_or_no_change():
+    api_js = (_STATIC / "js" / "api.js").read_text(encoding="utf-8")
+    pb_js = (_STATIC / "js" / "playback.js").read_text(encoding="utf-8")
+    assert "r.changed !== false" in api_js
+    assert "store.playEngine !== 'wav'" in pb_js

@@ -46,7 +46,7 @@ function render() {
   bOpen.id = 'warn-open';
   bOpen.textContent = t('打开插件界面');
   bOpen.disabled = !ws.some((w) => typeof w.track === 'number');
-  bOpen.title = t('打开该轨的插件界面；完成交互后关窗自动重渲');
+  bOpen.title = t('打开该轨的插件界面（LIVE ● 模式下修改参数直接实时生效，无需关窗重渲）');
   const bClose = document.createElement('button');
   bClose.id = 'warn-close';
   bClose.textContent = t('忽略');

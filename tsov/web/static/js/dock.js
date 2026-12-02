@@ -873,7 +873,7 @@ function renderChan() {
     const bEd = document.createElement('button');
     bEd.id = 'btn-open-plugin';
     bEd.textContent = t('打开插件界面');
-    bEd.title = t('打开该轨的插件界面；完成交互后关窗自动重渲');
+    bEd.title = t('打开该轨的插件界面（LIVE ● 模式下修改参数直接实时生效，无需关窗重渲）');
     bEd.onclick = () => openPluginEditor(cur.index);
     srcCell.appendChild(bEd);
   }

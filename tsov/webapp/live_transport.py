@@ -1021,7 +1021,8 @@ class LiveTransport:
                     if self._release_timer is not None:
                         self._release_timer.cancel()
                         self._release_timer = None
-                    self._release_device()
+                    if not self._has_open_editor(client):
+                        self._release_device()
                 else:
                     self._schedule_release()
                 if self._client is client:
@@ -1338,12 +1339,30 @@ class LiveTransport:
                 host_fx = self._host_effect_index(
                     project, "track", int(track_idx), int(fx_idx)
                 )
-            loaded = client.load_state(
-                host_target,
-                str(source.resolve()),
-                track=engine_track,
-                fx_index=host_fx,
-            )
+            state_key = (host_target, engine_track, host_fx)
+            try:
+                src_stat = source.resolve().stat()
+                source_sig: tuple[str, int, int] | None = (
+                    str(source.resolve()),
+                    int(src_stat.st_mtime_ns),
+                    int(src_stat.st_size),
+                )
+            except OSError:
+                source_sig = None
+            if (
+                source_sig is not None
+                and self._manifest_state_signatures.get(state_key) == source_sig
+            ):
+                loaded = {"ok": True, "already_synced": True, "path": str(source.resolve())}
+            else:
+                loaded = client.load_state(
+                    host_target,
+                    str(source.resolve()),
+                    track=engine_track,
+                    fx_index=host_fx,
+                )
+                if source_sig is not None:
+                    self._manifest_state_signatures[state_key] = source_sig
             epoch = note_editor_saved(plugin, str(source.resolve()))
             if self._stop.is_set() and hasattr(client, "transport"):
                 if not self._has_open_editor(client):

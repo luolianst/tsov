@@ -1148,9 +1148,12 @@ export const EN = {
   '段2（P62b）接线后可用': 'Available after stage 2 (P62b) wiring',
   '忽略': 'Dismiss',
   '强制导出（跳过插件静音拦截）': 'Force export (skip plugin silence gate)',
-  /* P62b（10-14）：插件界面过桥 / 关窗自动重渲 */
+  /* P62b（10-14）：插件界面过桥 / LIVE 实时调音 */
+  '打开该轨的插件界面（LIVE ● 模式下修改参数直接实时生效，无需关窗重渲）': 'Open this track\'s plugin editor (under LIVE ●, tweaks take effect immediately without closing or re-rendering)',
   '打开该轨的插件界面；完成交互后关窗自动重渲': 'Open this track\'s plugin editor; close it after the interaction to auto re-render',
   '插件界面已打开 —— 完成界面内操作（如点 START / 解锁）后关闭窗口：自动重渲后即可试听最新声音': 'Plugin editor opened — finish in-window actions (e.g. START / unlock), then close the window; playback updates after auto re-render',
+  '离线试听播的是旧 WAV（请切到「LIVE ●」实时边调边听，或关窗后点「渲染」更新 WAV）': 'Offline preview plays cached WAV (switch to "LIVE ●" for real-time auditioning, or close the window and re-render)',
+  '试听 WAV': 'WAV Preview',
   '插件界面打开中——关闭窗口将自动重渲，重渲后即可试听最新声音': 'Plugin editor is open — close the window to auto re-render; playback updates right after',
   '试听可能无声：存在未处理的插件静音警告（见卡片）': 'Playback may be silent — unhandled plugin silence warning(s) are active (see the card)',
   '打开插件界面失败：': 'Failed to open plugin editor: ',

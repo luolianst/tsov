@@ -781,3 +781,51 @@ def test_release_if_idle_skips_while_editor_window_open(tmp_path, monkeypatch):
     transport._cancel_idle_shutdown()
     time.sleep(0.15)
     assert "release_device" not in fake.actions
+
+
+def test_stop_release_now_skips_when_editor_window_open(tmp_path):
+    from tsov.webapp.live_transport import LiveTransport
+    from tsov.webapp.state import EventBus
+
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    project = _Project(_score(plugin, None, master=False), tmp_path)
+
+    class _SpyClient(_FakeClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.actions: list[str] = []
+
+        def transport(self, action, **params):
+            self.actions.append(str(action))
+            return {"ok": True}
+
+    fake = _SpyClient()
+    fake.editor_status_result = {"open": True, "windows": [{"target": "track"}]}
+    transport = LiveTransport(EventBus())
+    _bind_transport(transport, project, fake, tmp_path / "manifest.json")
+
+    transport.stop(project.name, release_now=True)
+    transport._cancel_idle_shutdown()
+    assert "release_device" not in fake.actions
+
+
+def test_sync_editor_state_deduplicates_matching_state_signature(tmp_path):
+    from tsov.webapp.live_transport import LiveTransport
+    from tsov.webapp.state import EventBus
+
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    project = _Project(_score(plugin, None, master=False), tmp_path)
+    fake = _FakeClient()
+    transport = LiveTransport(EventBus())
+    _bind_transport(transport, project, fake, tmp_path / "manifest.json")
+
+    state_file = tmp_path / "saved.state"
+    state_file.write_bytes(b"live-state")
+    first = transport.sync_editor_state(project, "instrument", 0, 0, str(state_file))
+    transport._cancel_idle_shutdown()
+    second = transport.sync_editor_state(project, "instrument", 0, 0, str(state_file))
+    transport._cancel_idle_shutdown()
+
+    assert first["ok"] is True and second["ok"] is True
+    assert second.get("already_synced") is True
+    assert len(fake.load_state_calls) == 1

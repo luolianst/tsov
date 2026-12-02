@@ -67,8 +67,8 @@ export const api = {
     bus.dispatch('save_begin', { name });   /* M-V8 E6 段2：保存徽章「保存中…」 */
     return post('/api/projects/' + encodeURIComponent(name) + '/batch',
       { label: label || '', commands, commit_message: commitMessage || null }).then((r) => {
-        /* 批B B1-4：成功落盘的用户手动操作 → 缓冲（下条消息回流给 agent） */
-        if (r && r.applied > 0) {
+        /* 批B B1-4：实质变更才入历史与松手重渲（open_instrument_editor 等副作用 op changed:false 不触发离线渲染） */
+        if (r && r.applied > 0 && r.changed !== false) {
           noteUserAction(desc);
           /* M-V7 D1：手势落盘成功 → 通知播放层「松手即听」（缓存重拼） */
           bus.dispatch('batch_applied', { name });

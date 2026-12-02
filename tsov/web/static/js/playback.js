@@ -314,10 +314,10 @@ export function rewind() {
 export async function playWav() {
   if (!store.project) { setError(t('先打开一个工程')); return; }
   resumeFollow();
-  /* P62b-6（Ⓐ）：播放前提示（不阻断）——① 插件界面打开中（试听的是关窗前的旧渲染）；
+  /* P62b-6（Ⓐ）：播放前提示（不阻断）——① 插件界面打开中（离线 WAV 模式不会反映活窗未重渲的新调音）；
      ② 已知静音警告未处理（复显警告卡 + 提示）。 */
   if (isEditorWatchActive()) {
-    toast(t('插件界面打开中——关闭窗口将自动重渲，重渲后即可试听最新声音'));
+    toast(t('离线试听播的是旧 WAV（请切到「LIVE ●」实时边调边听，或关窗后点「渲染」更新 WAV）'));
   } else if (store.warnings && store.warnings.length) {
     showWarnings(store.warnings);
     toast(t('试听可能无声：存在未处理的插件静音警告（见卡片）'));
@@ -487,8 +487,8 @@ let lastWavMtime = 0;   /* B4：最近一次已知 wav 内容代际（后端 mti
 
 export function scheduleFresh() {
   clearTimeout(freshTimer);
-  /* live 播放中/启动中：编辑已直接进活图，wav 重渲只会和播放抢 CPU（大工程可达 10s+）。 */
-  if (store.playing === 'host' || hostPending) return;
+  /* LIVE 模式改动已直接同步活图，不必在每次编辑/开窗时后台拉起离线渲染与 live 抢 CPU/磁盘。 */
+  if (store.playEngine !== 'wav' || store.playing === 'host' || hostPending) return;
   freshTimer = setTimeout(ensureFresh, 400);
 }
 
@@ -540,7 +540,7 @@ export function init(opts) {
     if (engineBtn) {
       const live = store.playEngine !== 'wav';
       engineBtn.classList.toggle('live', live);
-      engineBtn.textContent = live ? 'LIVE ●' : t('渲染');
+      engineBtn.textContent = live ? 'LIVE ●' : t('试听 WAV');
     }
   };
   bus.on('playing', syncTransportUi);
@@ -561,9 +561,9 @@ export function init(opts) {
     toast(store.metronome ? t('节拍器开') : t('节拍器关'));
   });
   bus.on('editor_closed', (d) => {
-    if (d && d.mode === 'live') return;
-    rerender({ autoPlay: true });
-  });   /* P62b：离线界面关闭 → 自动重渲；W3 live 模式免重启同步、不打断实时播放 */
+    if (d && d.mode === 'live' && store.playEngine !== 'wav') return;
+    rerender({ autoPlay: store.playEngine === 'wav' });
+  });   /* P62b：离线 WAV 模式关窗后重渲；LIVE 模式已实时生效、不打断播放也不重渲 */
   bus.on('markers', () => {
     if (loopBtn) loopBtn.classList.toggle('on', store.loopOn);
     if (metroBtn) metroBtn.classList.toggle('on', store.metronome);
