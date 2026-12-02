@@ -676,3 +676,41 @@ def test_live_editor_registry_and_worker_status_fallback(monkeypatch):
     )
     worker = resolve_live_or_worker_editor_status("demo")
     assert worker["mode"] == "worker" and worker["active"] is False
+
+
+def test_idle_shutdown_skips_when_editor_window_open(monkeypatch):
+    import time
+    from tsov.webapp.live_transport import LiveTransport
+    from tsov.webapp.state import EventBus
+
+    monkeypatch.setenv("TSOV_LIVE_IDLE_SHUTDOWN", "0.08")
+
+    class _OpenEditorClient:
+        info = {}
+
+        def __init__(self) -> None:
+            self.stopped = False
+            self.window_open = True
+
+        def transport(self, action, **kwargs):
+            return {"ok": True}
+
+        def editor_status(self):
+            return {"open": self.window_open, "windows": [{"target": "track"}] if self.window_open else []}
+
+        def stop(self):
+            self.stopped = True
+
+    transport = LiveTransport(EventBus())
+    client = _OpenEditorClient()
+    transport._client = client
+    transport._project_name = "demo"
+    transport.stop("demo")
+    time.sleep(0.22)
+    assert client.stopped is False
+    assert transport._client is client
+
+    client.window_open = False
+    time.sleep(0.22)
+    assert client.stopped is True
+    assert transport._client is None

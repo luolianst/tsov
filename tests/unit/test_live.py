@@ -115,3 +115,34 @@ def _score_with_pitch(pitch: int) -> Score:
     score = _score()
     score.tracks[0].notes[0].pitch_midi = pitch
     return score
+
+
+def test_score_to_graph_honors_solo():
+    score = Score(
+        tempo=120.0,
+        time_signature="4/4",
+        tracks=[
+            Track(
+                name="guitar",
+                instrument=Instrument(backend="vst3", program="vst3:x", volume=1.0),
+                notes=[Note(start=0.0, end=0.5, pitch_midi=50, pitch_hz=146.83, velocity=0.8)],
+                solo=True,
+                mute=False,
+            ),
+            Track(
+                name="drums",
+                instrument=Instrument(backend="fluidsynth", program="drums", volume=1.0),
+                notes=[Note(start=0.0, end=0.5, pitch_midi=36, pitch_hz=65.41, velocity=0.8)],
+                solo=False,
+                mute=False,
+            ),
+        ],
+    )
+    graph = score_to_graph(score, sample_rate=44100.0)
+    assert graph["tracks"][0]["mute"] is False
+    assert graph["tracks"][1]["mute"] is True
+
+    score.tracks[0].mute = True
+    graph_muted_solo = score_to_graph(score, sample_rate=44100.0)
+    assert graph_muted_solo["tracks"][0]["mute"] is True
+    assert graph_muted_solo["tracks"][1]["mute"] is True

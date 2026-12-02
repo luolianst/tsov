@@ -60,6 +60,8 @@ def test_u4_css_tokens_grid_overview_and_inspector():
     assert "grid-template-rows: auto var(--ruler-h) auto minmax(0, 1fr);" in css
     for cls in ("#dock-resize", ".chan-overview", ".ov-strip", "#inspector-view", "#chat-panel.view-inspector", ".row-h-group"):
         assert cls in css, f"Missing CSS selector {cls}"
+    assert '#dock:not(.folded)[data-pane="src"] { height:' not in css
+    assert "#dock:not(.folded) { height: 200px;" not in css
 
 
 def test_u4_wheel_daw_and_p48_alt_guard():

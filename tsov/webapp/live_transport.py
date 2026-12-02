@@ -821,6 +821,15 @@ class LiveTransport:
     def _idle_shutdown(self, client: HostClient, gen: int) -> None:
         with self._lock:
             if self._client is client and self._play_gen == gen:
+                editor_status_fn = getattr(client, "editor_status", None)
+                if callable(editor_status_fn):
+                    try:
+                        ed = editor_status_fn() or {}
+                    except Exception:  # noqa: BLE001
+                        ed = {}
+                    if bool(ed.get("open")) or bool(ed.get("windows")):
+                        self._schedule_idle_shutdown(client, gen)
+                        return
                 self._shutdown_client(send_stop=False)
 
     # ---------------- device lifecycle（S6 perf：停播释放设备、保活 sidecar） ----------------

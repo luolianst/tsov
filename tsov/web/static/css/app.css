@@ -720,7 +720,7 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .dh-spacer { flex: 1; }
 .dh-hint { font-size: var(--fs-xs); color: var(--faint); font-family: var(--font-mono); margin-right: 8px; }
 #dock-body { flex: 1; display: flex; gap: 10px; padding: 10px 12px; overflow: hidden; min-height: 0; }
-.dock-pane { display: none; flex: 1; min-width: 0; gap: 6px; align-items: stretch; }
+.dock-pane { display: none; flex: 1; min-width: 0; min-height: 0; gap: 6px; align-items: stretch; }
 .dock-pane.active { display: flex; }
 
 /* 效果链 */
@@ -751,7 +751,7 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .fx-hint { font-size: var(--fs-xs); color: var(--faint); align-self: flex-end; }
 
 /* 音源 */
-.src-form { display: flex; flex-direction: column; gap: 8px; flex: 1; min-width: 0; max-width: 560px; }
+.src-form { display: flex; flex-direction: column; gap: 8px; flex: 1; min-width: 0; min-height: 0; max-width: 560px; overflow-y: auto; }
 .src-row { display: flex; align-items: center; gap: 8px; }
 .src-row label { width: 64px; color: var(--muted); font-size: var(--fs-md); flex: none; }
 .src-row select, .src-row input { flex: 1; min-width: 0; font-family: var(--font-mono); }
@@ -794,7 +794,6 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .src-group-body > .src-lib-item { padding-left: 22px; }
 .src-fam-body .src-lib-item { padding-left: 34px; }
 /* P91：音源页签需要纵向空间（三级分组）；其它页签保持原高 */
-#dock:not(.folded)[data-pane="src"] { height: 348px; }
 #dock:not(.folded)[data-pane="src"] .src-lib { min-height: 0; }
 #dock:not(.folded)[data-pane="src"] .src-lib-list { max-height: none; flex: 1; min-height: 0; }
 
@@ -1018,9 +1017,8 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
    >2200 加宽 ｜ 1440–2200 标准 ｜ 1180–1439 / 960–1179 逐级收窄 ｜ <960 整页横向滚动
 */
 @media (max-width: 1439px) {
-  :root { --tracks-w: 160px; --chat-w: 320px; }
+  :root { --tracks-w: 160px; --chat-w: 320px; --dock-h: 200px; }
   .dh-hint { display: none; }
-  #dock:not(.folded) { height: 200px; }   /* 09-26：链面板卡片化——卡片需要呼吸位（原 176，-24 会裁卡内容） */
   #project-select { max-width: 220px; }   /* 修正轮2.2：顶栏收窄 */
 }
 

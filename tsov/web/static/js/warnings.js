@@ -212,6 +212,11 @@ function startEditorWatch(isSettled) {
         return;
       }
       if (!r.open) {
+        if (seenLiveWindows.size > 0) {
+          const leftover = Array.from(seenLiveWindows.values());
+          seenLiveWindows.clear();
+          for (const prev of leftover) await syncClosedLiveWindow(prev);
+        }
         stopEditorWatch();
         const payload = { mode: 'worker', plugin: r.plugin || null, state_path: r.state_path || null };
         /* S2.7 G1：P62b 关窗已保存 state；若 live sidecar 在跑，重启并加载同一 state。 */
