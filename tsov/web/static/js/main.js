@@ -3,7 +3,7 @@
 import { t, initI18n, getLang, setLang } from './i18n.js';
 import { api } from './api.js';
 import { bus, connectEvents } from './events.js';
-import { KEYS_W, store, setState, setError, toast, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, setSelection, splitPartner, setPartner, clearPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs, tempo, beatsPerBar, cycleFollowMode, setRowHeightPx, setLaneHeightMode, setWheelMode } from './state.js';
+import { KEYS_W, store, setState, setError, toast, setLiveSync, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, setSelection, splitPartner, setPartner, clearPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs, tempo, beatsPerBar, cycleFollowMode, setRowHeightPx, setLaneHeightMode, setWheelMode } from './state.js';
 import { xOf } from './geom.js';
 import { bumpPlayheadMove } from './render/scheduler.js';
 import * as roll from './roll.js';
@@ -115,6 +115,23 @@ function showToast(msg, opts) {
   notify(msg, { level: (opts && opts.level) || 'info', ...(opts || {}) });
 }
 
+/* 实时图同步状态：syncing 只做温和提示，不锁界面；degraded 明示原因。 */
+let lastLiveSyncNotice = '';
+
+function announceLiveSync(status) {
+  if (!status || typeof status !== 'object') return;
+  const state = String(status.state || 'idle');
+  const reason = String(status.error || '').trim();
+  const noticeKey = state + '|' + reason;
+  if (noticeKey === lastLiveSyncNotice) return;
+  lastLiveSyncNotice = noticeKey;
+  if (state === 'syncing') {
+    toast(t('插件正在后台加载，界面可继续操作'));
+  } else if (state === 'degraded') {
+    notifyWarn(t('实时插件同步已降级：') + (reason || t('后台返回未提供原因')));
+  }
+}
+
 /* ---------------- 工程列表 / 打开 ---------------- */
 
 function syncEmptyHero() {
@@ -159,6 +176,7 @@ async function openProject(name) {
     store.project = name;
     /* P86c：记住上次打开的工程，刷新/重开页面时恢复（而不是谁 mtime 新就开谁） */
     try { localStorage.setItem('tsov.lastProject', name); } catch (e) { /* 隐私模式忽略 */ }
+    lastLiveSyncNotice = '';
     connectEvents(name);
     chat.switchProject(name);
     /* P86j：后台预热实时宿主（失败静默）。 */
@@ -1196,6 +1214,10 @@ function boot() {
 
   /* SSE → store（本地直接消费事件负载，契约 §六 数据流） */
   bus.on('state_updated', (s) => setState(s, { preserveSelection: true }));
+  bus.on('live_sync', (d) => {
+    setLiveSync(d, { silent: true });
+    announceLiveSync(d);
+  });
   bus.on('sse_reconnected', async () => {
     /* 断线期间事件已丢——重连回补：重拉一次全量 state（修「文件夹 M/S 点击看似无反应」根因链）。 */
     try {

@@ -64,7 +64,44 @@ let knownClosedEpoch = 0;
 const seenLiveWindows = new Map();
 
 function liveWinKey(w) {
+  if (!w) return '';
+  if (w.window_uid) return String(w.window_uid);
+  if (w.slot_uid) {
+    return String(w.slot_uid) + '@' + Number(w.instance_generation || 1);
+  }
+  if (w.state_path) return String(w.target || 'track') + ':state:' + String(w.state_path);
   return String(w.target || 'track') + ':' + Number(w.track || 0) + ':' + Number(w.fx_index || 0);
+}
+
+function liveWinAliases(w) {
+  const out = new Set();
+  if (!w) return out;
+  out.add(liveWinKey(w));
+  if (w.window_uid) out.add(String(w.window_uid));
+  if (w.slot_uid) {
+    out.add(String(w.slot_uid));
+    out.add(String(w.slot_uid) + '@' + Number(w.instance_generation || 1));
+  }
+  if (w.state_path) out.add(String(w.target || 'track') + ':state:' + String(w.state_path));
+  out.add(String(w.target || 'track') + ':' + Number(w.track || 0) + ':' + Number(w.fx_index || 0));
+  return out;
+}
+
+function sameLiveWindow(a, b) {
+  const aa = liveWinAliases(a);
+  for (const key of liveWinAliases(b)) if (aa.has(key)) return true;
+  return false;
+}
+
+function recentCloseReason(w, status) {
+  const records = [];
+  for (const source of [status && status.recent_closed, status && status.closed_windows]) {
+    if (Array.isArray(source)) records.push(...source.filter((x) => x && typeof x === 'object'));
+  }
+  for (const record of records) {
+    if (sameLiveWindow(w, record)) return String(record.reason || '');
+  }
+  return String((status && status.reason) || '');
 }
 
 function toSyncTarget(rawTarget) {
@@ -74,7 +111,7 @@ function toSyncTarget(rawTarget) {
   return 'instrument';
 }
 
-async function syncClosedLiveWindow(w) {
+async function syncClosedLiveWindow(w, reason) {
   if (!store.project || !w || !w.state_path) return;
   const target = toSyncTarget(w.target);
   try {
@@ -83,6 +120,9 @@ async function syncClosedLiveWindow(w) {
       track: Number(w.track || 0),
       fx_index: Number(w.fx_index || 0),
       state_path: String(w.state_path),
+      window_uid: w.window_uid || null,
+      slot_uid: w.slot_uid || null,
+      instance_generation: Number(w.instance_generation || 1),
     });
     toast(t('已保存插件状态（免重启同步）'));
   } catch (e) { /* 静默：状态同步失败不阻断关窗流程 */ }
@@ -93,6 +133,25 @@ async function syncClosedLiveWindow(w) {
     fx_index: Number(w.fx_index || 0),
     plugin: w.plugin || null,
     state_path: w.state_path || null,
+    window_uid: w.window_uid || null,
+    slot_uid: w.slot_uid || null,
+    instance_generation: Number(w.instance_generation || 1),
+    reason: reason || 'user',
+  });
+}
+
+function notifyClosedLiveWindow(w, reason) {
+  bus.dispatch('editor_closed', {
+    mode: 'live',
+    target: toSyncTarget(w && w.target),
+    track: Number((w && w.track) || 0),
+    fx_index: Number((w && w.fx_index) || 0),
+    plugin: (w && w.plugin) || null,
+    state_path: (w && w.state_path) || null,
+    window_uid: (w && w.window_uid) || null,
+    slot_uid: (w && w.slot_uid) || null,
+    instance_generation: Number((w && w.instance_generation) || 1),
+    reason: reason || 'removed',
   });
 }
 
@@ -186,20 +245,41 @@ function startEditorWatch(isSettled) {
     try {
       const r = await api.editorStatus(store.project);
       if (!isSettled()) return;   /* C1：落定前 open=false 是「加载中」正常态，不得判关窗 */
+      if (r && r.syncing) return; /* 热同步/重排期间窗口列表是暂态，不能当关窗 */
       if (r && r.mode === 'live') {
-        const currentKeys = new Set();
-        for (const w of (r.windows || [])) {
+        const matched = new Set();
+        for (const raw of (r.windows || [])) {
+          const w = raw || {};
+          let oldKey = '';
+          let oldWindow = null;
+          for (const [key, previous] of seenLiveWindows.entries()) {
+            if (!matched.has(key) && sameLiveWindow(previous, w)) {
+              oldKey = key;
+              oldWindow = previous;
+              break;
+            }
+          }
+          if (oldKey) {
+            seenLiveWindows.delete(oldKey);
+          }
           const k = liveWinKey(w);
-          currentKeys.add(k);
-          seenLiveWindows.set(k, w);
+          seenLiveWindows.set(k, { ...(oldWindow || {}), ...w });
+          matched.add(k);
         }
         const closedList = [];
         for (const [k, prev] of seenLiveWindows.entries()) {
-          if (!currentKeys.has(k)) closedList.push([k, prev]);
+          if (!matched.has(k)) closedList.push([k, prev]);
         }
         for (const [k, prev] of closedList) {
           seenLiveWindows.delete(k);
-          await syncClosedLiveWindow(prev);
+          const reason = recentCloseReason(prev, r);
+          if (reason && reason !== 'user') {
+            /* replaced/removed/degraded：只通知 UI 索引变化，不把旧窗口
+               state 回写到新插件或已移动的新槽。 */
+            notifyClosedLiveWindow(prev, reason);
+          } else {
+            await syncClosedLiveWindow(prev, reason || 'user');
+          }
         }
         const ep = Number(r.closed_epoch || 0);
         if (ep > knownClosedEpoch) knownClosedEpoch = ep;
@@ -209,10 +289,15 @@ function startEditorWatch(isSettled) {
         return;
       }
       if (!r.open) {
+        if (r.syncing) return;
         if (seenLiveWindows.size > 0) {
           const leftover = Array.from(seenLiveWindows.values());
           seenLiveWindows.clear();
-          for (const prev of leftover) await syncClosedLiveWindow(prev);
+          for (const prev of leftover) {
+            const reason = recentCloseReason(prev, r);
+            if (reason && reason !== 'user') notifyClosedLiveWindow(prev, reason);
+            else await syncClosedLiveWindow(prev, reason || 'user');
+          }
         }
         stopEditorWatch();
         const payload = { mode: 'worker', plugin: r.plugin || null, state_path: r.state_path || null };

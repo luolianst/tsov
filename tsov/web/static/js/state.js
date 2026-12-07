@@ -33,6 +33,7 @@ export const store = {
   diff: null,                  // docs/05 §五 diff schema；null = 无叠层
   playhead: 0,
   playing: null,               // null | 'host'
+  liveSync: { state: 'idle', pending_rev: 0, synced_rev: 0, error: null },
   agentBusy: false,
   error: '',
   toast: '',
@@ -148,6 +149,18 @@ export function toast(msg) {
   bus.dispatch('toast', store.toast);
 }
 
+export function setLiveSync(status, opts) {
+  if (!status || typeof status !== 'object') return store.liveSync;
+  store.liveSync = {
+    state: String(status.state || 'idle'),
+    pending_rev: Number(status.pending_rev) || 0,
+    synced_rev: Number(status.synced_rev) || 0,
+    error: status.error || null,
+  };
+  if (!(opts && opts.silent)) bus.dispatch('live_sync', store.liveSync);
+  return store.liveSync;
+}
+
 /* M-V7 D2（ADR-0019）：编辑不再逐条 commit——展示引用优先 commit（收藏点），否则窗口快照号 */
 export function refTag(r) {
   if (!r) return '';
@@ -177,6 +190,7 @@ export function setState(s, opts) {
   store.gitLog = s.git_log || [];
   store.history = s.history || { can_undo: false, can_redo: false };
   store.chat = s.chat || null;   // 批I：当前会话（指示条/面板）
+  if (s.live_sync) setLiveSync(s.live_sync);
   if (keep && store.score && store.score.tracks[keep.track]) {
     const n = store.score.tracks[keep.track].notes.length;
     store.selection = { track: keep.track, indices: keep.indices.filter((i) => i >= 0 && i < n) };
@@ -1003,6 +1017,7 @@ export function snapshot() {
       : null,
     /* P62a（10-14）：插件静音警告面（CDP / 外部 agent 观测） */
     warnings: (store.warnings || []).slice(),
+    liveSync: Object.assign({}, store.liveSync),
     error: store.error,
     followMode: store.followMode,
     followPaused: store.followPaused,
