@@ -115,7 +115,11 @@ def register(app: FastAPI) -> None:
 
     @app.get("/api/projects/{name}/state")
     def get_state(name: str) -> dict:
-        return project_state(st().get_project(name))
+        state = st()
+        return {
+            **project_state(state.get_project(name)),
+            "live_sync": state.live.live_sync_status(name),
+        }
 
     @app.delete("/api/projects/{name}")
     def delete_project(name: str) -> dict:

@@ -52,6 +52,7 @@ class HostClient:
         self._next_id = 0
         self.info: dict[str, Any] = {}
         self.revision = 0
+        self.graph_rev: int | None = None
         self._io_lock = threading.Lock()
 
     def start(self, timeout: float = 30.0) -> dict[str, Any]:
@@ -82,17 +83,31 @@ class HostClient:
 
         deadline = time.monotonic() + timeout
         ready = False
+        startup_lines: list[str] = []
         while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                output = self.proc.stdout.read() if self.proc.stdout else ""
-                raise HostError(f"host exited before IPC ready (code={self.proc.returncode}): {output}")
             line = self.proc.stdout.readline() if self.proc.stdout else ""
-            if line.startswith("ipc_ready"):
-                ready = True
-                break
+            if line:
+                if line.startswith("ipc_ready"):
+                    ready = True
+                    break
+                stripped = line.rstrip("\r\n")
+                if stripped:
+                    startup_lines = (startup_lines + [stripped])[-40:]
+            if self.proc.poll() is not None:
+                rem = self.proc.stdout.read() if self.proc.stdout else ""
+                if rem:
+                    startup_lines.extend(s for s in rem.splitlines() if s.strip())
+                detail = "\n".join(startup_lines[-10:]).strip()
+                raise HostError(
+                    f"host exited before IPC ready (code={self.proc.returncode}): {detail}"
+                )
+            if not line:
+                time.sleep(0.01)
         if not ready:
+            detail = "\n".join(startup_lines[-10:]).strip()
             self.stop()
-            raise HostError("timeout waiting for ipc_ready")
+            msg = "timeout waiting for ipc_ready" + (f": {detail}" if detail else "")
+            raise HostError(msg)
 
         while time.monotonic() < deadline:
             try:
@@ -108,6 +123,8 @@ class HostClient:
         self._reader = self.sock.makefile("r", encoding="utf-8", newline="\n")
         self.info = self.request("hello", {"protocol": 0, "client": "tsov-python"})
         self.revision = int(self.info.get("revision", 0))
+        if self.info.get("graph_rev") is not None:
+            self.graph_rev = int(self.info["graph_rev"])
         return self.info
 
     def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
@@ -132,6 +149,8 @@ class HostClient:
     def state(self) -> dict[str, Any]:
         state = self.request("state")
         self.revision = int(state.get("revision", self.revision))
+        if isinstance(state, dict) and state.get("graph_rev") is not None:
+            self.graph_rev = int(state["graph_rev"])
         return state
 
     def load_graph(self, graph: dict[str, Any], revision: int | None = None) -> dict[str, Any]:
@@ -139,6 +158,8 @@ class HostClient:
         expected = self.revision if revision is None else int(revision)
         result = self.request("load_graph", {"revision": expected, "graph": graph})
         self.revision = int(result.get("revision", self.revision))
+        if isinstance(result, dict) and result.get("graph_rev") is not None:
+            self.graph_rev = int(result["graph_rev"])
         return result
 
     def patch(self, ops: list[dict[str, Any]], revision: int | None = None) -> dict[str, Any]:
@@ -146,6 +167,31 @@ class HostClient:
         expected = self.revision if revision is None else int(revision)
         result = self.request("patch", {"revision": expected, "ops": ops})
         self.revision = int(result.get("revision", self.revision))
+        if isinstance(result, dict) and result.get("graph_rev") is not None:
+            self.graph_rev = int(result["graph_rev"])
+        return result
+
+    def graph_patch(
+        self,
+        ops: list[dict[str, Any]],
+        *,
+        transaction_id: str,
+        base_project_rev: int = 0,
+        base_graph_rev: int = -1,
+    ) -> dict[str, Any]:
+        """Apply one all-or-nothing structural graph transaction."""
+
+        result = self.request(
+            "graph_patch",
+            {
+                "transaction_id": str(transaction_id),
+                "base_project_rev": int(base_project_rev),
+                "base_graph_rev": int(base_graph_rev),
+                "ops": list(ops),
+            },
+        )
+        if isinstance(result, dict) and result.get("graph_rev") is not None:
+            self.graph_rev = int(result["graph_rev"])
         return result
 
     def transport(self, action: str, **params: Any) -> dict[str, Any]:
@@ -185,6 +231,11 @@ class HostClient:
         fx_index: int = 0,
         state_path: str | None = None,
         bus: str | None = None,
+        *,
+        owner_uid: str | None = None,
+        slot_uid: str | None = None,
+        instance_generation: int | None = None,
+        window_uid: str | None = None,
     ) -> dict[str, Any]:
         """Open a track instrument/effect or master-effect editor in the sidecar."""
         params: dict[str, Any] = {
@@ -196,6 +247,14 @@ class HostClient:
             params["state_path"] = str(state_path)
         if target == "bus_effect" and bus is not None:
             params["bus"] = str(bus)
+        if owner_uid:
+            params["owner_uid"] = str(owner_uid)
+        if slot_uid:
+            params["slot_uid"] = str(slot_uid)
+        if instance_generation is not None:
+            params["instance_generation"] = int(instance_generation)
+        if window_uid:
+            params["window_uid"] = str(window_uid)
         return self.request("open_editor", params)
 
     def close_editor(
@@ -204,6 +263,9 @@ class HostClient:
         track: int | None = None,
         fx_index: int | None = None,
         all: bool = False,
+        *,
+        slot_uid: str | None = None,
+        window_uid: str | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"all": bool(all)}
         if target is not None:
@@ -212,6 +274,10 @@ class HostClient:
             params["track"] = int(track)
         if fx_index is not None:
             params["fx_index"] = int(fx_index)
+        if slot_uid:
+            params["slot_uid"] = str(slot_uid)
+        if window_uid:
+            params["window_uid"] = str(window_uid)
         return self.request("close_editor", params)
 
     def editor_status(self) -> dict[str, Any]:
@@ -224,6 +290,9 @@ class HostClient:
         track: int = 0,
         fx_index: int = 0,
         bus: str | None = None,
+        *,
+        slot_uid: str | None = None,
+        window_uid: str | None = None,
     ) -> dict[str, Any]:
         request: dict[str, Any] = {
             "target": str(target),
@@ -233,6 +302,10 @@ class HostClient:
         }
         if target == "bus_effect" and bus is not None:
             request["bus"] = str(bus)
+        if slot_uid:
+            request["slot_uid"] = str(slot_uid)
+        if window_uid:
+            request["window_uid"] = str(window_uid)
         return self.request(
             "apply_params",
             request,
@@ -245,6 +318,9 @@ class HostClient:
         track: int = 0,
         fx_index: int = 0,
         bus: str | None = None,
+        *,
+        slot_uid: str | None = None,
+        window_uid: str | None = None,
     ) -> dict[str, Any]:
         request: dict[str, Any] = {
             "target": str(target),
@@ -255,6 +331,10 @@ class HostClient:
         }
         if target == "bus_effect" and bus is not None:
             request["bus"] = str(bus)
+        if slot_uid:
+            request["slot_uid"] = str(slot_uid)
+        if window_uid:
+            request["window_uid"] = str(window_uid)
         return self.request(
             "save_state",
             request,
@@ -267,6 +347,9 @@ class HostClient:
         track: int = 0,
         fx_index: int = 0,
         bus: str | None = None,
+        *,
+        slot_uid: str | None = None,
+        window_uid: str | None = None,
     ) -> dict[str, Any]:
         request: dict[str, Any] = {
             "target": str(target),
@@ -276,6 +359,10 @@ class HostClient:
         }
         if target == "bus_effect" and bus is not None:
             request["bus"] = str(bus)
+        if slot_uid:
+            request["slot_uid"] = str(slot_uid)
+        if window_uid:
+            request["window_uid"] = str(window_uid)
         return self.request(
             "load_state",
             request,
@@ -288,6 +375,9 @@ class HostClient:
         bypass: bool,
         track: int = 0,
         bus: str | None = None,
+        *,
+        slot_uid: str | None = None,
+        window_uid: str | None = None,
     ) -> dict[str, Any]:
         request: dict[str, Any] = {
             "target": str(target),
@@ -297,6 +387,10 @@ class HostClient:
         }
         if target == "bus_effect" and bus is not None:
             request["bus"] = str(bus)
+        if slot_uid:
+            request["slot_uid"] = str(slot_uid)
+        if window_uid:
+            request["window_uid"] = str(window_uid)
         return self.request(
             "set_effect_bypass",
             request,

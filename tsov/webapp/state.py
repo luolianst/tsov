@@ -144,6 +144,9 @@ class WebState:
         P86h：**外部写入检测**——agent 脚本（dsh）或另一个进程用命令层直写 score.json 时，
         本进程的 Project 缓存是旧的；不失效的话，下一次 UI 编辑会把旧谱面整份写回，
         把对方的改动（比如挂音源）冲掉 → 表现就是「让 dsh 挂音源不生效」。
+
+        `projects_lock` 只保护映射查找/替换；Project.open 的读盘、git 初始化和 live
+        激活都必须在锁外执行，避免刷新页等待 sidecar/插件生命周期。
         """
         root = self.project_root(name)
         score_path = root / "score.json"
@@ -157,17 +160,21 @@ class WebState:
         with self.projects_lock:
             proj = self.projects.get(name)
             if proj is not None and disk_mtime and int(getattr(proj, "_disk_mtime", 0) or 0) != disk_mtime:
-                self.projects.pop(name, None)
+                stale = self.projects.pop(name, None)
+                reloaded = stale is not None
                 proj = None
-                reloaded = True
-            if proj is None:
-                proj = Project.open(root)
-                self.projects[name] = proj
+        if proj is None:
+            candidate = Project.open(root)
+            with self.projects_lock:
+                proj = self.projects.get(name)
+                if proj is None:
+                    self.projects[name] = candidate
+                    proj = candidate
         activate = getattr(self.live, "activate_project", None)
         if callable(activate):
             activate(proj)
         if reloaded:
-            # 谱面已换 → sidecar 活图（和 manifest）都旧了，丢弃；下次 /play 重建
+            # 谱面已换 → 后台丢弃旧活图；GET /state 不等待 sidecar 关闭。
             try:
                 self.live.invalidate(name)
             except Exception:  # noqa: BLE001 —— 播放层拒收不影响读盘

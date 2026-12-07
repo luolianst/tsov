@@ -36,6 +36,7 @@ _VST3_THREAD_ID: int | None = None
 
 _PROBE_MARKER = "__TSOV_FX_META__:"
 _VST3_FX_META_CACHE: dict[tuple[str, int, int], dict] = {}
+_VST3_NORMALIZED_PARAM_CACHE: dict[tuple[str, int, int, str, str], tuple[str, float] | None] = {}
 _VST3_FX_CACHE_LOCK = threading.Lock()
 
 
@@ -388,6 +389,273 @@ def _get_vst3_effect_meta(raw_path: str) -> dict:
     with _VST3_FX_CACHE_LOCK:
         _VST3_FX_META_CACHE[cache_key] = meta
     return meta
+
+
+def _fallback_numeric_vst3_params(raw_params: dict | None) -> dict[str, float]:
+    import math
+
+    out: dict[str, float] = {}
+    for key, value in dict(raw_params or {}).items():
+        if key in ("path", "state_path"):
+            continue
+        if isinstance(value, (int, float)) and not isinstance(value, str):
+            fv = float(value)
+            if math.isfinite(fv):
+                out[str(key)] = fv
+    return out
+
+
+def _is_real_vst3_binary(resolved: str) -> bool:
+    if not resolved or not os.path.isfile(resolved):
+        return False
+    try:
+        if os.path.getsize(resolved) < 4096:
+            return False
+        if os.name == "nt":
+            with open(resolved, "rb") as fh:
+                return fh.read(2) == b"MZ"
+        return True
+    except OSError:
+        return False
+
+
+def _extract_vst3_display_name(prm) -> str:
+    text = str(prm)
+    marker = 'name="'
+    idx = text.find(marker)
+    if idx < 0:
+        return ""
+    start = idx + len(marker)
+    end = text.find('"', start)
+    return text[start:end] if end >= 0 else ""
+
+
+def _resolve_vst3_pairs_with_plugin(
+    plugin, pairs: list[tuple[str, object]]
+) -> list[tuple[str, float] | None]:
+    import math
+
+    pb_params = getattr(plugin, "parameters", None) or {}
+    pb_items = list(pb_params.items())
+    display_names = {pb_k: _extract_vst3_display_name(prm) for pb_k, prm in pb_items}
+    pb_indices = {pb_k: int(getattr(prm, "index", idx)) for idx, (pb_k, prm) in enumerate(pb_items)}
+    resolved_list: list[tuple[str, float] | None] = []
+
+    for key, value in pairs:
+        if key.isdigit():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                fv = float(value)
+                if math.isfinite(fv):
+                    resolved_list.append((key, min(1.0, max(0.0, fv))))
+                    continue
+            resolved_list.append(None)
+            continue
+
+        prm = pb_params.get(key)
+        dname = display_names.get(key, "")
+        use_pedalboard = (
+            prm is not None
+            and (
+                key != dname
+                or isinstance(value, (bool, str))
+                or not isinstance(value, (int, float))
+                or float(value) < 0.0
+                or float(value) > 1.0
+            )
+        )
+        if use_pedalboard and prm is not None:
+            try:
+                typed_val = _coerce_vst3_param_value(prm, key, value)
+                raw_val = float(prm.get_raw_value_for(typed_val))
+                if math.isfinite(raw_val):
+                    raw_val = min(1.0, max(0.0, raw_val))
+                    resolved_list.append((str(pb_indices[key]), raw_val))
+                    continue
+            except (ValueError, TypeError, AttributeError):
+                # 越界/未知字符串值：若本身是数值且在 [0, 1] 才透传，否则跳过防宿主崩溃
+                pass
+
+        if isinstance(value, bool):
+            resolved_list.append((key, 1.0 if value else 0.0))
+        elif isinstance(value, (int, float)):
+            fv = float(value)
+            if math.isfinite(fv):
+                resolved_list.append((key, fv))
+            else:
+                resolved_list.append(None)
+        else:
+            resolved_list.append(None)
+
+    return resolved_list
+
+
+def _cli_resolve_vst3_params() -> None:
+    """子进程入口：批量将 pedalboard 物理/布尔/枚举参数映射到 JUCE 索引与归一化值。"""
+    import pedalboard
+
+    try:
+        req = json.loads(sys.stdin.read() or "{}")
+        resolved = str(req["resolved"])
+        raw_pairs = req.get("pairs") or []
+        pairs = [(str(item["k"]), item.get("v")) for item in raw_pairs]
+        plugin = pedalboard.load_plugin(resolved)
+        mapped = _resolve_vst3_pairs_with_plugin(plugin, pairs)
+        payload = {"ok": True, "mapped": [list(x) if x is not None else None for x in mapped]}
+    except Exception as exc:  # noqa: BLE001
+        payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    print(_PROBE_MARKER + json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def _probe_resolve_vst3_params_subprocess(
+    resolved: str, pairs: list[tuple[str, object]], *, timeout: float = 45.0
+) -> list[tuple[str, float] | None]:
+    code = "from tsov.host.effect import _cli_resolve_vst3_params; _cli_resolve_vst3_params()"
+    stdin_payload = json.dumps(
+        {
+            "resolved": resolved,
+            "pairs": [{"k": k, "v": v} for k, v in pairs],
+        },
+        ensure_ascii=False,
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        input=stdin_payload,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        rc = proc.returncode & 0xFFFFFFFF
+        raise ValueError(f"vst3 参数归一化子进程崩溃（exit={rc:#x}）：{resolved}")
+    for line in reversed((proc.stdout or "").splitlines()):
+        if line.startswith(_PROBE_MARKER):
+            msg = json.loads(line[len(_PROBE_MARKER):])
+            if not msg.get("ok"):
+                raise ValueError(msg.get("error") or "vst3 param resolve failed")
+            return [
+                (str(item[0]), float(item[1])) if item is not None else None
+                for item in (msg.get("mapped") or [])
+            ]
+    raise ValueError(f"vst3 参数归一化子进程无有效输出：{resolved}")
+
+
+def _param_cache_val_key(value: object) -> str:
+    if isinstance(value, bool):
+        return f"b:{int(value)}"
+    if isinstance(value, (int, float)):
+        return f"n:{float(value)!r}"
+    return f"s:{value!r}"
+
+
+def resolve_vst3_params_batch(
+    requests: list[tuple[str, dict | None]]
+) -> list[dict[str, float]]:
+    """将若干 VST3 效果/乐器的 pedalboard 风格参数批量转为 tsov-host 归一化参数字典。
+
+    - 对测试/占位假文件（<4KB 或非二进制）及 ``TSOV_LIVE_SKIP_VST3_PARAM_MAP=1`` 直接回退数值透传。
+    - 对真实 VST3 二进制，按插件路径聚合后单次子进程隔离加载，并将每个 (键, 值) 缓存到内存。
+    - 保留直接以 JUCE 显示名/数字索引传入的归一化参数（如 ``{"Mix": 0.35}``）。
+    """
+    import math
+    import pedalboard
+
+    if os.environ.get("TSOV_LIVE_SKIP_VST3_PARAM_MAP") == "1":
+        return [_fallback_numeric_vst3_params(raw) for _, raw in requests]
+
+    load_fn = getattr(pedalboard, "load_plugin", None)
+    inproc = (
+        os.environ.get("TSOV_FX_INPROC") == "1"
+        or not str(getattr(load_fn, "__module__", "")).startswith("pedalboard")
+    )
+
+    per_req_items: list[tuple[tuple[str, int, int] | None, list[tuple[str, object]]]] = []
+    uncached_by_ver: dict[tuple[str, int, int], dict[tuple[str, str], tuple[str, object]]] = {}
+
+    for raw_path, raw_params in requests:
+        items = [
+            (str(k), v)
+            for k, v in dict(raw_params or {}).items()
+            if k not in ("path", "state_path") and v is not None
+        ]
+        if not items:
+            per_req_items.append((None, []))
+            continue
+        resolved = _resolve_vst3_binary(raw_path)
+        if not _is_real_vst3_binary(resolved):
+            per_req_items.append((None, items))
+            continue
+        try:
+            st = os.stat(resolved)
+        except OSError:
+            per_req_items.append((None, items))
+            continue
+        ver = (resolved, int(st.st_mtime_ns), int(st.st_size))
+        per_req_items.append((ver, items))
+        for k, v in items:
+            if k.isdigit() and isinstance(v, (int, float)) and not isinstance(v, bool):
+                continue
+            vk = _param_cache_val_key(v)
+            ckey = (*ver, k, vk)
+            with _VST3_FX_CACHE_LOCK:
+                hit = ckey in _VST3_NORMALIZED_PARAM_CACHE
+            if not hit:
+                uncached_by_ver.setdefault(ver, {})[(k, vk)] = (k, v)
+
+    for ver, keyed_pairs in uncached_by_ver.items():
+        resolved = ver[0]
+        pairs_list = list(keyed_pairs.values())
+        vk_list = list(keyed_pairs.keys())
+        try:
+            if inproc:
+                mapped = _run_on_vst3_thread(
+                    lambda r=resolved, ps=pairs_list: _resolve_vst3_pairs_with_plugin(
+                        pedalboard.load_plugin(r), ps
+                    )
+                )
+            else:
+                mapped = _probe_resolve_vst3_params_subprocess(resolved, pairs_list)
+        except Exception as exc:  # noqa: BLE001 —— 探针失败不得阻塞实时宿主
+            print(f"[live] vst3 param normalize fallback ({resolved}): {exc}", flush=True)
+            continue
+        with _VST3_FX_CACHE_LOCK:
+            for (k, vk), res in zip(vk_list, mapped):
+                _VST3_NORMALIZED_PARAM_CACHE[(*ver, k, vk)] = res
+
+    results: list[dict[str, float]] = []
+    for (raw_path, raw_params), (ver, items) in zip(requests, per_req_items):
+        if not items:
+            results.append({})
+            continue
+        if ver is None:
+            results.append(_fallback_numeric_vst3_params(raw_params))
+            continue
+        out: dict[str, float] = {}
+        for k, v in items:
+            if k.isdigit():
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                    out[k] = min(1.0, max(0.0, float(v)))
+                continue
+            vk = _param_cache_val_key(v)
+            with _VST3_FX_CACHE_LOCK:
+                found = _VST3_NORMALIZED_PARAM_CACHE.get((*ver, k, vk), _UNSET_SENTINEL)
+            if found is _UNSET_SENTINEL:
+                if isinstance(v, (int, float)) and not isinstance(v, str) and math.isfinite(float(v)):
+                    out[k] = float(v)
+            elif found is not None:
+                target_k, norm_v = found
+                out[target_k] = norm_v
+        results.append(out)
+    return results
+
+
+_UNSET_SENTINEL = object()
+
+
+def resolve_vst3_params_for_host(plugin_path: str, raw_params: dict | None) -> dict[str, float]:
+    """单个 VST3 效果/乐器的参数映射到实时宿主归一化字典。"""
+    return resolve_vst3_params_batch([(plugin_path, raw_params)])[0]
 
 
 def validate_effect(effect: Effect) -> list[str]:

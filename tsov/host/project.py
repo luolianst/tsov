@@ -67,6 +67,7 @@ class Project:
         self._live_bridge = None                     # S2.5：增量活图桥（E1 ops）
         self._live_sync_callback = None              # W2：LiveTransport 参数/旁路热更新回调
         self._lock = threading.RLock()               # P0 A2：写路径互斥
+        self._rev = 0                                # 活图同步目标修订号（实质改谱后单调递增）
         self._disk_mtime = 0                         # 磁盘 score.json 的 mtime（供 Web 缓存失效判定）
         ensure_parts(self.score)                       # S3.1：统一默认 Part（幂等）
         self.root.mkdir(parents=True, exist_ok=True)
@@ -120,6 +121,14 @@ class Project:
         """把当前 Score 增量推成 sidecar 活图；失败不阻断落盘（返回错误供调用方观察）。"""
         if self._live_client is None:
             return None
+        # LiveTransport 的 callback 现在同时负责结构/图/editor state 的排队与
+        # project_rev 对齐。queued 时本调用必须立即返回，不能再走一轮同步 IPC。
+        if self._live_sync_callback is not None:
+            try:
+                result = self._live_sync_callback(self)
+                return result if result is not None else {"ok": True, "mode": "live"}
+            except Exception as exc:  # noqa: BLE001 sidecar 不在线不能阻断编辑落盘
+                return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         from .live import LiveBridge
 
         try:
@@ -129,10 +138,6 @@ class Project:
                     self.score if int(getattr(self._live_client, "revision", 0)) > 0 else None,
                 )
             result = self._live_bridge.sync(self.score)
-            if self._live_sync_callback is not None:
-                manifest = self._live_sync_callback(self)
-                if manifest is not None:
-                    result = {**result, "manifest": manifest}
             return result
         except Exception as exc:  # noqa: BLE001 sidecar 不在线不能阻断编辑落盘
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -279,7 +284,11 @@ class Project:
     # 编辑事务 + 历史
     # ------------------------------------------------------------------
 
-    @_locked
+    def _bump_rev(self) -> int:
+        rev = int(getattr(self, "_rev", 0) or 0) + 1
+        self._rev = rev
+        return rev
+
     def apply_batch(self, batch: EditBatch, commit_message: str | None = None, *,
                     source: str = "user", record: bool = True) -> dict:
         """应用一批编辑命令（事务）→ 结果 dict（diff/错误/窗口 seq）。
@@ -289,64 +298,67 @@ class Project:
         - M-V7 D2（ADR-0019）：**不再 commit**；改为记快照窗口条目
           （source=user/agent；record=False 供窗口自身操作静默）
         """
-        new_score, result = batch.apply(self.score)
-        if result.applied == 0:
-            return {
-                "ok": False,
-                "applied": 0,
-                "errors": result.errors,
-                "diff": {"added": [], "removed": [], "changed": [], "summary": "无改动", "total": 0},
-                "commit": None,
-                "seq": None,
-                "changed": False,
-            }
+        with self._lock:
+            new_score, result = batch.apply(self.score)
+            if result.applied == 0:
+                return {
+                    "ok": False,
+                    "applied": 0,
+                    "errors": result.errors,
+                    "diff": {"added": [], "removed": [], "changed": [], "summary": "无改动", "total": 0},
+                    "commit": None,
+                    "seq": None,
+                    "changed": False,
+                }
 
-        pre_dict = self.score.to_dict()
-        # C4（P62b-6）：实质变更门——命令已执行（applied>0）但谱面 dict 无变化（副作用型 op，
-        # 如 open_instrument_editor）→ 不落盘 / 不记快照（与 agent 工具路径副作用对齐；web 路由同门槛：
-        # changed=False 不广播）。响应额外带 changed 标志。
-        post_dict = new_score.to_dict()
-        if post_dict == pre_dict:
-            return {
+            pre_dict = self.score.to_dict()
+            # C4（P62b-6）：实质变更门——命令已执行（applied>0）但谱面 dict 无变化（副作用型 op，
+            # 如 open_instrument_editor）→ 不落盘 / 不记快照（与 agent 工具路径副作用对齐；web 路由同门槛：
+            # changed=False 不广播）。响应额外带 changed 标志。
+            post_dict = new_score.to_dict()
+            if post_dict == pre_dict:
+                return {
+                    "ok": result.ok,
+                    "applied": result.applied,
+                    "errors": result.errors,
+                    "diff": {"added": [], "removed": [], "changed": [], "summary": "无实质变更", "total": 0},
+                    "commit": None,
+                    "seq": None,
+                    "changed": False,
+                }
+            old_notes = self.score.tracks[0].notes if self.score.tracks else []
+            new_notes = new_score.tracks[0].notes if new_score.tracks else []
+            note_diff = diff_notes(old_notes, new_notes)
+
+            self.score = new_score
+            # M-V2.4（审计修复）：命令层编辑后重算调性标签——原 bug：/batch transpose 后 key_candidates 陈旧
+            self.score.key_candidates = detect_key(self.score.tracks[0].notes if self.score.tracks else [])
+            # P0 A2/D：整条编辑链只序列化一次谱面，落盘与快照共用同一份 dict。
+            post_dict = self.score.to_dict()
+            self._write_score_dict(post_dict)
+
+            message = commit_message or batch.label or "编辑"
+            seq = None
+            if record:
+                entry = self.journal.append(
+                    source=source, label=message,
+                    pre=self.journal.snapshot(pre_dict),
+                    post=self.journal.snapshot(post_dict),
+                    summary=note_diff.summary(),
+                )
+                seq = entry["seq"]
+            rev = self._bump_rev()
+
+            payload = {
                 "ok": result.ok,
                 "applied": result.applied,
                 "errors": result.errors,
-                "diff": {"added": [], "removed": [], "changed": [], "summary": "无实质变更", "total": 0},
+                "diff": note_diff.to_dict(),
                 "commit": None,
-                "seq": None,
-                "changed": False,
+                "seq": seq,
+                "changed": True,
+                "project_rev": rev,
             }
-        old_notes = self.score.tracks[0].notes if self.score.tracks else []
-        new_notes = new_score.tracks[0].notes if new_score.tracks else []
-        note_diff = diff_notes(old_notes, new_notes)
-
-        self.score = new_score
-        # M-V2.4（审计修复）：命令层编辑后重算调性标签——原 bug：/batch transpose 后 key_candidates 陈旧
-        self.score.key_candidates = detect_key(self.score.tracks[0].notes if self.score.tracks else [])
-        # P0 A2/D：整条编辑链只序列化一次谱面，落盘与快照共用同一份 dict。
-        post_dict = self.score.to_dict()
-        self._write_score_dict(post_dict)
-
-        message = commit_message or batch.label or "编辑"
-        seq = None
-        if record:
-            entry = self.journal.append(
-                source=source, label=message,
-                pre=self.journal.snapshot(pre_dict),
-                post=self.journal.snapshot(post_dict),
-                summary=note_diff.summary(),
-            )
-            seq = entry["seq"]
-
-        payload = {
-            "ok": result.ok,
-            "applied": result.applied,
-            "errors": result.errors,
-            "diff": note_diff.to_dict(),
-            "commit": None,
-            "seq": seq,
-            "changed": True,
-        }
         live = self._sync_live()
         if live is not None:
             payload["live"] = live
@@ -367,7 +379,6 @@ class Project:
     def can_redo(self) -> bool:
         return self.journal.can_redo()
 
-    @_locked
     def apply_score(self, new_score: Score, commit_message: str = "整谱替换", *,
                     source: str = "user", record: bool = True) -> dict:
         """整谱落定（agent 高层语义编辑结果的采用入口，与 apply_batch 同协议）。
@@ -377,47 +388,51 @@ class Project:
         - M-V7 D2（ADR-0019）：**不再 commit**；改记快照窗口条目
         - 无实际改动时：返回 {ok: False, applied: 0, ...}，工程不变、不产生空条目
         """
-        old_notes = self.score.tracks[0].notes if self.score.tracks else []
-        ensure_parts(new_score)  # S3.1：入站整谱也统一到 Part 形态，避免结构差异被当成编辑
-        new_notes = new_score.tracks[0].notes if new_score.tracks else []
-        note_diff = diff_notes(old_notes, new_notes)
-        # P0 A3：入站校验（apply_score 是 agent/导入/采用的整谱入口，必须过同一闸门）
-        errs = validate_score(new_score)
-        if errs:
-            return {
-                "ok": False,
-                "applied": 0,
-                "errors": errs,
-                "diff": note_diff.to_dict(),
-                "commit": None,
-                "seq": None,
-                "changed": False,
-            }
-        if note_diff.total == 0 and self.score.to_dict() == new_score.to_dict():
-            return {
-                "ok": False,
-                "applied": 0,
-                "errors": ["新旧谱一致，无改动"],
-                "diff": note_diff.to_dict(),
-                "commit": None,
-                "seq": None,
-            }
+        with self._lock:
+            old_notes = self.score.tracks[0].notes if self.score.tracks else []
+            ensure_parts(new_score)  # S3.1：入站整谱也统一到 Part 形态，避免结构差异被当成编辑
+            new_notes = new_score.tracks[0].notes if new_score.tracks else []
+            note_diff = diff_notes(old_notes, new_notes)
+            # P0 A3：入站校验（apply_score 是 agent/导入/采用的整谱入口，必须过同一闸门）
+            errs = validate_score(new_score)
+            if errs:
+                return {
+                    "ok": False,
+                    "applied": 0,
+                    "errors": errs,
+                    "diff": note_diff.to_dict(),
+                    "commit": None,
+                    "seq": None,
+                    "changed": False,
+                }
+            if note_diff.total == 0 and self.score.to_dict() == new_score.to_dict():
+                return {
+                    "ok": False,
+                    "applied": 0,
+                    "errors": ["新旧谱一致，无改动"],
+                    "diff": note_diff.to_dict(),
+                    "commit": None,
+                    "seq": None,
+                }
 
-        pre_dict = self.score.to_dict()
-        # 深拷贝隔离外部引用（调用方可能继续使用 new_score）
-        self.score = copy.deepcopy(new_score)
-        self.save()
-        seq = None
-        if record:
-            seq = self._journal_append_apply(pre_dict, commit_message, source, note_diff.summary())
-        payload = {
-            "ok": True,
-            "applied": 1,
-            "errors": [],
-            "diff": note_diff.to_dict(),
-            "commit": None,
-            "seq": seq,
-        }
+            pre_dict = self.score.to_dict()
+            # 深拷贝隔离外部引用（调用方可能继续使用 new_score）
+            self.score = copy.deepcopy(new_score)
+            self.save()
+            seq = None
+            if record:
+                seq = self._journal_append_apply(pre_dict, commit_message, source, note_diff.summary())
+            rev = self._bump_rev()
+            payload = {
+                "ok": True,
+                "applied": 1,
+                "errors": [],
+                "diff": note_diff.to_dict(),
+                "commit": None,
+                "seq": seq,
+                "changed": True,
+                "project_rev": rev,
+            }
         live = self._sync_live()
         if live is not None:
             payload["live"] = live
@@ -439,33 +454,35 @@ class Project:
                         pre=j.snapshot(pre_dict), post=post_hash,
                         summary=summary).get("seq")
 
-    @_locked
     def undo(self) -> bool:
         """窗口游标后退一步（零 commit）；恢复失败/无路可退返回 False。"""
-        snap = self.journal.undo()
-        if snap is None:
-            return False
-        try:
-            self.score = Score.from_dict(snap)
-        except Exception:  # noqa: BLE001 快照损坏 → 游标回位
-            self.journal.redo()
-            return False
-        self.save()
+        with self._lock:
+            snap = self.journal.undo()
+            if snap is None:
+                return False
+            try:
+                self.score = Score.from_dict(snap)
+            except Exception:  # noqa: BLE001 快照损坏 → 游标回位
+                self.journal.redo()
+                return False
+            self.save()
+            self._bump_rev()
         self._sync_live()
         return True
 
-    @_locked
     def redo(self) -> bool:
         """窗口游标前进一步（零 commit）；无路可进/前方已失效返回 False。"""
-        snap = self.journal.redo()
-        if snap is None:
-            return False
-        try:
-            self.score = Score.from_dict(snap)
-        except Exception:  # noqa: BLE001 快照损坏 → 游标回位
-            self.journal.undo()
-            return False
-        self.save()
+        with self._lock:
+            snap = self.journal.redo()
+            if snap is None:
+                return False
+            try:
+                self.score = Score.from_dict(snap)
+            except Exception:  # noqa: BLE001 快照损坏 → 游标回位
+                self.journal.undo()
+                return False
+            self.save()
+            self._bump_rev()
         self._sync_live()
         return True
 
@@ -580,6 +597,7 @@ class Project:
             post=self.journal.snapshot(self.score.to_dict()),
             summary=f"回滚 {rev}",
         )
+        self._bump_rev()
         return True
 
     @_locked
@@ -593,6 +611,7 @@ class Project:
         except Exception:  # noqa: BLE001 快照损坏
             return False
         self.save()
+        self._bump_rev()
         return True
 
     def delete_favorite(self, tag: str) -> bool:

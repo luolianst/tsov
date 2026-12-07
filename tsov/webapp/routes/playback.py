@@ -6,8 +6,9 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
 
-from ..live_transport import LiveUnsupported
+from ..live_transport import LiveSyncError, LiveUnsupported
 from ...host.command import EditBatch
+from ...host.host_client import HostError
 from ..helpers import project_state
 from ..models import MetronomeIn, PlayIn, ReloadStateIn, SeekIn, SyncEditorStateIn
 from ..state import WebState
@@ -44,6 +45,10 @@ def register(app: FastAPI) -> None:
             )
         except LiveUnsupported as exc:
             raise HTTPException(409, f"实时引擎不支持该工程：{exc}") from exc
+        except LiveSyncError as exc:
+            raise HTTPException(503, f"实时图同步未就绪：{exc}") from exc
+        except HostError as exc:
+            raise HTTPException(502, f"实时宿主启动或加载失败：{exc}") from exc
 
     @app.post("/api/projects/{name}/metronome")
     def metronome(name: str, body: MetronomeIn) -> dict:

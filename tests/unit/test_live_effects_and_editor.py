@@ -326,14 +326,20 @@ def test_manifest_track_master_effects_params_state_and_builtins(tmp_path):
     assert Path(tracks[0]["effects"][0]["state"]).is_file()
     assert transport._manifest_master_effects[0]["type"] == "vst3"
     assert transport._manifest_master_effects[0]["params"] == {"Drive": 0.2}
-    assert tracks[0]["effects"][1] == {
+    builtin_effect = tracks[0]["effects"][1]
+    assert builtin_effect.pop("uid")
+    assert builtin_effect.pop("generation") == 1
+    assert builtin_effect == {
         "type": "builtin",
         "kind": "reverb",
         "name": "reverb",
         "params": {"room_size": 0.5},
         "bypass": False,
     }
-    assert transport._manifest_master_effects[1] == {
+    builtin_master = transport._manifest_master_effects[1]
+    assert builtin_master.pop("uid")
+    assert builtin_master.pop("generation") == 1
+    assert builtin_master == {
         "type": "builtin",
         "kind": "brickwall",
         "name": "brickwall",
@@ -382,30 +388,33 @@ def test_manifest_serializes_bus_mix_and_builtin_vst3_effects(tmp_path):
 
     assert selected == [0]
     assert tracks[0]["bus"] == "drums"
-    assert transport._manifest_buses == [
-        {
-            "name": "drums",
-            "gain": 0.6,
-            "pan": 0.25,
-            "mute": True,
-            "effects": [
-                {
-                    "type": "builtin",
-                    "kind": "reverb",
-                    "name": "reverb",
-                    "params": {"room_size": 0.4},
-                    "bypass": False,
-                },
-                {
-                    "type": "vst3",
-                    "plugin": str(fx.resolve()),
-                    "params": {"Mix": 0.3},
-                    "bypass": False,
-                    "name": "Fx",
-                },
-            ],
-        }
-    ]
+    bus = transport._manifest_buses[0]
+    assert bus.pop("uid")
+    for effect in bus["effects"]:
+        assert effect.pop("uid")
+        assert effect.pop("generation") == 1
+    assert bus == {
+        "name": "drums",
+        "gain": 0.6,
+        "pan": 0.25,
+        "mute": True,
+        "effects": [
+            {
+                "type": "builtin",
+                "kind": "reverb",
+                "name": "reverb",
+                "params": {"room_size": 0.4},
+                "bypass": False,
+            },
+            {
+                "type": "vst3",
+                "plugin": str(fx.resolve()),
+                "params": {"Mix": 0.3},
+                "bypass": False,
+                "name": "Fx",
+            },
+        ],
+    }
     assert document["tracks"] == tracks
     assert document["buses"] == transport._manifest_buses
     assert document["master_effects"] == []
@@ -559,7 +568,7 @@ def test_live_provider_open_instrument_and_effect_with_multi_window_status(tmp_p
     assert status["closed_epoch"] == 3
 
 
-def test_effect_editor_maps_score_index_past_offline_builtin(tmp_path):
+def test_effect_editor_uses_real_full_chain_index_with_builtin(tmp_path):
     plugin = _plugin(tmp_path, "Inst.vst3")
     fx = _plugin(tmp_path, "Fx.vst3")
     score = _score(plugin, fx, master=False)
@@ -573,8 +582,8 @@ def test_effect_editor_maps_score_index_past_offline_builtin(tmp_path):
     transport._cancel_idle_shutdown()
 
     assert result["fx_index"] == 1
-    assert result["host_fx_index"] == 0
-    assert fake.open_editor_calls[0][0:3] == ("effect", 0, 0)
+    assert result["host_fx_index"] == 1
+    assert fake.open_editor_calls[0][0:3] == ("effect", 0, 1)
 
 
 class _Provider:
@@ -999,3 +1008,154 @@ def test_sync_editor_state_deduplicates_matching_state_signature(tmp_path):
     assert first["ok"] is True and second["ok"] is True
     assert second.get("already_synced") is True
     assert len(fake.load_state_calls) == 1
+
+
+def test_host_client_start_preserves_pre_exit_error_lines(tmp_path, monkeypatch):
+    import tsov.host.host_client as hc
+    from tsov.host.host_client import HostClient, HostError
+
+    exe = tmp_path / "tsov-host.exe"
+    exe.write_bytes(b"exe")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("[]", encoding="utf-8")
+
+    class _FakeProc:
+        def __init__(self):
+            self.pid = 999
+            self.returncode = 4
+            self._lines = iter(
+                [
+                    "Initializing LSRLib...\n",
+                    "track load failed: track 1 effect 1 params failed: unknown parameter: threshold_db\n",
+                ]
+            )
+            self._polled = 0
+
+        @property
+        def stdout(self):
+            return self
+
+        def readline(self):
+            return next(self._lines, "")
+
+        def read(self):
+            return ""
+
+        def poll(self):
+            self._polled += 1
+            return None if self._polled == 1 else self.returncode
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(hc.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    client = HostClient(manifest, host=exe)
+    with pytest.raises(HostError) as excinfo:
+        client.start(timeout=2.0)
+    msg = str(excinfo.value)
+    assert "code=4" in msg
+    assert "unknown parameter: threshold_db" in msg
+
+
+def test_resolve_vst3_params_maps_pedalboard_physical_bool_and_enum(tmp_path, monkeypatch):
+    import sys
+    import types
+    import tsov.host.effect as eff
+
+    fx_bin = tmp_path / "RealFx.vst3"
+    fx_bin.write_bytes(b"MZ" + b"\x00" * 4096)
+
+    class _FakeParam:
+        def __init__(self, index: int, display_name: str, ptype, curve, rng=None):
+            self.index = index
+            self._display_name = display_name
+            self.type = ptype
+            self.range = rng if rng is not None else ((0.0, 100.0) if ptype is float else (False, True))
+            self.valid_values = ["Slow", "Fast"] if ptype is str else None
+            self._curve = curve
+
+        def get_raw_value_for(self, val):
+            return self._curve(val)
+
+        def __str__(self):
+            return f'<FakeParam name="{self._display_name}">'
+
+    fake_plugin = SimpleNamespace(
+        parameters={
+            "threshold_db": _FakeParam(0, "Threshold", float, lambda v: (v + 60.0) / 60.0, rng=(-60.0, 0.0)),
+            "hpf_on_off": _FakeParam(11, "HPF On/Off", bool, lambda v: 1.0 if v else 0.0),
+            "compress": _FakeParam(3, "Compress", str, lambda v: 1.0 if v == "Fast" else 0.0),
+            "mix": _FakeParam(4, "Mix", float, lambda v: v / 100.0, rng=(0.0, 100.0)),
+        }
+    )
+    fake_pb = types.ModuleType("pedalboard")
+    fake_pb.load_plugin = lambda _p: fake_plugin
+    monkeypatch.setitem(sys.modules, "pedalboard", fake_pb)
+    eff._VST3_NORMALIZED_PARAM_CACHE.clear()
+
+    mapped = eff.resolve_vst3_params_for_host(
+        str(fx_bin),
+        {
+            "path": str(fx_bin),
+            "threshold_db": -18,
+            "hpf_on_off": True,
+            "compress": "Fast",
+            "Mix": 0.35,
+            "bad_enum": "Nope",
+        },
+    )
+    assert mapped["0"] == pytest.approx(0.7)
+    assert mapped["11"] == pytest.approx(1.0)
+    assert mapped["3"] == pytest.approx(1.0)
+    assert mapped["Mix"] == pytest.approx(0.35)
+    assert "bad_enum" not in mapped
+
+
+def test_play_route_returns_502_with_detail_on_host_error(tmp_path, monkeypatch):
+    from tsov.host.host_client import HostError
+
+    monkeypatch.setattr("tsov.webapp.config.AGENT_SESSION_DIR", str(tmp_path / "agent-sessions"))
+    app = create_app(output_dir=tmp_path)
+
+    class _FailLive:
+        def play(self, *args, **kwargs):
+            raise HostError("host exited before IPC ready (code=4): boom")
+
+        def stop(self, *args, **kwargs):
+            return {"ok": True}
+
+        def close(self):
+            pass
+
+    app.state.tsov.live = _FailLive()
+    client = TestClient(app)
+    created = client.post(
+        "/api/projects",
+        json={
+            "name": "p",
+            "score": {
+                "title": "p",
+                "tempo": 120.0,
+                "time_signature": "4/4",
+                "key_candidates": [],
+                "tracks": [
+                    {
+                        "name": "piano",
+                        "instrument": {"backend": "fluidsynth", "program": "piano", "volume": 1.0, "effects": []},
+                        "notes": [],
+                    }
+                ],
+                "meta": {},
+            },
+        },
+    )
+    assert created.status_code == 200
+    resp = client.post("/api/projects/p/play", json={})
+    assert resp.status_code == 502
+    assert "boom" in resp.json()["error"]

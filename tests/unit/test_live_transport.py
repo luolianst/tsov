@@ -254,23 +254,21 @@ def test_manifest_serializes_bus_effects_and_track_bus(monkeypatch):
 
     assert selected == [0]
     assert tracks[0]["bus"] == "drums"
-    assert transport._manifest_buses == [
-        {
-            "name": "drums",
-            "gain": 0.6,
-            "pan": 0.2,
-            "mute": False,
-            "effects": [
-                {
-                    "type": "builtin",
-                    "kind": "reverb",
-                    "name": "reverb",
-                    "params": {"room_size": 0.4},
-                    "bypass": False,
-                }
-            ],
-        }
-    ]
+    assert len(transport._manifest_buses) == 1
+    bus_item = transport._manifest_buses[0]
+    assert bus_item["name"] == "drums"
+    assert bus_item["gain"] == 0.6
+    assert bus_item["pan"] == 0.2
+    assert bus_item["mute"] is False
+    assert isinstance(bus_item.get("uid"), str) and bus_item["uid"]
+    assert len(bus_item["effects"]) == 1
+    fx_item = bus_item["effects"][0]
+    assert fx_item["type"] == "builtin"
+    assert fx_item["kind"] == "reverb"
+    assert fx_item["name"] == "reverb"
+    assert fx_item["params"] == {"room_size": 0.4}
+    assert fx_item["bypass"] is False
+    assert isinstance(fx_item.get("uid"), str) and fx_item["uid"]
 
 
 def test_ensure_client_hot_updates_builtin_and_vst3_bus_effects(monkeypatch):
