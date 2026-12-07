@@ -83,19 +83,27 @@ inline float evalCurve(const std::vector<MixCurvePoint>& pts, int64_t sample, fl
 }
 
 // Multi-track real-time engine used by the v0.2 live path.
-// One AudioIODeviceCallback owns all instrument tracks and a simple
-// track -> bus -> master mix graph. MIDI events are scheduled sample-accurately.
+// The audio thread only reads an immutable graph snapshot and never takes the
+// control mutation lock. Structural edits are built on the control thread,
+// prepared there, and then published with a single shared-pointer swap.
 class MixEngine final : public juce::AudioIODeviceCallback
 {
 public:
     struct EffectSlot
     {
+        juce::String uid;
         juce::String name;
         juce::String pluginPath;
+        uint64_t instanceGeneration = 1;
         std::unique_ptr<juce::AudioPluginInstance> plugin;
         std::unique_ptr<BuiltinEffect> builtin;
         std::atomic<bool> bypass { false };
+        std::atomic<bool> exclusive { false };
+        std::atomic<int> inFlight { 0 };
+        // Held by PluginPinGuard. Retire only releases resources at zero.
+        std::atomic<int> externalPins { 0 };
         juce::MidiBuffer emptyMidi;
+        juce::AudioBuffer<float> scratch;
     };
 
     struct SendSlot
@@ -105,12 +113,52 @@ public:
         float amount = 0.0f;
     };
 
+    struct Track
+    {
+        juce::String uid;
+        juce::String name;
+        uint64_t sourceGeneration = 1;
+        // Source objects may be shared by copy-on-write graph nodes. Effect
+        // structural edits replace only the node and keep the source identity.
+        std::shared_ptr<juce::AudioPluginInstance> plugin;
+        std::shared_ptr<SF2Synth> sf2;
+        std::shared_ptr<juce::AudioBuffer<float>> audio;
+        juce::AudioBuffer<float> buffer;
+        juce::AudioBuffer<float> effectsScratch;
+        juce::MidiBuffer midi;
+        std::vector<MixTimedEvent> events;
+        size_t eventCursor = 0;
+        std::vector<MixNote> notes;
+        std::vector<std::shared_ptr<EffectSlot>> effects;
+        std::atomic<float> peak { 0.0f };
+        std::atomic<float> gain { 1.0f };
+        std::atomic<float> pan { 0.0f };
+        std::atomic<bool> mute { false };
+        std::atomic<bool> testPattern { false };
+        std::atomic<bool> sourceExclusive { false };
+        std::atomic<int> sourceInFlight { 0 };
+        std::atomic<int> externalPins { 0 };
+        juce::String busName { "master" };
+        int targetBusIndex = -1;
+        std::vector<SendSlot> sends;
+        MixAutomation automation;
+        float folderGain = 1.0f;
+        std::vector<MixCurvePoint> folderAutomation;
+        std::array<std::array<uint8_t, 128>, 16> activeNotes {};
+        std::array<bool, 16> sustainPedal {};
+        std::atomic<bool> pendingAllNotesOff { false };
+        int noteOffset = 0;
+        mutable juce::SpinLock eventsLock;
+        mutable juce::SpinLock mixLock;
+    };
+
     struct Bus
     {
+        juce::String uid;
         juce::String name;
         juce::AudioBuffer<float> buffer;
         juce::AudioBuffer<float> effectsScratch;
-        std::vector<std::unique_ptr<EffectSlot>> effects;
+        std::vector<std::shared_ptr<EffectSlot>> effects;
         std::atomic<float> gain { 1.0f };
         std::atomic<float> pan { 0.0f };
         std::atomic<bool> mute { false };
@@ -146,7 +194,143 @@ public:
         double masterGain = 1.0;
     };
 
-    MixEngine() = default;
+    struct GraphSnapshot
+    {
+        std::vector<std::shared_ptr<Track>> tracks;
+        std::vector<std::shared_ptr<Bus>> buses;
+        std::vector<std::shared_ptr<EffectSlot>> masterEffects;
+        uint64_t revision = 0;
+    };
+
+    struct StagedTrackSource
+    {
+        std::unique_ptr<juce::AudioPluginInstance> plugin;
+        std::unique_ptr<SF2Synth> sf2;
+        std::unique_ptr<juce::AudioBuffer<float>> audio;
+        juce::String name;
+        juce::String uid;
+        uint64_t generation = 1;
+        int noteOffset = 0;
+        float gain = 1.0f;
+        float pan = 0.0f;
+        bool testPattern = false;
+        juce::AudioBuffer<float> renderBuffer;
+    };
+
+    struct StagingGraph
+    {
+        std::vector<std::shared_ptr<Track>> tracks;
+        std::vector<std::shared_ptr<Bus>> buses;
+        std::vector<std::shared_ptr<EffectSlot>> masterEffects;
+        uint64_t baseRevision = 0;
+    };
+
+    // Keep the selected instrument/slot alive and, for state operations, mark
+    // it exclusive until this guard is destroyed.
+    class PluginPinGuard
+    {
+    public:
+        ~PluginPinGuard();
+
+        PluginPinGuard(const PluginPinGuard&) = delete;
+        PluginPinGuard& operator=(const PluginPinGuard&) = delete;
+
+        juce::AudioPluginInstance* getPlugin() const noexcept { return plugin; }
+        EffectSlot* getEffectSlot() const noexcept { return effect; }
+        Track* getTrack() const noexcept { return track; }
+        bool isValid() const noexcept { return owner != nullptr; }
+        bool isExclusive() const noexcept { return ownsExclusive; }
+        std::shared_ptr<void> keepAlive() const noexcept { return owner; }
+
+    private:
+        friend class MixEngine;
+
+        PluginPinGuard(std::shared_ptr<void> ownerToKeep,
+                       juce::AudioPluginInstance* pluginToPin,
+                       std::atomic<bool>* exclusiveToOwn,
+                       std::atomic<int>* inFlightToWait,
+                       std::atomic<int>* externalPinsToHold,
+                       EffectSlot* effectToPin,
+                       Track* trackToPin,
+                       bool ownsExclusiveToHold) noexcept;
+
+        std::shared_ptr<void> owner;
+        juce::AudioPluginInstance* plugin = nullptr;
+        std::atomic<bool>* exclusiveFlag = nullptr;
+        std::atomic<int>* inFlightCounter = nullptr;
+        std::atomic<int>* externalPinCounter = nullptr;
+        EffectSlot* effect = nullptr;
+        Track* track = nullptr;
+        bool ownsExclusive = false;
+    };
+
+    class GraphTransaction
+    {
+    public:
+        explicit GraphTransaction(MixEngine& engineToUse);
+
+        GraphTransaction(const GraphTransaction&) = delete;
+        GraphTransaction& operator=(const GraphTransaction&) = delete;
+
+        bool cloneCurrentGraph(juce::String& error);
+        StagingGraph& getStagingGraph() noexcept { return staging; }
+        const StagingGraph& getStagingGraph() const noexcept { return staging; }
+
+        bool replaceTrackSource(int trackIndex,
+                                StagedTrackSource&& source,
+                                juce::String& error);
+        bool replaceTrackSource(const juce::String& trackUid,
+                                StagedTrackSource&& source,
+                                juce::String& error);
+        bool insertTrack(int atIndex,
+                         StagedTrackSource&& source,
+                         int& outIndex,
+                         juce::String& error);
+        bool removeTrack(int trackIndex, juce::String& error);
+        bool removeTrack(const juce::String& trackUid, juce::String& error);
+        bool moveTracks(const std::vector<int>& newOrder, juce::String& error);
+
+        bool insertEffect(const juce::String& target,
+                          int trackOrBusIndex,
+                          int atIndex,
+                          std::shared_ptr<EffectSlot> slot,
+                          juce::String& error);
+        bool replaceEffect(const juce::String& target,
+                           int trackOrBusIndex,
+                           int fxIndex,
+                           std::shared_ptr<EffectSlot> newSlot,
+                           juce::String& error);
+        bool removeEffect(const juce::String& target,
+                          int trackOrBusIndex,
+                          int fxIndex,
+                          juce::String& error);
+        bool reorderEffects(const juce::String& target,
+                            int trackOrBusIndex,
+                            const std::vector<int>& order,
+                            juce::String& error);
+
+        bool addBus(const juce::String& name,
+                    float gain,
+                    float pan,
+                    bool mute,
+                    int& outIndex,
+                    juce::String& error,
+                    const juce::String& uid = {});
+        bool removeBus(int busIndex, juce::String& error);
+        bool removeBus(const juce::String& busUid, juce::String& error);
+
+        bool commit(uint64_t& outRevision,
+                    std::vector<std::shared_ptr<Track>>& retiredTracks,
+                    std::vector<std::shared_ptr<EffectSlot>>& retiredEffects,
+                    std::vector<std::shared_ptr<Bus>>& retiredBuses,
+                    juce::String& error);
+
+    private:
+        MixEngine& engine;
+        StagingGraph staging;
+    };
+
+    MixEngine();
     ~MixEngine() override;
 
     bool open(const Config& config, juce::String& error);
@@ -154,7 +338,7 @@ public:
     // only re-opens the device instead of rebuilding the whole sidecar.
     bool openDevice(juce::String& error);
     void releaseDevice();
-    bool deviceRunning() const { return running; }
+    bool deviceRunning() const { return running.load(std::memory_order_acquire); }
     void close();
 
     int addTrack(std::unique_ptr<juce::AudioPluginInstance> instance,
@@ -174,7 +358,7 @@ public:
                       float gain = 1.0f,
                       float pan = 0.0f);
     void clearTracks();
-    int trackCount() const { return (int) tracks.size(); }
+    int trackCount() const;
     MixTrackInfo trackInfo(int index) const;
     float trackPeak(int index) const;
     void setTrackGain(int index, float gain);
@@ -190,7 +374,7 @@ public:
                float pan = 0.0f,
                bool mute = false);
     void clearBuses();
-    int busCount() const { return (int) buses.size(); }
+    int busCount() const;
     juce::String busName(int busIndex) const;
     int busIndexForName(const juce::String& busName) const;
     MixBusInfo busInfo(int busIndex) const;
@@ -254,11 +438,46 @@ public:
                          int trackIndex,
                          int fxIndex,
                          bool bypass);
+    // Legacy lookup only. Main.cpp keeps compiling through this signature,
+    // but state/parameter mutations must use pinPlugin() before touching it.
     juce::AudioPluginInstance* findPlugin(const juce::String& target,
                                           int trackIndex,
                                           int fxIndex,
                                           juce::String* outName = nullptr,
                                           juce::String* outPath = nullptr) const;
+
+    bool prepareTrackSource(StagedTrackSource& staged, juce::String& error);
+    bool prepareEffectSlot(std::shared_ptr<EffectSlot>& slot,
+                           int scratchBlockSize,
+                           juce::String& error);
+    bool cloneCurrentGraph(StagingGraph& staged) const;
+    bool commitGraphTransaction(
+        StagingGraph&& staged,
+        uint64_t& outRevision,
+        std::vector<std::shared_ptr<Track>>& retiredTracks,
+        std::vector<std::shared_ptr<EffectSlot>>& retiredEffects,
+        std::vector<std::shared_ptr<Bus>>& retiredBuses);
+
+    // Exclusive pin for load_state/save_state/apply_params. When exclusive is
+    // true, the guard marks the hazard, waits for its in-flight counter to hit
+    // zero, and clears the hazard in its destructor.
+    std::shared_ptr<PluginPinGuard> pinPlugin(const juce::String& target,
+                                              int trackIndex,
+                                              int fxIndex,
+                                              juce::String& error,
+                                              bool exclusive = true,
+                                              int timeoutMs = 200);
+
+    // Drop-editor window first, then call this. If the audio fence times out,
+    // objects stay queued and are never released from the wrong thread.
+    bool waitForAudioFence();
+    void retireObjects(std::vector<std::shared_ptr<Track>> retiredTracks,
+                       std::vector<std::shared_ptr<EffectSlot>> retiredEffects,
+                       std::vector<std::shared_ptr<Bus>> retiredBuses);
+    uint64_t retiredObjectCount() const { return retiredCount.load(std::memory_order_acquire); }
+
+    uint64_t graphRevision() const { return publishedRevision.load(std::memory_order_acquire); }
+    std::shared_ptr<const GraphSnapshot> currentSnapshot() const;
 
     void play();
     void resume();
@@ -280,6 +499,7 @@ public:
     bool runTransportNoteReleaseSelfTest(juce::String& error);
     static bool runMetronomeAndMeterSelfTest(juce::String& error);
     static bool runMixGraphSelfTest(juce::String& error);
+    static bool runHotSwapStressSelfTest(juce::String& error);
 
     // Records the active input channels to a 24-bit WAV via a background writer.
     bool startRecording(const juce::File& file, int numChannels, juce::String& error);
@@ -315,36 +535,15 @@ public:
     juce::Array<int> availableBufferSizes() const;
 
 private:
-    struct Track
+    class AudioCallbackGuard;
+    class SourceInFlightGuard;
+    class SlotInFlightGuard;
+
+    struct RetiredGraphObjects
     {
-        juce::String name;
-        std::unique_ptr<juce::AudioPluginInstance> plugin;
-        std::unique_ptr<SF2Synth> sf2;
-        std::unique_ptr<juce::AudioBuffer<float>> audio;
-        juce::AudioBuffer<float> buffer;
-        juce::AudioBuffer<float> effectsScratch;
-        juce::MidiBuffer midi;
-        std::vector<MixTimedEvent> events;
-        size_t eventCursor = 0;
-        std::vector<MixNote> notes;
-        std::vector<std::unique_ptr<EffectSlot>> effects;
-        std::atomic<float> peak { 0.0f };
-        std::atomic<float> gain { 1.0f };
-        std::atomic<float> pan { 0.0f };
-        std::atomic<bool> mute { false };
-        std::atomic<bool> testPattern { false };
-        juce::String busName { "master" };
-        int targetBusIndex = -1;
-        std::vector<SendSlot> sends;
-        MixAutomation automation;
-        float folderGain = 1.0f;
-        std::vector<MixCurvePoint> folderAutomation;
-        std::array<std::array<uint8_t, 128>, 16> activeNotes {};
-        std::array<bool, 16> sustainPedal {};
-        std::atomic<bool> pendingAllNotesOff { false };
-        int noteOffset = 0;
-        mutable juce::SpinLock eventsLock;
-        mutable juce::SpinLock mixLock;
+        std::vector<std::shared_ptr<Track>> tracks;
+        std::vector<std::shared_ptr<EffectSlot>> effects;
+        std::vector<std::shared_ptr<Bus>> buses;
     };
 
     void prepareTracks(double sampleRate, int blockSize);
@@ -354,9 +553,47 @@ private:
     void mixMetronome(juce::AudioBuffer<float>& buffer, int numSamples, bool isPlaying);
     void releaseActiveNotes();
     void resetEventCursorsTo(int64_t sample);
-    static void processEffects(const std::vector<std::unique_ptr<EffectSlot>>& effects,
+    static void processEffects(const std::vector<std::shared_ptr<EffectSlot>>& effects,
                                juce::AudioBuffer<float>& buffer);
-    void resolveTrackRouting(Track& track);
+    static void resolveTrackRouting(Track& track,
+                                    const std::vector<std::shared_ptr<Bus>>& busList);
+
+    juce::String makeUid(const juce::String& prefix);
+    double preparationSampleRate() const;
+    int preparationBlockSize() const;
+    void ensureTrackBuffers(Track& track, double rate, int blockSize);
+    std::shared_ptr<Track> makeTrackFromStaged(StagedTrackSource&& source,
+                                               const juce::String& fallbackName);
+    std::shared_ptr<Track> cloneTrackForSourceReplacement(
+        const std::shared_ptr<Track>& oldTrack,
+        StagedTrackSource&& source);
+    std::shared_ptr<Track> cloneTrackForEffectEdit(
+        const std::shared_ptr<Track>& oldTrack);
+    std::shared_ptr<Bus> cloneBusForEffectEdit(
+        const std::shared_ptr<Bus>& oldBus);
+    std::shared_ptr<EffectSlot> findControlEffectLocked(const juce::String& target,
+                                                        int trackIndex,
+                                                        int fxIndex);
+    std::vector<std::shared_ptr<EffectSlot>>* effectListForTargetLocked(
+        const juce::String& target,
+        int trackIndex);
+    const std::vector<std::shared_ptr<EffectSlot>>* effectListForTarget(
+        const GraphSnapshot& snapshot,
+        const juce::String& target,
+        int trackIndex) const;
+    std::shared_ptr<const GraphSnapshot> buildControlSnapshotLocked() const;
+    void publishSnapshot(std::shared_ptr<const GraphSnapshot> snapshot);
+    void publishControlGraphLocked();
+    void resolveAllRoutingLocked();
+    void enqueueRetiredLocked(RetiredGraphObjects&& retired);
+    void enqueueRetired(const std::vector<std::shared_ptr<Track>>& retiredTracks,
+                        const std::vector<std::shared_ptr<EffectSlot>>& retiredEffects,
+                        const std::vector<std::shared_ptr<Bus>>& retiredBuses);
+    void drainRetireQueue();
+    void releaseRetiredObject(const std::shared_ptr<Track>& track);
+    void releaseRetiredObject(const std::shared_ptr<EffectSlot>& effect);
+    void releaseRetiredObject(const std::shared_ptr<Bus>& bus);
+    bool isAudioThread() const;
 
     juce::AudioDeviceManager deviceManager;
     Config cfg;
@@ -382,16 +619,31 @@ private:
     std::atomic<int64_t> sf2ControlChangeCount { 0 };
     std::atomic<int64_t> sf2PitchBendCount { 0 };
 
-    bool running = false;
+    std::atomic<bool> running { false };
+    mutable juce::CriticalSection controlMutationLock;
     double preparedSampleRate = 0.0;
     int preparedBlockSize = 0;
-    std::vector<std::unique_ptr<Track>> tracks;
-    std::vector<std::unique_ptr<Bus>> buses;
-    std::vector<std::unique_ptr<EffectSlot>> masterEffects;
-    juce::AudioBuffer<float> masterFxScratch;
+
+    std::vector<std::shared_ptr<Track>> controlTracks;
+    std::vector<std::shared_ptr<Bus>> controlBuses;
+    std::vector<std::shared_ptr<EffectSlot>> controlMasterEffects;
+
+    mutable juce::SpinLock snapshotLock;
+    std::shared_ptr<const GraphSnapshot> activeSnapshot;
+    std::atomic<uint64_t> publishedRevision { 0 };
+    std::atomic<uint64_t> nextObjectId { 0 };
+
+    std::atomic<int> audioCallbacksInFlight { 0 };
+    std::atomic<uint64_t> audioCallbackEpoch { 0 };
+
+    mutable juce::CriticalSection retireLock;
+    std::vector<std::shared_ptr<Track>> retireQueueTracks;
+    std::vector<std::shared_ptr<EffectSlot>> retireQueueEffects;
+    std::vector<std::shared_ptr<Bus>> retireQueueBuses;
+    std::atomic<uint64_t> retiredCount { 0 };
+
     MixAutomation masterAutomation;
     mutable juce::SpinLock masterMixLock;
-    mutable juce::CriticalSection effectsLock;
 
     juce::TimeSliceThread recordThread { "tsov-record" };
     std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> recordWriter;

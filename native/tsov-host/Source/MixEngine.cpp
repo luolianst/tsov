@@ -1,8 +1,12 @@
 #include "MixEngine.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <iostream>
+#include <limits>
+#include <thread>
+#include <unordered_set>
 
 namespace
 {
@@ -37,13 +41,1017 @@ size_t midiCapacityFor(size_t eventCount)
 {
     return juce::jmax<size_t>(kMidiPanicReserveBytes, eventCount * 64 + 256);
 }
+
+thread_local int audioRenderDepth = 0;
 } // namespace
 
 namespace tsov
 {
+class MixEngine::AudioCallbackGuard
+{
+public:
+    explicit AudioCallbackGuard(MixEngine& ownerToUse)
+        : owner(ownerToUse)
+    {
+        owner.audioCallbacksInFlight.fetch_add(1, std::memory_order_acq_rel);
+        ++audioRenderDepth;
+    }
+
+    ~AudioCallbackGuard()
+    {
+        --audioRenderDepth;
+        owner.audioCallbacksInFlight.fetch_sub(1, std::memory_order_acq_rel);
+        owner.audioCallbackEpoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+private:
+    MixEngine& owner;
+};
+
+class MixEngine::SourceInFlightGuard
+{
+public:
+    explicit SourceInFlightGuard(Track& trackToGuard)
+        : track(trackToGuard)
+    {
+        if (track.sourceExclusive.load(std::memory_order_acquire))
+            return;
+
+        track.sourceInFlight.fetch_add(1, std::memory_order_acq_rel);
+        if (track.sourceExclusive.load(std::memory_order_acquire))
+        {
+            track.sourceInFlight.fetch_sub(1, std::memory_order_acq_rel);
+            return;
+        }
+        entered = true;
+    }
+
+    ~SourceInFlightGuard()
+    {
+        if (entered)
+            track.sourceInFlight.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    bool isSafe() const noexcept { return entered; }
+
+private:
+    Track& track;
+    bool entered = false;
+};
+
+class MixEngine::SlotInFlightGuard
+{
+public:
+    explicit SlotInFlightGuard(EffectSlot& slotToGuard)
+        : slot(slotToGuard)
+    {
+        if (slot.exclusive.load(std::memory_order_acquire))
+            return;
+
+        slot.inFlight.fetch_add(1, std::memory_order_acq_rel);
+        if (slot.exclusive.load(std::memory_order_acquire))
+        {
+            slot.inFlight.fetch_sub(1, std::memory_order_acq_rel);
+            return;
+        }
+        entered = true;
+    }
+
+    ~SlotInFlightGuard()
+    {
+        if (entered)
+            slot.inFlight.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    bool isSafe() const noexcept { return entered; }
+
+private:
+    EffectSlot& slot;
+    bool entered = false;
+};
+
+MixEngine::PluginPinGuard::PluginPinGuard(
+    std::shared_ptr<void> ownerToKeep,
+    juce::AudioPluginInstance* pluginToPin,
+    std::atomic<bool>* exclusiveToOwn,
+    std::atomic<int>* inFlightToWait,
+    std::atomic<int>* externalPinsToHold,
+    EffectSlot* effectToPin,
+    Track* trackToPin,
+    bool ownsExclusiveToHold) noexcept
+    : owner(std::move(ownerToKeep)),
+      plugin(pluginToPin),
+      exclusiveFlag(exclusiveToOwn),
+      inFlightCounter(inFlightToWait),
+      externalPinCounter(externalPinsToHold),
+      effect(effectToPin),
+      track(trackToPin),
+      ownsExclusive(ownsExclusiveToHold)
+{
+}
+
+MixEngine::PluginPinGuard::~PluginPinGuard()
+{
+    if (exclusiveFlag != nullptr && ownsExclusive)
+        exclusiveFlag->store(false, std::memory_order_release);
+    if (externalPinCounter != nullptr)
+        externalPinCounter->fetch_sub(1, std::memory_order_acq_rel);
+}
+
+MixEngine::MixEngine()
+{
+    activeSnapshot = std::make_shared<const GraphSnapshot>();
+}
+
 MixEngine::~MixEngine()
 {
     close();
+    drainRetireQueue();
+}
+
+juce::String MixEngine::makeUid(const juce::String& prefix)
+{
+    const auto id = nextObjectId.fetch_add(1, std::memory_order_relaxed);
+    return prefix + "-" + juce::String((juce::int64) id);
+}
+
+double MixEngine::preparationSampleRate() const
+{
+    const auto current = actualSampleRate.load(std::memory_order_acquire);
+    return current > 0.0 ? current : cfg.sampleRate;
+}
+
+int MixEngine::preparationBlockSize() const
+{
+    const auto current = actualBlockSize.load(std::memory_order_acquire);
+    return current > 0 ? current : cfg.blockSize;
+}
+
+void MixEngine::ensureTrackBuffers(Track& track, double rate, int blockSize)
+{
+    juce::ignoreUnused(rate);
+    const auto outputChannels = track.plugin != nullptr
+                              ? juce::jmax(2, track.plugin->getTotalNumOutputChannels())
+                              : 2;
+    track.buffer.setSize(outputChannels, juce::jmax(1, blockSize));
+    track.effectsScratch.setSize(2, juce::jmax(1, blockSize));
+    track.buffer.clear();
+    track.effectsScratch.clear();
+    track.midi.ensureSize(midiCapacityFor(track.events.size()));
+}
+
+void MixEngine::resolveTrackRouting(
+    Track& track,
+    const std::vector<std::shared_ptr<Bus>>& busList)
+{
+    track.targetBusIndex = -1;
+    if (track.busName.isNotEmpty() && track.busName != "master")
+    {
+        for (int i = 0; i < (int) busList.size(); ++i)
+        {
+            if (busList[(size_t) i] != nullptr && busList[(size_t) i]->name == track.busName)
+            {
+                track.targetBusIndex = i;
+                break;
+            }
+        }
+    }
+
+    for (auto& send : track.sends)
+    {
+        send.busIndex = -1;
+        if (send.busName.isEmpty() || send.busName == "master")
+            continue;
+        for (int i = 0; i < (int) busList.size(); ++i)
+        {
+            if (busList[(size_t) i] != nullptr && busList[(size_t) i]->name == send.busName)
+            {
+                send.busIndex = i;
+                break;
+            }
+        }
+    }
+}
+
+void MixEngine::resolveAllRoutingLocked()
+{
+    for (auto& track : controlTracks)
+    {
+        if (track == nullptr)
+            continue;
+        const juce::SpinLock::ScopedLockType lock(track->mixLock);
+        resolveTrackRouting(*track, controlBuses);
+    }
+}
+
+std::shared_ptr<const MixEngine::GraphSnapshot> MixEngine::buildControlSnapshotLocked() const
+{
+    auto snapshot = std::make_shared<GraphSnapshot>();
+    snapshot->tracks = controlTracks;
+    snapshot->buses = controlBuses;
+    snapshot->masterEffects = controlMasterEffects;
+    snapshot->revision = publishedRevision.load(std::memory_order_acquire) + 1;
+    return snapshot;
+}
+
+void MixEngine::publishSnapshot(std::shared_ptr<const GraphSnapshot> snapshot)
+{
+    if (snapshot == nullptr)
+        return;
+    const auto revision = snapshot->revision;
+    {
+        const juce::SpinLock::ScopedLockType lock(snapshotLock);
+        activeSnapshot.swap(snapshot);
+    }
+    publishedRevision.store(revision, std::memory_order_release);
+}
+
+void MixEngine::publishControlGraphLocked()
+{
+    publishSnapshot(buildControlSnapshotLocked());
+}
+
+std::shared_ptr<const MixEngine::GraphSnapshot> MixEngine::currentSnapshot() const
+{
+    const juce::SpinLock::ScopedLockType lock(snapshotLock);
+    return activeSnapshot;
+}
+
+bool MixEngine::cloneCurrentGraph(StagingGraph& staged) const
+{
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+    staged.tracks = controlTracks;
+    staged.buses = controlBuses;
+    staged.masterEffects = controlMasterEffects;
+    staged.baseRevision = publishedRevision.load(std::memory_order_acquire);
+    return true;
+}
+
+void MixEngine::enqueueRetiredLocked(RetiredGraphObjects&& retired)
+{
+    for (auto& track : retired.tracks)
+        if (track != nullptr)
+            retireQueueTracks.push_back(std::move(track));
+    for (auto& effect : retired.effects)
+        if (effect != nullptr)
+            retireQueueEffects.push_back(std::move(effect));
+    for (auto& bus : retired.buses)
+        if (bus != nullptr)
+            retireQueueBuses.push_back(std::move(bus));
+
+    retiredCount.store(retireQueueTracks.size()
+                         + retireQueueEffects.size()
+                         + retireQueueBuses.size(),
+                       std::memory_order_release);
+}
+
+void MixEngine::enqueueRetired(
+    const std::vector<std::shared_ptr<Track>>& retiredTracks,
+    const std::vector<std::shared_ptr<EffectSlot>>& retiredEffects,
+    const std::vector<std::shared_ptr<Bus>>& retiredBuses)
+{
+    RetiredGraphObjects retired;
+    retired.tracks = retiredTracks;
+    retired.effects = retiredEffects;
+    retired.buses = retiredBuses;
+    const juce::CriticalSection::ScopedLockType lock(retireLock);
+    enqueueRetiredLocked(std::move(retired));
+}
+
+bool MixEngine::isAudioThread() const
+{
+    return audioRenderDepth > 0;
+}
+
+bool MixEngine::waitForAudioFence()
+{
+    if (! deviceRunning())
+        return true;
+    if (isAudioThread())
+        return false;
+
+    if (audioCallbacksInFlight.load(std::memory_order_acquire) == 0)
+        return true;
+
+    const auto epochAtEntry = audioCallbackEpoch.load(std::memory_order_acquire);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        if (audioCallbacksInFlight.load(std::memory_order_acquire) == 0
+            || audioCallbackEpoch.load(std::memory_order_acquire) != epochAtEntry)
+            return true;
+        std::this_thread::yield();
+    }
+    return false;
+}
+
+std::shared_ptr<MixEngine::PluginPinGuard> MixEngine::pinPlugin(
+    const juce::String& target,
+    int trackIndex,
+    int fxIndex,
+    juce::String& error,
+    bool exclusive,
+    int timeoutMs)
+{
+    std::shared_ptr<void> owner;
+    juce::AudioPluginInstance* plugin = nullptr;
+    std::atomic<bool>* exclusiveFlag = nullptr;
+    std::atomic<int>* inFlight = nullptr;
+    std::atomic<int>* externalPins = nullptr;
+    EffectSlot* effect = nullptr;
+    Track* track = nullptr;
+
+    {
+        const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+        if (target == "track")
+        {
+            if (trackIndex < 0 || trackIndex >= (int) controlTracks.size())
+            {
+                error = "track index out of range";
+                return {};
+            }
+            auto& selected = controlTracks[(size_t) trackIndex];
+            if (selected == nullptr || selected->plugin == nullptr)
+            {
+                error = "track has no VST3 source";
+                return {};
+            }
+            owner = selected;
+            plugin = selected->plugin.get();
+            exclusiveFlag = &selected->sourceExclusive;
+            inFlight = &selected->sourceInFlight;
+            externalPins = &selected->externalPins;
+            track = selected.get();
+        }
+        else
+        {
+            auto slot = findControlEffectLocked(target, trackIndex, fxIndex);
+            if (slot == nullptr)
+            {
+                error = "effect slot not found";
+                return {};
+            }
+            owner = slot;
+            plugin = slot->plugin.get();
+            exclusiveFlag = &slot->exclusive;
+            inFlight = &slot->inFlight;
+            externalPins = &slot->externalPins;
+            effect = slot.get();
+        }
+        externalPins->fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    auto guard = std::shared_ptr<PluginPinGuard>(
+        new PluginPinGuard(std::move(owner),
+                           plugin,
+                           exclusiveFlag,
+                           inFlight,
+                           externalPins,
+                           effect,
+                           track,
+                           exclusive));
+
+    if (exclusive)
+    {
+        exclusiveFlag->store(true, std::memory_order_release);
+        const auto deadline = std::chrono::steady_clock::now()
+                            + std::chrono::milliseconds(juce::jmax(0, timeoutMs));
+        while (inFlight->load(std::memory_order_acquire) != 0)
+        {
+            if (std::chrono::steady_clock::now() >= deadline)
+            {
+                error = "timed out waiting for plugin in-flight audio callbacks";
+                guard.reset();
+                return {};
+            }
+            std::this_thread::yield();
+        }
+    }
+
+    return guard;
+}
+
+MixEngine::GraphTransaction::GraphTransaction(MixEngine& engineToUse)
+    : engine(engineToUse)
+{
+    engine.cloneCurrentGraph(staging);
+}
+
+bool MixEngine::GraphTransaction::cloneCurrentGraph(juce::String& error)
+{
+    if (! engine.cloneCurrentGraph(staging))
+    {
+        error = "could not clone current graph";
+        return false;
+    }
+    return true;
+}
+
+bool MixEngine::GraphTransaction::replaceTrackSource(
+    int trackIndex,
+    StagedTrackSource&& source,
+    juce::String& error)
+{
+    if (trackIndex < 0 || trackIndex >= (int) staging.tracks.size())
+    {
+        error = "track index out of range";
+        return false;
+    }
+    if (! engine.prepareTrackSource(source, error))
+        return false;
+    auto replacement = engine.cloneTrackForSourceReplacement(
+        staging.tracks[(size_t) trackIndex], std::move(source));
+    if (replacement == nullptr)
+    {
+        error = "could not stage replacement track source";
+        return false;
+    }
+    staging.tracks[(size_t) trackIndex] = std::move(replacement);
+    return true;
+}
+
+bool MixEngine::GraphTransaction::replaceTrackSource(
+    const juce::String& trackUid,
+    StagedTrackSource&& source,
+    juce::String& error)
+{
+    for (int i = 0; i < (int) staging.tracks.size(); ++i)
+    {
+        if (staging.tracks[(size_t) i] != nullptr
+            && staging.tracks[(size_t) i]->uid == trackUid)
+            return replaceTrackSource(i, std::move(source), error);
+    }
+    error = "track uid not found: " + trackUid;
+    return false;
+}
+
+bool MixEngine::GraphTransaction::insertTrack(
+    int atIndex,
+    StagedTrackSource&& source,
+    int& outIndex,
+    juce::String& error)
+{
+    if (! engine.prepareTrackSource(source, error))
+        return false;
+    auto track = engine.makeTrackFromStaged(std::move(source), {});
+    if (track == nullptr)
+    {
+        error = "could not stage inserted track";
+        return false;
+    }
+    const auto index = juce::jlimit(0, (int) staging.tracks.size(), atIndex);
+    staging.tracks.insert(staging.tracks.begin() + index, std::move(track));
+    outIndex = index;
+    return true;
+}
+
+bool MixEngine::GraphTransaction::removeTrack(int trackIndex, juce::String& error)
+{
+    if (trackIndex < 0 || trackIndex >= (int) staging.tracks.size())
+    {
+        error = "track index out of range";
+        return false;
+    }
+    staging.tracks.erase(staging.tracks.begin() + trackIndex);
+    return true;
+}
+
+bool MixEngine::GraphTransaction::removeTrack(
+    const juce::String& trackUid,
+    juce::String& error)
+{
+    for (int i = 0; i < (int) staging.tracks.size(); ++i)
+        if (staging.tracks[(size_t) i] != nullptr
+            && staging.tracks[(size_t) i]->uid == trackUid)
+            return removeTrack(i, error);
+    error = "track uid not found: " + trackUid;
+    return false;
+}
+
+bool MixEngine::GraphTransaction::moveTracks(
+    const std::vector<int>& newOrder,
+    juce::String& error)
+{
+    if (newOrder.size() != staging.tracks.size())
+    {
+        error = "track order must contain every track exactly once";
+        return false;
+    }
+    std::vector<bool> seen(newOrder.size(), false);
+    std::vector<std::shared_ptr<Track>> reordered;
+    reordered.reserve(newOrder.size());
+    for (const auto index : newOrder)
+    {
+        if (index < 0 || index >= (int) newOrder.size() || seen[(size_t) index])
+        {
+            error = "track order is not a permutation";
+            return false;
+        }
+        seen[(size_t) index] = true;
+        reordered.push_back(staging.tracks[(size_t) index]);
+    }
+    staging.tracks = std::move(reordered);
+    return true;
+}
+
+namespace
+{
+std::vector<std::shared_ptr<tsov::MixEngine::EffectSlot>>* effectsForStagingTarget(
+    tsov::MixEngine::StagingGraph& staging,
+    const juce::String& target,
+    int trackOrBusIndex)
+{
+    if (target == "effect" || target == "track_effect" || target == "track")
+    {
+        if (trackOrBusIndex < 0 || trackOrBusIndex >= (int) staging.tracks.size())
+            return nullptr;
+        return &staging.tracks[(size_t) trackOrBusIndex]->effects;
+    }
+    if (target == "bus_effect" || target == "bus")
+    {
+        if (trackOrBusIndex < 0 || trackOrBusIndex >= (int) staging.buses.size())
+            return nullptr;
+        return &staging.buses[(size_t) trackOrBusIndex]->effects;
+    }
+    if (target == "master_effect" || target == "master")
+        return &staging.masterEffects;
+    return nullptr;
+}
+} // namespace
+
+bool MixEngine::GraphTransaction::insertEffect(
+    const juce::String& target,
+    int trackOrBusIndex,
+    int atIndex,
+    std::shared_ptr<EffectSlot> slot,
+    juce::String& error)
+{
+    if (target == "effect" || target == "track_effect" || target == "track")
+    {
+        if (trackOrBusIndex < 0 || trackOrBusIndex >= (int) staging.tracks.size())
+        {
+            error = "track effect target not found";
+            return false;
+        }
+        staging.tracks[(size_t) trackOrBusIndex] = engine.cloneTrackForEffectEdit(
+            staging.tracks[(size_t) trackOrBusIndex]);
+    }
+    else if (target == "bus_effect" || target == "bus")
+    {
+        if (trackOrBusIndex < 0 || trackOrBusIndex >= (int) staging.buses.size())
+        {
+            error = "bus effect target not found";
+            return false;
+        }
+        staging.buses[(size_t) trackOrBusIndex] = engine.cloneBusForEffectEdit(
+            staging.buses[(size_t) trackOrBusIndex]);
+    }
+    auto* effects = effectsForStagingTarget(staging, target, trackOrBusIndex);
+    if (effects == nullptr)
+    {
+        error = "effect target not found";
+        return false;
+    }
+    if (! engine.prepareEffectSlot(slot, engine.preparationBlockSize(), error))
+        return false;
+    const auto index = juce::jlimit(0, (int) effects->size(), atIndex);
+    effects->insert(effects->begin() + index, std::move(slot));
+    return true;
+}
+
+bool MixEngine::GraphTransaction::replaceEffect(
+    const juce::String& target,
+    int trackOrBusIndex,
+    int fxIndex,
+    std::shared_ptr<EffectSlot> newSlot,
+    juce::String& error)
+{
+    if (target == "effect" || target == "track_effect" || target == "track")
+    {
+        if (trackOrBusIndex < 0 || trackOrBusIndex >= (int) staging.tracks.size())
+        {
+            error = "track effect target not found";
+            return false;
+        }
+        staging.tracks[(size_t) trackOrBusIndex] = engine.cloneTrackForEffectEdit(
+            staging.tracks[(size_t) trackOrBusIndex]);
+    }
+    else if (target == "bus_effect" || target == "bus")
+    {
+        if (trackOrBusIndex < 0 || trackOrBusIndex >= (int) staging.buses.size())
+        {
+            error = "bus effect target not found";
+            return false;
+        }
+        staging.buses[(size_t) trackOrBusIndex] = engine.cloneBusForEffectEdit(
+            staging.buses[(size_t) trackOrBusIndex]);
+    }
+    auto* effects = effectsForStagingTarget(staging, target, trackOrBusIndex);
+    if (effects == nullptr || fxIndex < 0 || fxIndex >= (int) effects->size())
+    {
+        error = "effect slot index out of range";
+        return false;
+    }
+    if (! engine.prepareEffectSlot(newSlot, engine.preparationBlockSize(), error))
+        return false;
+    const auto expectedGeneration = (*effects)[(size_t) fxIndex] != nullptr
+                                  ? (*effects)[(size_t) fxIndex]->instanceGeneration + 1
+                                  : 1;
+    newSlot->instanceGeneration = juce::jmax<uint64_t>(
+        expectedGeneration, newSlot->instanceGeneration);
+    (*effects)[(size_t) fxIndex] = std::move(newSlot);
+    return true;
+}
+
+bool MixEngine::GraphTransaction::removeEffect(
+    const juce::String& target,
+    int trackOrBusIndex,
+    int fxIndex,
+    juce::String& error)
+{
+    if (target == "effect" || target == "track_effect" || target == "track")
+    {
+        if (trackOrBusIndex < 0 || trackOrBusIndex >= (int) staging.tracks.size())
+        {
+            error = "track effect target not found";
+            return false;
+        }
+        staging.tracks[(size_t) trackOrBusIndex] = engine.cloneTrackForEffectEdit(
+            staging.tracks[(size_t) trackOrBusIndex]);
+    }
+    else if (target == "bus_effect" || target == "bus")
+    {
+        if (trackOrBusIndex < 0 || trackOrBusIndex >= (int) staging.buses.size())
+        {
+            error = "bus effect target not found";
+            return false;
+        }
+        staging.buses[(size_t) trackOrBusIndex] = engine.cloneBusForEffectEdit(
+            staging.buses[(size_t) trackOrBusIndex]);
+    }
+    auto* effects = effectsForStagingTarget(staging, target, trackOrBusIndex);
+    if (effects == nullptr || fxIndex < 0 || fxIndex >= (int) effects->size())
+    {
+        error = "effect slot index out of range";
+        return false;
+    }
+    effects->erase(effects->begin() + fxIndex);
+    return true;
+}
+
+bool MixEngine::GraphTransaction::reorderEffects(
+    const juce::String& target,
+    int trackOrBusIndex,
+    const std::vector<int>& order,
+    juce::String& error)
+{
+    if (target == "effect" || target == "track_effect" || target == "track")
+    {
+        if (trackOrBusIndex < 0 || trackOrBusIndex >= (int) staging.tracks.size())
+        {
+            error = "track effect target not found";
+            return false;
+        }
+        staging.tracks[(size_t) trackOrBusIndex] = engine.cloneTrackForEffectEdit(
+            staging.tracks[(size_t) trackOrBusIndex]);
+    }
+    else if (target == "bus_effect" || target == "bus")
+    {
+        if (trackOrBusIndex < 0 || trackOrBusIndex >= (int) staging.buses.size())
+        {
+            error = "bus effect target not found";
+            return false;
+        }
+        staging.buses[(size_t) trackOrBusIndex] = engine.cloneBusForEffectEdit(
+            staging.buses[(size_t) trackOrBusIndex]);
+    }
+    auto* effects = effectsForStagingTarget(staging, target, trackOrBusIndex);
+    if (effects == nullptr || order.size() != effects->size())
+    {
+        error = "effect order must contain every slot exactly once";
+        return false;
+    }
+    std::vector<bool> seen(order.size(), false);
+    std::vector<std::shared_ptr<EffectSlot>> reordered;
+    reordered.reserve(order.size());
+    for (const auto index : order)
+    {
+        if (index < 0 || index >= (int) order.size() || seen[(size_t) index])
+        {
+            error = "effect order is not a permutation";
+            return false;
+        }
+        seen[(size_t) index] = true;
+        reordered.push_back((*effects)[(size_t) index]);
+    }
+    *effects = std::move(reordered);
+    return true;
+}
+
+bool MixEngine::GraphTransaction::addBus(
+    const juce::String& name,
+    float gain,
+    float pan,
+    bool mute,
+    int& outIndex,
+    juce::String& error,
+    const juce::String& uid)
+{
+    const auto trimmed = name.trim();
+    if (trimmed.isEmpty() || trimmed == "master")
+    {
+        error = "bus name must be non-empty and not master";
+        return false;
+    }
+    for (const auto& bus : staging.buses)
+        if (bus != nullptr && bus->name == trimmed)
+        {
+            error = "bus already exists: " + trimmed;
+            return false;
+        }
+
+    auto bus = std::make_shared<Bus>();
+    bus->uid = uid.isEmpty() ? engine.makeUid("bus") : uid;
+    bus->name = trimmed;
+    bus->gain = juce::jlimit(0.0f, 2.0f, gain);
+    bus->pan = juce::jlimit(-1.0f, 1.0f, pan);
+    bus->mute = mute;
+    bus->buffer.setSize(2, juce::jmax(1, engine.preparationBlockSize()));
+    bus->effectsScratch.setSize(2, juce::jmax(1, engine.preparationBlockSize()));
+    staging.buses.push_back(bus);
+    outIndex = (int) staging.buses.size() - 1;
+    return true;
+}
+
+bool MixEngine::GraphTransaction::removeBus(int busIndex, juce::String& error)
+{
+    if (busIndex < 0 || busIndex >= (int) staging.buses.size())
+    {
+        error = "bus index out of range";
+        return false;
+    }
+    staging.buses.erase(staging.buses.begin() + busIndex);
+    return true;
+}
+
+bool MixEngine::GraphTransaction::removeBus(
+    const juce::String& busUid,
+    juce::String& error)
+{
+    for (int i = 0; i < (int) staging.buses.size(); ++i)
+        if (staging.buses[(size_t) i] != nullptr
+            && staging.buses[(size_t) i]->uid == busUid)
+            return removeBus(i, error);
+    error = "bus uid not found: " + busUid;
+    return false;
+}
+
+bool MixEngine::GraphTransaction::commit(
+    uint64_t& outRevision,
+    std::vector<std::shared_ptr<Track>>& retiredTracks,
+    std::vector<std::shared_ptr<EffectSlot>>& retiredEffects,
+    std::vector<std::shared_ptr<Bus>>& retiredBuses,
+    juce::String& error)
+{
+    if (! engine.commitGraphTransaction(std::move(staging),
+                                        outRevision,
+                                        retiredTracks,
+                                        retiredEffects,
+                                        retiredBuses))
+    {
+        error = "graph transaction commit rejected (stale or invalid staging graph)";
+        return false;
+    }
+    return true;
+}
+
+bool MixEngine::commitGraphTransaction(
+    StagingGraph&& staged,
+    uint64_t& outRevision,
+    std::vector<std::shared_ptr<Track>>& retiredTracks,
+    std::vector<std::shared_ptr<EffectSlot>>& retiredEffects,
+    std::vector<std::shared_ptr<Bus>>& retiredBuses)
+{
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+    if (staged.baseRevision != publishedRevision.load(std::memory_order_acquire))
+        return false;
+
+    for (int i = 0; i < (int) staged.tracks.size(); ++i)
+    {
+        if (staged.tracks[(size_t) i] == nullptr
+            || staged.tracks[(size_t) i]->uid.isEmpty())
+            return false;
+        for (int j = 0; j < i; ++j)
+            if (staged.tracks[(size_t) j]->uid == staged.tracks[(size_t) i]->uid)
+                return false;
+    }
+    for (int i = 0; i < (int) staged.buses.size(); ++i)
+    {
+        if (staged.buses[(size_t) i] == nullptr
+            || staged.buses[(size_t) i]->uid.isEmpty()
+            || staged.buses[(size_t) i]->name.isEmpty()
+            || staged.buses[(size_t) i]->name == "master")
+            return false;
+        for (int j = 0; j < i; ++j)
+            if (staged.buses[(size_t) j]->uid == staged.buses[(size_t) i]->uid
+                || staged.buses[(size_t) j]->name == staged.buses[(size_t) i]->name)
+                return false;
+    }
+
+    std::vector<std::shared_ptr<EffectSlot>> stagedEffects;
+    auto addEffects = [&stagedEffects](const std::vector<std::shared_ptr<EffectSlot>>& effects)
+    {
+        stagedEffects.insert(stagedEffects.end(), effects.begin(), effects.end());
+    };
+    for (const auto& track : staged.tracks)
+        addEffects(track->effects);
+    for (const auto& bus : staged.buses)
+        addEffects(bus->effects);
+    addEffects(staged.masterEffects);
+    for (int i = 0; i < (int) stagedEffects.size(); ++i)
+    {
+        if (stagedEffects[(size_t) i] == nullptr || stagedEffects[(size_t) i]->uid.isEmpty())
+            return false;
+        for (int j = 0; j < i; ++j)
+            if (stagedEffects[(size_t) j]->uid == stagedEffects[(size_t) i]->uid)
+                return false;
+    }
+
+    for (const auto& track : staged.tracks)
+    {
+        const juce::SpinLock::ScopedLockType mixLock(track->mixLock);
+        resolveTrackRouting(*track, staged.buses);
+    }
+
+    auto snapshot = std::make_shared<GraphSnapshot>();
+    snapshot->tracks = staged.tracks;
+    snapshot->buses = staged.buses;
+    snapshot->masterEffects = staged.masterEffects;
+    snapshot->revision = publishedRevision.load(std::memory_order_acquire) + 1;
+
+    const auto oldTracks = controlTracks;
+    const auto oldBuses = controlBuses;
+    const auto oldMasterEffects = controlMasterEffects;
+    std::vector<std::shared_ptr<EffectSlot>> oldEffects;
+    for (const auto& track : oldTracks)
+        oldEffects.insert(oldEffects.end(), track->effects.begin(), track->effects.end());
+    for (const auto& bus : oldBuses)
+        oldEffects.insert(oldEffects.end(), bus->effects.begin(), bus->effects.end());
+    oldEffects.insert(oldEffects.end(),
+                      oldMasterEffects.begin(),
+                      oldMasterEffects.end());
+
+    const auto containsTrack = [&staged](const std::shared_ptr<Track>& value)
+    {
+        return std::find(staged.tracks.begin(), staged.tracks.end(), value)
+            != staged.tracks.end();
+    };
+    const auto containsBus = [&staged](const std::shared_ptr<Bus>& value)
+    {
+        return std::find(staged.buses.begin(), staged.buses.end(), value)
+            != staged.buses.end();
+    };
+    const auto containsEffect = [&stagedEffects](const std::shared_ptr<EffectSlot>& value)
+    {
+        return std::find(stagedEffects.begin(), stagedEffects.end(), value)
+            != stagedEffects.end();
+    };
+
+    retiredTracks.clear();
+    retiredEffects.clear();
+    retiredBuses.clear();
+    for (const auto& track : oldTracks)
+        if (! containsTrack(track))
+            retiredTracks.push_back(track);
+    for (const auto& bus : oldBuses)
+        if (! containsBus(bus))
+            retiredBuses.push_back(bus);
+    for (const auto& effect : oldEffects)
+        if (! containsEffect(effect))
+            retiredEffects.push_back(effect);
+
+    controlTracks = staged.tracks;
+    controlBuses = staged.buses;
+    controlMasterEffects = staged.masterEffects;
+    publishSnapshot(snapshot);
+    outRevision = snapshot->revision;
+    preparedSampleRate = 0.0;
+    preparedBlockSize = 0;
+
+    {
+        const juce::CriticalSection::ScopedLockType retireLockGuard(retireLock);
+        RetiredGraphObjects queued;
+        queued.tracks = retiredTracks;
+        queued.effects = retiredEffects;
+        queued.buses = retiredBuses;
+        enqueueRetiredLocked(std::move(queued));
+    }
+    return true;
+}
+
+void MixEngine::retireObjects(
+    std::vector<std::shared_ptr<Track>> retiredTracks,
+    std::vector<std::shared_ptr<EffectSlot>> retiredEffects,
+    std::vector<std::shared_ptr<Bus>> retiredBuses)
+{
+    enqueueRetired(retiredTracks, retiredEffects, retiredBuses);
+    drainRetireQueue();
+}
+
+void MixEngine::releaseRetiredObject(const std::shared_ptr<Track>& track)
+{
+    if (track == nullptr || track->externalPins.load(std::memory_order_acquire) != 0)
+        return;
+    if (track->plugin != nullptr && track->plugin.use_count() == 1)
+        track->plugin->releaseResources();
+    track->plugin.reset();
+    track->audio.reset();
+    track->sf2.reset();
+    track->notes.clear();
+    track->events.clear();
+}
+
+void MixEngine::releaseRetiredObject(const std::shared_ptr<EffectSlot>& effect)
+{
+    if (effect == nullptr || effect->externalPins.load(std::memory_order_acquire) != 0)
+        return;
+    if (effect->plugin != nullptr)
+        effect->plugin->releaseResources();
+    if (effect->builtin != nullptr)
+        effect->builtin->reset();
+    effect->plugin.reset();
+    effect->builtin.reset();
+    effect->scratch.setSize(0, 0);
+}
+
+void MixEngine::releaseRetiredObject(const std::shared_ptr<Bus>& bus)
+{
+    if (bus == nullptr)
+        return;
+    bus->buffer.setSize(0, 0);
+    bus->effectsScratch.setSize(0, 0);
+}
+
+void MixEngine::drainRetireQueue()
+{
+    if (! waitForAudioFence())
+        return;
+
+    RetiredGraphObjects local;
+    {
+        const juce::CriticalSection::ScopedLockType lock(retireLock);
+        local.tracks.swap(retireQueueTracks);
+        local.effects.swap(retireQueueEffects);
+        local.buses.swap(retireQueueBuses);
+    }
+
+    auto uniqueTracks = std::unordered_set<const Track*>();
+    auto uniqueEffects = std::unordered_set<const EffectSlot*>();
+    auto uniqueBuses = std::unordered_set<const Bus*>();
+    RetiredGraphObjects hold;
+
+    for (auto& track : local.tracks)
+    {
+        if (track != nullptr && ! uniqueTracks.insert(track.get()).second)
+            continue;
+        if (track != nullptr
+            && track->externalPins.load(std::memory_order_acquire) != 0)
+        {
+            hold.tracks.push_back(track);
+            continue;
+        }
+        releaseRetiredObject(track);
+    }
+
+    for (auto& effect : local.effects)
+    {
+        if (effect != nullptr && ! uniqueEffects.insert(effect.get()).second)
+            continue;
+        if (effect != nullptr
+            && effect->externalPins.load(std::memory_order_acquire) != 0)
+        {
+            hold.effects.push_back(effect);
+            continue;
+        }
+        releaseRetiredObject(effect);
+    }
+
+    for (auto& bus : local.buses)
+    {
+        if (bus != nullptr && ! uniqueBuses.insert(bus.get()).second)
+            continue;
+        releaseRetiredObject(bus);
+    }
+
+    if (! hold.tracks.empty() || ! hold.effects.empty() || ! hold.buses.empty())
+    {
+        const juce::CriticalSection::ScopedLockType lock(retireLock);
+        enqueueRetiredLocked(std::move(hold));
+    }
+    else
+    {
+        retiredCount.store(0, std::memory_order_release);
+    }
 }
 
 bool MixEngine::open(const Config& config, juce::String& error)
@@ -279,36 +1287,25 @@ void MixEngine::close()
 
 void MixEngine::releaseTracks()
 {
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    for (auto& track : tracks)
+    std::vector<std::shared_ptr<Track>> oldTracks;
+    std::vector<std::shared_ptr<Bus>> oldBuses;
+    std::vector<std::shared_ptr<EffectSlot>> oldEffects;
     {
-        if (track->plugin != nullptr)
-            track->plugin->releaseResources();
-        for (auto& effect : track->effects)
-        {
-            if (effect->plugin != nullptr)
-                effect->plugin->releaseResources();
-            if (effect->builtin != nullptr)
-                effect->builtin->reset();
-        }
+        const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+        oldTracks.swap(controlTracks);
+        oldBuses.swap(controlBuses);
+        oldEffects.swap(controlMasterEffects);
+        for (const auto& track : oldTracks)
+            if (track != nullptr)
+                oldEffects.insert(oldEffects.end(), track->effects.begin(), track->effects.end());
+        for (const auto& bus : oldBuses)
+            if (bus != nullptr)
+                oldEffects.insert(oldEffects.end(), bus->effects.begin(), bus->effects.end());
+        preparedSampleRate = 0.0;
+        preparedBlockSize = 0;
+        publishControlGraphLocked();
     }
-    for (auto& bus : buses)
-    {
-        for (auto& effect : bus->effects)
-        {
-            if (effect->plugin != nullptr)
-                effect->plugin->releaseResources();
-            if (effect->builtin != nullptr)
-                effect->builtin->reset();
-        }
-    }
-    for (auto& effect : masterEffects)
-    {
-        if (effect->plugin != nullptr)
-            effect->plugin->releaseResources();
-        if (effect->builtin != nullptr)
-            effect->builtin->reset();
-    }
+    retireObjects(std::move(oldTracks), std::move(oldEffects), std::move(oldBuses));
 }
 
 int MixEngine::addTrack(std::unique_ptr<juce::AudioPluginInstance> instance,
@@ -321,29 +1318,29 @@ int MixEngine::addTrack(std::unique_ptr<juce::AudioPluginInstance> instance,
     if (instance == nullptr)
         return -1;
 
-    auto track = std::make_unique<Track>();
-    track->name = name.isEmpty() ? instance->getName() : name;
-    track->plugin = std::move(instance);
-    track->gain = gain;
-    track->pan = juce::jlimit(-1.0f, 1.0f, pan);
-    track->testPattern = testPattern;
-    track->noteOffset = noteOffset;
-    track->midi.ensureSize(midiCapacityFor(0));
-
-    const auto sampleRateNow = actualSampleRate.load();
-    const auto blockSizeNow = actualBlockSize.load();
-    if (sampleRateNow > 0.0 && blockSizeNow > 0)
+    StagedTrackSource staged;
+    staged.plugin = std::move(instance);
+    staged.name = name;
+    staged.gain = gain;
+    staged.pan = pan;
+    staged.noteOffset = noteOffset;
+    staged.testPattern = testPattern;
+    juce::String error;
+    if (! prepareTrackSource(staged, error))
     {
-        track->plugin->prepareToPlay(sampleRateNow, blockSizeNow);
-        track->buffer.setSize(juce::jmax(2, track->plugin->getTotalNumOutputChannels()), blockSizeNow);
-        if (track->testPattern)
-            buildTestPattern(*track, sampleRateNow);
+        std::cerr << "VST3 track preparation failed: " << error << std::endl;
+        return -1;
     }
 
     preparedSampleRate = 0.0;
     preparedBlockSize = 0;
-    tracks.push_back(std::move(track));
-    return (int) tracks.size() - 1;
+    auto track = makeTrackFromStaged(std::move(staged), name);
+    if (track == nullptr)
+        return -1;
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+    controlTracks.push_back(track);
+    publishControlGraphLocked();
+    return (int) controlTracks.size() - 1;
 }
 
 int MixEngine::addSf2Track(std::unique_ptr<SF2Synth> synth,
@@ -356,32 +1353,32 @@ int MixEngine::addSf2Track(std::unique_ptr<SF2Synth> synth,
     if (synth == nullptr)
         return -1;
 
-    auto track = std::make_unique<Track>();
-    track->name = name.isEmpty() ? juce::String("SF2") : name;
-    track->sf2 = std::move(synth);
-    track->gain = gain;
-    track->pan = juce::jlimit(-1.0f, 1.0f, pan);
-    track->testPattern = testPattern;
-    track->noteOffset = noteOffset;
-    track->buffer.setSize(2, 512);
-    track->midi.ensureSize(midiCapacityFor(0));
-
-    const auto sampleRateNow = actualSampleRate.load();
-    const auto blockSizeNow = actualBlockSize.load();
-    if (sampleRateNow > 0.0 && blockSizeNow > 0)
+    StagedTrackSource staged;
+    staged.sf2 = std::move(synth);
+    staged.name = name;
+    staged.gain = gain;
+    staged.pan = pan;
+    staged.noteOffset = noteOffset;
+    staged.testPattern = testPattern;
+    juce::String error;
+    if (! prepareTrackSource(staged, error))
     {
-        juce::String error;
-        if (! track->sf2->prepare(sampleRateNow, error))
-            std::cerr << "SF2 prepare failed: " << error << std::endl;
-        track->buffer.setSize(2, blockSizeNow);
-        if (track->testPattern)
-            buildTestPattern(*track, sampleRateNow);
+        // Preserve the legacy no-font selftest path: the real-time SF2 object
+        // remains resident and can be prepared later when a bank is available.
+        std::cerr << "SF2 track preparation deferred: " << error << std::endl;
+        staged.renderBuffer.setSize(2, juce::jmax(1, preparationBlockSize()));
+        staged.renderBuffer.clear();
     }
 
     preparedSampleRate = 0.0;
     preparedBlockSize = 0;
-    tracks.push_back(std::move(track));
-    return (int) tracks.size() - 1;
+    auto track = makeTrackFromStaged(std::move(staged), name);
+    if (track == nullptr)
+        return -1;
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+    controlTracks.push_back(track);
+    publishControlGraphLocked();
+    return (int) controlTracks.size() - 1;
 }
 
 int MixEngine::addAudioTrack(std::unique_ptr<juce::AudioBuffer<float>> audio,
@@ -392,85 +1389,147 @@ int MixEngine::addAudioTrack(std::unique_ptr<juce::AudioBuffer<float>> audio,
     if (audio == nullptr || audio->getNumSamples() <= 0)
         return -1;
 
-    auto track = std::make_unique<Track>();
-    track->name = name.isEmpty() ? juce::String("Audio") : name;
-    track->audio = std::move(audio);
-    track->gain = gain;
-    track->pan = juce::jlimit(-1.0f, 1.0f, pan);
-    track->buffer.setSize(2, 512);
-    track->midi.ensureSize(midiCapacityFor(0));
+    StagedTrackSource staged;
+    staged.audio = std::move(audio);
+    staged.name = name;
+    staged.gain = gain;
+    staged.pan = pan;
+    juce::String error;
+    if (! prepareTrackSource(staged, error))
+    {
+        std::cerr << "Audio track preparation failed: " << error << std::endl;
+        return -1;
+    }
+
     preparedSampleRate = 0.0;
     preparedBlockSize = 0;
-    tracks.push_back(std::move(track));
-    return (int) tracks.size() - 1;
+    auto track = makeTrackFromStaged(std::move(staged), name);
+    if (track == nullptr)
+        return -1;
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+    controlTracks.push_back(track);
+    publishControlGraphLocked();
+    return (int) controlTracks.size() - 1;
 }
 
 void MixEngine::clearTracks()
 {
-    releaseTracks();
+    std::vector<std::shared_ptr<Track>> oldTracks;
+    std::vector<std::shared_ptr<EffectSlot>> oldEffects;
     {
-        const juce::CriticalSection::ScopedLockType lock(effectsLock);
-        tracks.clear();
-        masterEffects.clear();
-        masterFxScratch.setSize(0, 0);
+        const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+        oldTracks = controlTracks;
+        oldEffects = controlMasterEffects;
+        for (const auto& track : controlTracks)
+            if (track != nullptr)
+                oldEffects.insert(oldEffects.end(), track->effects.begin(), track->effects.end());
+        controlTracks.clear();
+        controlMasterEffects.clear();
         preparedSampleRate = 0.0;
         preparedBlockSize = 0;
+        publishControlGraphLocked();
     }
+    retireObjects(std::move(oldTracks), std::move(oldEffects), {});
+}
+
+int MixEngine::trackCount() const
+{
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+    return (int) controlTracks.size();
 }
 
 MixTrackInfo MixEngine::trackInfo(int index) const
 {
     MixTrackInfo info;
-    if (index < 0 || index >= (int) tracks.size())
+    std::shared_ptr<Track> track;
+    {
+        const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+        if (index < 0 || index >= (int) controlTracks.size())
+            return info;
+        track = controlTracks[(size_t) index];
+    }
+    if (track == nullptr)
         return info;
 
-    const auto& track = *tracks[(size_t) index];
-    const juce::SpinLock::ScopedLockType lock(track.eventsLock);
-    info.name = track.name;
-    info.gain = track.gain;
-    info.pan = track.pan;
-    info.mute = track.mute;
-    info.noteCount = (int) track.notes.size();
+    const juce::SpinLock::ScopedLockType lock(track->eventsLock);
+    info.name = track->name;
+    info.gain = track->gain.load();
+    info.pan = track->pan.load();
+    info.mute = track->mute.load();
+    info.noteCount = (int) track->notes.size();
     return info;
 }
 
 float MixEngine::trackPeak(int index) const
 {
-    if (index < 0 || index >= (int) tracks.size())
+    std::shared_ptr<Track> track;
+    {
+        const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+        if (index < 0 || index >= (int) controlTracks.size())
+            return 0.0f;
+        track = controlTracks[(size_t) index];
+    }
+    if (track == nullptr)
         return 0.0f;
-    return tracks[(size_t) index]->peak.load();
+    return track->peak.load();
 }
 
 void MixEngine::setTrackGain(int index, float gain)
 {
-    if (index >= 0 && index < (int) tracks.size())
-        tracks[(size_t) index]->gain.store(juce::jlimit(0.0f, 2.0f, gain));
+    std::shared_ptr<Track> track;
+    {
+        const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+        if (index >= 0 && index < (int) controlTracks.size())
+            track = controlTracks[(size_t) index];
+    }
+    if (track != nullptr)
+        track->gain.store(juce::jlimit(0.0f, 2.0f, gain));
 }
 
 void MixEngine::setTrackPan(int index, float pan)
 {
-    if (index >= 0 && index < (int) tracks.size())
-        tracks[(size_t) index]->pan.store(juce::jlimit(-1.0f, 1.0f, pan));
+    std::shared_ptr<Track> track;
+    {
+        const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+        if (index >= 0 && index < (int) controlTracks.size())
+            track = controlTracks[(size_t) index];
+    }
+    if (track != nullptr)
+        track->pan.store(juce::jlimit(-1.0f, 1.0f, pan));
 }
 
 void MixEngine::setTrackMute(int index, bool mute)
 {
-    if (index >= 0 && index < (int) tracks.size())
-        tracks[(size_t) index]->mute.store(mute);
+    std::shared_ptr<Track> track;
+    {
+        const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+        if (index >= 0 && index < (int) controlTracks.size())
+            track = controlTracks[(size_t) index];
+    }
+    if (track != nullptr)
+        track->mute.store(mute);
 }
 
 void MixEngine::setNotes(int index,
                          std::vector<MixNote> notes,
                          std::vector<MixPerfEvent> perfEvents)
 {
-    if (index < 0 || index >= (int) tracks.size())
+    std::shared_ptr<Track> selected;
+    {
+        const juce::CriticalSection::ScopedLockType controlLock(controlMutationLock);
+        if (index < 0 || index >= (int) controlTracks.size())
+            return;
+        selected = controlTracks[(size_t) index];
+    }
+    if (selected == nullptr)
         return;
 
-    auto& track = *tracks[(size_t) index];
+    auto& track = *selected;
     const juce::SpinLock::ScopedLockType lock(track.eventsLock);
     track.notes = std::move(notes);
-    /* P86d：真实谱面到达后必须关掉 testPattern——否则设备重开（stop→release_device→play）
-       时 prepareTracks 会拿 32 个「每秒一声」的测试音把谱面覆盖掉，听感就是「一直在放测试音频」。 */
+    /* P86d: once a real score arrives, disable testPattern. Otherwise a
+       stop -> release_device -> play cycle can replace the score with 32
+       one-per-second test notes and sound like the test tone never stopped. */
     track.testPattern = false;
     track.events.clear();
     track.eventCursor = 0;
@@ -514,10 +1573,17 @@ void MixEngine::setNotes(int index,
 MixEngine::MixTrackMixInfo MixEngine::trackMixInfo(int index) const
 {
     MixTrackMixInfo info;
-    if (index < 0 || index >= (int) tracks.size())
+    std::shared_ptr<Track> selected;
+    {
+        const juce::CriticalSection::ScopedLockType controlLock(controlMutationLock);
+        if (index < 0 || index >= (int) controlTracks.size())
+            return info;
+        selected = controlTracks[(size_t) index];
+    }
+    if (selected == nullptr)
         return info;
 
-    const auto& track = *tracks[(size_t) index];
+    const auto& track = *selected;
     const juce::SpinLock::ScopedLockType mixGuard(track.mixLock);
     info.busName = track.busName;
     info.sends = track.sends;
@@ -527,100 +1593,66 @@ MixEngine::MixTrackMixInfo MixEngine::trackMixInfo(int index) const
     return info;
 }
 
-void MixEngine::resolveTrackRouting(Track& track)
-{
-    track.targetBusIndex = -1;
-    if (track.busName.isNotEmpty() && track.busName != "master")
-    {
-        for (int i = 0; i < (int) buses.size(); ++i)
-            if (buses[(size_t) i]->name == track.busName)
-            {
-                track.targetBusIndex = i;
-                break;
-            }
-    }
-
-    for (auto& send : track.sends)
-    {
-        send.busIndex = -1;
-        if (send.busName.isEmpty() || send.busName == "master")
-            continue;
-        for (int i = 0; i < (int) buses.size(); ++i)
-            if (buses[(size_t) i]->name == send.busName)
-            {
-                send.busIndex = i;
-                break;
-            }
-    }
-}
-
 int MixEngine::addBus(const juce::String& name, float gain, float pan, bool mute)
 {
     const auto trimmed = name.trim();
     if (trimmed.isEmpty() || trimmed == "master")
         return -1;
 
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    for (const auto& existing : buses)
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+    for (const auto& existing : controlBuses)
         if (existing->name == trimmed)
             return -1;
 
-    auto bus = std::make_unique<Bus>();
+    auto bus = std::make_shared<Bus>();
+    bus->uid = makeUid("bus");
     bus->name = trimmed;
     bus->gain = juce::jlimit(0.0f, 2.0f, gain);
     bus->pan = juce::jlimit(-1.0f, 1.0f, pan);
     bus->mute = mute;
-    const auto blockSizeNow = actualBlockSize.load();
-    if (blockSizeNow > 0)
-    {
-        bus->buffer.setSize(2, blockSizeNow);
-        bus->effectsScratch.setSize(2, blockSizeNow);
-    }
-    buses.push_back(std::move(bus));
-    const auto index = (int) buses.size() - 1;
-
-    for (auto& track : tracks)
-    {
-        const juce::SpinLock::ScopedLockType mixGuard(track->mixLock);
-        resolveTrackRouting(*track);
-    }
-    return index;
+    bus->buffer.setSize(2, juce::jmax(1, preparationBlockSize()));
+    bus->effectsScratch.setSize(2, juce::jmax(1, preparationBlockSize()));
+    controlBuses.push_back(bus);
+    resolveAllRoutingLocked();
+    publishControlGraphLocked();
+    return (int) controlBuses.size() - 1;
 }
 
 void MixEngine::clearBuses()
 {
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    for (auto& bus : buses)
+    std::vector<std::shared_ptr<Bus>> oldBuses;
+    std::vector<std::shared_ptr<EffectSlot>> oldEffects;
     {
-        for (auto& effect : bus->effects)
-        {
-            if (effect->plugin != nullptr)
-                effect->plugin->releaseResources();
-            if (effect->builtin != nullptr)
-                effect->builtin->reset();
-        }
+        const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+        oldBuses.swap(controlBuses);
+        for (const auto& bus : oldBuses)
+            if (bus != nullptr)
+                oldEffects.insert(oldEffects.end(), bus->effects.begin(), bus->effects.end());
+        resolveAllRoutingLocked();
+        publishControlGraphLocked();
     }
-    buses.clear();
-    for (auto& track : tracks)
-    {
-        const juce::SpinLock::ScopedLockType mixGuard(track->mixLock);
-        resolveTrackRouting(*track);
-    }
+    retireObjects({}, std::move(oldEffects), std::move(oldBuses));
+}
+
+int MixEngine::busCount() const
+{
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+    return (int) controlBuses.size();
 }
 
 juce::String MixEngine::busName(int busIndex) const
 {
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    if (busIndex < 0 || busIndex >= (int) buses.size())
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+    if (busIndex < 0 || busIndex >= (int) controlBuses.size())
         return {};
-    return buses[(size_t) busIndex]->name;
+    return controlBuses[(size_t) busIndex]->name;
 }
 
 int MixEngine::busIndexForName(const juce::String& name) const
 {
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    for (int i = 0; i < (int) buses.size(); ++i)
-        if (buses[(size_t) i]->name == name)
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+    for (int i = 0; i < (int) controlBuses.size(); ++i)
+        if (controlBuses[(size_t) i]->name == name)
             return i;
     return -1;
 }
@@ -628,15 +1660,20 @@ int MixEngine::busIndexForName(const juce::String& name) const
 MixEngine::MixBusInfo MixEngine::busInfo(int busIndex) const
 {
     MixBusInfo info;
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    if (busIndex < 0 || busIndex >= (int) buses.size())
+    std::shared_ptr<Bus> bus;
+    {
+        const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+        if (busIndex < 0 || busIndex >= (int) controlBuses.size())
+            return info;
+        bus = controlBuses[(size_t) busIndex];
+    }
+    if (bus == nullptr)
         return info;
-    const auto& bus = *buses[(size_t) busIndex];
-    const juce::SpinLock::ScopedLockType mixGuard(bus.mixLock);
-    info.name = bus.name;
-    info.gain = bus.gain.load();
-    info.pan = bus.pan.load();
-    info.mute = bus.mute.load();
+    const juce::SpinLock::ScopedLockType mixGuard(bus->mixLock);
+    info.name = bus->name;
+    info.gain = bus->gain.load();
+    info.pan = bus->pan.load();
+    info.mute = bus->mute.load();
     return info;
 }
 
@@ -654,18 +1691,19 @@ void MixEngine::setTrackRouting(int trackIndex,
                                 const juce::String& newBusName,
                                 std::vector<SendSlot> newSends)
 {
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    if (trackIndex < 0 || trackIndex >= (int) tracks.size())
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+    if (trackIndex < 0 || trackIndex >= (int) controlTracks.size())
         return;
 
     for (auto& send : newSends)
         send.amount = juce::jlimit(0.0f, 2.0f, send.amount);
 
-    auto& track = *tracks[(size_t) trackIndex];
+    auto& track = *controlTracks[(size_t) trackIndex];
     const juce::SpinLock::ScopedLockType mixGuard(track.mixLock);
     track.busName = newBusName.isEmpty() ? juce::String("master") : newBusName;
     track.sends = std::move(newSends);
-    resolveTrackRouting(track);
+    resolveTrackRouting(track, controlBuses);
+    publishControlGraphLocked();
 }
 
 void MixEngine::setTrackAutomation(int trackIndex,
@@ -673,14 +1711,16 @@ void MixEngine::setTrackAutomation(int trackIndex,
                                    float newFolderGain,
                                    std::vector<MixCurvePoint> folderAuto)
 {
-    if (trackIndex < 0 || trackIndex >= (int) tracks.size())
+    const juce::CriticalSection::ScopedLockType controlLock(controlMutationLock);
+    if (trackIndex < 0 || trackIndex >= (int) controlTracks.size())
         return;
 
-    auto& track = *tracks[(size_t) trackIndex];
+    auto& track = *controlTracks[(size_t) trackIndex];
     const juce::SpinLock::ScopedLockType mixGuard(track.mixLock);
     track.automation = std::move(autoData);
     track.folderGain = juce::jlimit(0.0f, 2.0f, newFolderGain);
     track.folderAutomation = std::move(folderAuto);
+    publishControlGraphLocked();
 }
 
 void MixEngine::setBusMix(const juce::String& name,
@@ -689,9 +1729,9 @@ void MixEngine::setBusMix(const juce::String& name,
                           bool mute,
                           const MixAutomation* autoData)
 {
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
     Bus* target = nullptr;
-    for (auto& bus : buses)
+    for (auto& bus : controlBuses)
         if (bus->name == name)
         {
             target = bus.get();
@@ -706,6 +1746,7 @@ void MixEngine::setBusMix(const juce::String& name,
     target->mute = mute;
     if (autoData != nullptr)
         target->automation = *autoData;
+    publishControlGraphLocked();
 }
 
 void MixEngine::setMasterMix(float gain, float pan, const MixAutomation* autoData)
@@ -726,24 +1767,32 @@ bool MixEngine::addTrackEffect(int trackIndex,
     if (plugin == nullptr)
         return false;
 
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    if (trackIndex < 0 || trackIndex >= (int) tracks.size())
-        return false;
-
-    const auto sampleRateNow = actualSampleRate.load();
-    const auto blockSizeNow = actualBlockSize.load();
-    if (sampleRateNow > 0.0 && blockSizeNow > 0)
-    {
-        plugin->prepareToPlay(sampleRateNow, blockSizeNow);
-        tracks[(size_t) trackIndex]->effectsScratch.setSize(2, blockSizeNow);
-    }
-
-    auto slot = std::make_unique<EffectSlot>();
+    const auto blockSizeNow = preparationBlockSize();
+    auto slot = std::make_shared<EffectSlot>();
     slot->name = name.isEmpty() ? plugin->getName() : name;
     slot->pluginPath = pluginPath;
     slot->plugin = std::move(plugin);
     slot->bypass = bypass;
-    tracks[(size_t) trackIndex]->effects.push_back(std::move(slot));
+    juce::ignoreUnused(blockSizeNow);
+
+    GraphTransaction transaction(*this);
+    juce::String error;
+    if (! transaction.insertEffect("track", trackIndex,
+                                   std::numeric_limits<int>::max(), slot, error))
+        return false;
+    uint64_t revision = 0;
+    std::vector<std::shared_ptr<Track>> retiredTracks;
+    std::vector<std::shared_ptr<EffectSlot>> retiredEffects;
+    std::vector<std::shared_ptr<Bus>> retiredBuses;
+    if (! transaction.commit(revision,
+                             retiredTracks,
+                             retiredEffects,
+                             retiredBuses,
+                             error))
+        return false;
+    retireObjects(std::move(retiredTracks),
+                  std::move(retiredEffects),
+                  std::move(retiredBuses));
     return true;
 }
 
@@ -755,21 +1804,19 @@ bool MixEngine::addMasterEffect(std::unique_ptr<juce::AudioPluginInstance> plugi
     if (plugin == nullptr)
         return false;
 
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    const auto sampleRateNow = actualSampleRate.load();
-    const auto blockSizeNow = actualBlockSize.load();
-    if (sampleRateNow > 0.0 && blockSizeNow > 0)
-    {
-        plugin->prepareToPlay(sampleRateNow, blockSizeNow);
-        masterFxScratch.setSize(2, blockSizeNow);
-    }
-
-    auto slot = std::make_unique<EffectSlot>();
+    const auto blockSizeNow = preparationBlockSize();
+    auto slot = std::make_shared<EffectSlot>();
     slot->name = name.isEmpty() ? plugin->getName() : name;
     slot->pluginPath = pluginPath;
     slot->plugin = std::move(plugin);
     slot->bypass = bypass;
-    masterEffects.push_back(std::move(slot));
+    juce::String error;
+    if (! prepareEffectSlot(slot, blockSizeNow, error))
+        return false;
+
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+    controlMasterEffects.push_back(slot);
+    publishControlGraphLocked();
     return true;
 }
 
@@ -781,24 +1828,32 @@ bool MixEngine::addTrackBuiltinEffect(int trackIndex,
     if (builtin == nullptr)
         return false;
 
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    if (trackIndex < 0 || trackIndex >= (int) tracks.size())
-        return false;
-
-    const auto sampleRateNow = actualSampleRate.load();
-    const auto blockSizeNow = actualBlockSize.load();
-    if (sampleRateNow > 0.0 && blockSizeNow > 0)
-    {
-        builtin->prepare(sampleRateNow, blockSizeNow);
-        tracks[(size_t) trackIndex]->effectsScratch.setSize(2, blockSizeNow);
-    }
-
-    auto slot = std::make_unique<EffectSlot>();
+    const auto blockSizeNow = preparationBlockSize();
+    auto slot = std::make_shared<EffectSlot>();
     slot->name = name.isEmpty() ? builtin->getKind() : name;
     slot->pluginPath = builtin->getKind();
     slot->builtin = std::move(builtin);
     slot->bypass = bypass;
-    tracks[(size_t) trackIndex]->effects.push_back(std::move(slot));
+    juce::ignoreUnused(blockSizeNow);
+
+    GraphTransaction transaction(*this);
+    juce::String error;
+    if (! transaction.insertEffect("track", trackIndex,
+                                   std::numeric_limits<int>::max(), slot, error))
+        return false;
+    uint64_t revision = 0;
+    std::vector<std::shared_ptr<Track>> retiredTracks;
+    std::vector<std::shared_ptr<EffectSlot>> retiredEffects;
+    std::vector<std::shared_ptr<Bus>> retiredBuses;
+    if (! transaction.commit(revision,
+                             retiredTracks,
+                             retiredEffects,
+                             retiredBuses,
+                             error))
+        return false;
+    retireObjects(std::move(retiredTracks),
+                  std::move(retiredEffects),
+                  std::move(retiredBuses));
     return true;
 }
 
@@ -809,21 +1864,19 @@ bool MixEngine::addMasterBuiltinEffect(std::unique_ptr<BuiltinEffect> builtin,
     if (builtin == nullptr)
         return false;
 
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    const auto sampleRateNow = actualSampleRate.load();
-    const auto blockSizeNow = actualBlockSize.load();
-    if (sampleRateNow > 0.0 && blockSizeNow > 0)
-    {
-        builtin->prepare(sampleRateNow, blockSizeNow);
-        masterFxScratch.setSize(2, blockSizeNow);
-    }
-
-    auto slot = std::make_unique<EffectSlot>();
+    const auto blockSizeNow = preparationBlockSize();
+    auto slot = std::make_shared<EffectSlot>();
     slot->name = name.isEmpty() ? builtin->getKind() : name;
     slot->pluginPath = builtin->getKind();
     slot->builtin = std::move(builtin);
     slot->bypass = bypass;
-    masterEffects.push_back(std::move(slot));
+    juce::String error;
+    if (! prepareEffectSlot(slot, blockSizeNow, error))
+        return false;
+
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+    controlMasterEffects.push_back(slot);
+    publishControlGraphLocked();
     return true;
 }
 
@@ -836,24 +1889,32 @@ bool MixEngine::addBusEffect(int busIndex,
     if (plugin == nullptr)
         return false;
 
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    if (busIndex < 0 || busIndex >= (int) buses.size())
-        return false;
-
-    const auto sampleRateNow = actualSampleRate.load();
-    const auto blockSizeNow = actualBlockSize.load();
-    if (sampleRateNow > 0.0 && blockSizeNow > 0)
-    {
-        plugin->prepareToPlay(sampleRateNow, blockSizeNow);
-        buses[(size_t) busIndex]->effectsScratch.setSize(2, blockSizeNow);
-    }
-
-    auto slot = std::make_unique<EffectSlot>();
+    const auto blockSizeNow = preparationBlockSize();
+    auto slot = std::make_shared<EffectSlot>();
     slot->name = name.isEmpty() ? plugin->getName() : name;
     slot->pluginPath = pluginPath;
     slot->plugin = std::move(plugin);
     slot->bypass = bypass;
-    buses[(size_t) busIndex]->effects.push_back(std::move(slot));
+    juce::ignoreUnused(blockSizeNow);
+
+    GraphTransaction transaction(*this);
+    juce::String error;
+    if (! transaction.insertEffect("bus", busIndex,
+                                   std::numeric_limits<int>::max(), slot, error))
+        return false;
+    uint64_t revision = 0;
+    std::vector<std::shared_ptr<Track>> retiredTracks;
+    std::vector<std::shared_ptr<EffectSlot>> retiredEffects;
+    std::vector<std::shared_ptr<Bus>> retiredBuses;
+    if (! transaction.commit(revision,
+                             retiredTracks,
+                             retiredEffects,
+                             retiredBuses,
+                             error))
+        return false;
+    retireObjects(std::move(retiredTracks),
+                  std::move(retiredEffects),
+                  std::move(retiredBuses));
     return true;
 }
 
@@ -874,24 +1935,32 @@ bool MixEngine::addBusBuiltinEffect(int busIndex,
     if (builtin == nullptr)
         return false;
 
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    if (busIndex < 0 || busIndex >= (int) buses.size())
-        return false;
-
-    const auto sampleRateNow = actualSampleRate.load();
-    const auto blockSizeNow = actualBlockSize.load();
-    if (sampleRateNow > 0.0 && blockSizeNow > 0)
-    {
-        builtin->prepare(sampleRateNow, blockSizeNow);
-        buses[(size_t) busIndex]->effectsScratch.setSize(2, blockSizeNow);
-    }
-
-    auto slot = std::make_unique<EffectSlot>();
+    const auto blockSizeNow = preparationBlockSize();
+    auto slot = std::make_shared<EffectSlot>();
     slot->name = name.isEmpty() ? builtin->getKind() : name;
     slot->pluginPath = builtin->getKind();
     slot->builtin = std::move(builtin);
     slot->bypass = bypass;
-    buses[(size_t) busIndex]->effects.push_back(std::move(slot));
+    juce::ignoreUnused(blockSizeNow);
+
+    GraphTransaction transaction(*this);
+    juce::String error;
+    if (! transaction.insertEffect("bus", busIndex,
+                                   std::numeric_limits<int>::max(), slot, error))
+        return false;
+    uint64_t revision = 0;
+    std::vector<std::shared_ptr<Track>> retiredTracks;
+    std::vector<std::shared_ptr<EffectSlot>> retiredEffects;
+    std::vector<std::shared_ptr<Bus>> retiredBuses;
+    if (! transaction.commit(revision,
+                             retiredTracks,
+                             retiredEffects,
+                             retiredBuses,
+                             error))
+        return false;
+    retireObjects(std::move(retiredTracks),
+                  std::move(retiredEffects),
+                  std::move(retiredBuses));
     return true;
 }
 
@@ -909,36 +1978,14 @@ bool MixEngine::setBuiltinEffectParams(const juce::String& target,
                                        const juce::var& params,
                                        juce::String& error)
 {
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    EffectSlot* effect = nullptr;
-
-    if (target == "effect")
+    auto pinned = pinPlugin(target, trackIndex, fxIndex, error, true);
+    if (pinned == nullptr || pinned->getEffectSlot() == nullptr
+        || pinned->getEffectSlot()->builtin == nullptr)
     {
-        if (trackIndex < 0 || trackIndex >= (int) tracks.size())
-            return false;
-        auto& effects = tracks[(size_t) trackIndex]->effects;
-        if (fxIndex < 0 || fxIndex >= (int) effects.size())
-            return false;
-        effect = effects[(size_t) fxIndex].get();
-    }
-    else if (target == "master_effect")
-    {
-        if (fxIndex < 0 || fxIndex >= (int) masterEffects.size())
-            return false;
-        effect = masterEffects[(size_t) fxIndex].get();
-    }
-    else if (target == "bus_effect")
-    {
-        if (trackIndex < 0 || trackIndex >= (int) buses.size())
-            return false;
-        auto& effects = buses[(size_t) trackIndex]->effects;
-        if (fxIndex < 0 || fxIndex >= (int) effects.size())
-            return false;
-        effect = effects[(size_t) fxIndex].get();
-    }
-
-    if (effect == nullptr || effect->builtin == nullptr)
+        if (error.isEmpty())
+            error = "builtin effect slot not found";
         return false;
+    }
 
     if (! params.isVoid() && params.getDynamicObject() == nullptr)
     {
@@ -946,7 +1993,7 @@ bool MixEngine::setBuiltinEffectParams(const juce::String& target,
         return false;
     }
 
-    effect->builtin->setParams(params);
+    pinned->getEffectSlot()->builtin->setParams(params);
     return true;
 }
 
@@ -955,38 +2002,15 @@ bool MixEngine::setEffectBypass(const juce::String& target,
                                 int fxIndex,
                                 bool bypass)
 {
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    if (target == "effect")
+    std::shared_ptr<EffectSlot> effect;
     {
-        if (trackIndex < 0 || trackIndex >= (int) tracks.size())
-            return false;
-        auto& effects = tracks[(size_t) trackIndex]->effects;
-        if (fxIndex < 0 || fxIndex >= (int) effects.size())
-            return false;
-        effects[(size_t) fxIndex]->bypass = bypass;
-        return true;
+        const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+        effect = findControlEffectLocked(target, trackIndex, fxIndex);
     }
-
-    if (target == "master_effect")
-    {
-        if (fxIndex < 0 || fxIndex >= (int) masterEffects.size())
-            return false;
-        masterEffects[(size_t) fxIndex]->bypass = bypass;
-        return true;
-    }
-
-    if (target == "bus_effect")
-    {
-        if (trackIndex < 0 || trackIndex >= (int) buses.size())
-            return false;
-        auto& effects = buses[(size_t) trackIndex]->effects;
-        if (fxIndex < 0 || fxIndex >= (int) effects.size())
-            return false;
-        effects[(size_t) fxIndex]->bypass = bypass;
-        return true;
-    }
-
-    return false;
+    if (effect == nullptr)
+        return false;
+    effect->bypass.store(bypass, std::memory_order_release);
+    return true;
 }
 
 juce::AudioPluginInstance* MixEngine::findPlugin(const juce::String& target,
@@ -995,13 +2019,15 @@ juce::AudioPluginInstance* MixEngine::findPlugin(const juce::String& target,
                                                  juce::String* outName,
                                                  juce::String* outPath) const
 {
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
+    const auto snapshot = currentSnapshot();
+    if (snapshot == nullptr)
+        return nullptr;
 
     if (target == "track")
     {
-        if (trackIndex < 0 || trackIndex >= (int) tracks.size())
+        if (trackIndex < 0 || trackIndex >= (int) snapshot->tracks.size())
             return nullptr;
-        auto& track = *tracks[(size_t) trackIndex];
+        auto& track = *snapshot->tracks[(size_t) trackIndex];
         if (outName != nullptr)
             *outName = track.name;
         if (outPath != nullptr && track.plugin != nullptr)
@@ -1011,12 +2037,12 @@ juce::AudioPluginInstance* MixEngine::findPlugin(const juce::String& target,
 
     if (target == "effect")
     {
-        if (trackIndex < 0 || trackIndex >= (int) tracks.size())
+        if (trackIndex < 0 || trackIndex >= (int) snapshot->tracks.size())
             return nullptr;
-        auto& effects = tracks[(size_t) trackIndex]->effects;
+        const auto& effects = snapshot->tracks[(size_t) trackIndex]->effects;
         if (fxIndex < 0 || fxIndex >= (int) effects.size())
             return nullptr;
-        auto& effect = *effects[(size_t) fxIndex];
+        const auto& effect = *effects[(size_t) fxIndex];
         if (outName != nullptr)
             *outName = effect.name;
         if (outPath != nullptr)
@@ -1026,9 +2052,9 @@ juce::AudioPluginInstance* MixEngine::findPlugin(const juce::String& target,
 
     if (target == "master_effect")
     {
-        if (fxIndex < 0 || fxIndex >= (int) masterEffects.size())
+        if (fxIndex < 0 || fxIndex >= (int) snapshot->masterEffects.size())
             return nullptr;
-        auto& effect = *masterEffects[(size_t) fxIndex];
+        const auto& effect = *snapshot->masterEffects[(size_t) fxIndex];
         if (outName != nullptr)
             *outName = effect.name;
         if (outPath != nullptr)
@@ -1038,12 +2064,12 @@ juce::AudioPluginInstance* MixEngine::findPlugin(const juce::String& target,
 
     if (target == "bus_effect")
     {
-        if (trackIndex < 0 || trackIndex >= (int) buses.size())
+        if (trackIndex < 0 || trackIndex >= (int) snapshot->buses.size())
             return nullptr;
-        auto& effects = buses[(size_t) trackIndex]->effects;
+        const auto& effects = snapshot->buses[(size_t) trackIndex]->effects;
         if (fxIndex < 0 || fxIndex >= (int) effects.size())
             return nullptr;
-        auto& effect = *effects[(size_t) fxIndex];
+        const auto& effect = *effects[(size_t) fxIndex];
         if (outName != nullptr)
             *outName = effect.name;
         if (outPath != nullptr)
@@ -1052,6 +2078,314 @@ juce::AudioPluginInstance* MixEngine::findPlugin(const juce::String& target,
     }
 
     return nullptr;
+}
+
+std::vector<std::shared_ptr<MixEngine::EffectSlot>>*
+MixEngine::effectListForTargetLocked(const juce::String& target, int trackIndex)
+{
+    if (target == "effect" || target == "track_effect" || target == "track")
+    {
+        if (trackIndex < 0 || trackIndex >= (int) controlTracks.size())
+            return nullptr;
+        return &controlTracks[(size_t) trackIndex]->effects;
+    }
+    if (target == "bus_effect" || target == "bus")
+    {
+        if (trackIndex < 0 || trackIndex >= (int) controlBuses.size())
+            return nullptr;
+        return &controlBuses[(size_t) trackIndex]->effects;
+    }
+    if (target == "master_effect" || target == "master")
+        return &controlMasterEffects;
+    return nullptr;
+}
+
+const std::vector<std::shared_ptr<MixEngine::EffectSlot>>*
+MixEngine::effectListForTarget(const GraphSnapshot& snapshot,
+                               const juce::String& target,
+                               int trackIndex) const
+{
+    if (target == "effect" || target == "track_effect" || target == "track")
+    {
+        if (trackIndex < 0 || trackIndex >= (int) snapshot.tracks.size())
+            return nullptr;
+        return &snapshot.tracks[(size_t) trackIndex]->effects;
+    }
+    if (target == "bus_effect" || target == "bus")
+    {
+        if (trackIndex < 0 || trackIndex >= (int) snapshot.buses.size())
+            return nullptr;
+        return &snapshot.buses[(size_t) trackIndex]->effects;
+    }
+    if (target == "master_effect" || target == "master")
+        return &snapshot.masterEffects;
+    return nullptr;
+}
+
+std::shared_ptr<MixEngine::EffectSlot> MixEngine::findControlEffectLocked(
+    const juce::String& target,
+    int trackIndex,
+    int fxIndex)
+{
+    auto* effects = effectListForTargetLocked(target, trackIndex);
+    if (effects == nullptr || fxIndex < 0 || fxIndex >= (int) effects->size())
+        return {};
+    return (*effects)[(size_t) fxIndex];
+}
+
+bool MixEngine::prepareTrackSource(StagedTrackSource& staged, juce::String& error)
+{
+    const auto sourceCount = (staged.plugin != nullptr ? 1 : 0)
+                           + (staged.sf2 != nullptr ? 1 : 0)
+                           + (staged.audio != nullptr ? 1 : 0);
+    if (sourceCount != 1)
+    {
+        error = "staged track must contain exactly one source";
+        return false;
+    }
+    if (staged.audio != nullptr && staged.audio->getNumSamples() <= 0)
+    {
+        error = "staged audio source is empty";
+        return false;
+    }
+
+    const auto rate = preparationSampleRate();
+    const auto blockSize = preparationBlockSize();
+    if (rate <= 0.0 || blockSize <= 0)
+    {
+        error = "engine has no valid sample rate or block size";
+        return false;
+    }
+
+    if (staged.uid.isEmpty())
+        staged.uid = makeUid("track");
+    staged.generation = juce::jmax<uint64_t>(1, staged.generation);
+
+    if (staged.plugin != nullptr)
+    {
+        if (staged.name.isEmpty())
+            staged.name = staged.plugin->getName();
+        staged.plugin->prepareToPlay(rate, blockSize);
+        const auto channels = juce::jmax(2, staged.plugin->getTotalNumOutputChannels());
+        staged.renderBuffer.setSize(channels, blockSize);
+
+        juce::MidiBuffer silentMidi;
+        for (int warmup = 0; warmup < 2; ++warmup)
+        {
+            staged.renderBuffer.clear();
+            staged.plugin->processBlock(staged.renderBuffer, silentMidi);
+        }
+        staged.renderBuffer.clear();
+    }
+    else if (staged.sf2 != nullptr)
+    {
+        if (staged.name.isEmpty())
+            staged.name = "SF2";
+        if (! staged.sf2->prepare(rate, error))
+            return false;
+        staged.renderBuffer.setSize(2, blockSize);
+        staged.renderBuffer.clear();
+    }
+    else
+    {
+        if (staged.name.isEmpty())
+            staged.name = "Audio";
+        staged.renderBuffer.setSize(2, blockSize);
+        staged.renderBuffer.clear();
+    }
+    return true;
+}
+
+bool MixEngine::prepareEffectSlot(std::shared_ptr<EffectSlot>& slot,
+                                  int scratchBlockSize,
+                                  juce::String& error)
+{
+    if (slot == nullptr || (slot->plugin == nullptr && slot->builtin == nullptr))
+    {
+        error = "effect slot has no plugin or builtin";
+        return false;
+    }
+    if (scratchBlockSize <= 0)
+    {
+        error = "effect scratch block size must be positive";
+        return false;
+    }
+
+    const auto rate = preparationSampleRate();
+    if (rate <= 0.0)
+    {
+        error = "engine has no valid sample rate";
+        return false;
+    }
+    if (slot->uid.isEmpty())
+        slot->uid = makeUid("slot");
+    slot->instanceGeneration = juce::jmax<uint64_t>(1, slot->instanceGeneration);
+    slot->scratch.setSize(2, scratchBlockSize);
+
+    if (slot->plugin != nullptr)
+    {
+        if (slot->name.isEmpty())
+            slot->name = slot->plugin->getName();
+        slot->plugin->prepareToPlay(rate, scratchBlockSize);
+        slot->emptyMidi.clear();
+        for (int warmup = 0; warmup < 2; ++warmup)
+        {
+            slot->scratch.clear();
+            slot->plugin->processBlock(slot->scratch, slot->emptyMidi);
+        }
+    }
+    else
+    {
+        if (slot->name.isEmpty())
+            slot->name = slot->builtin->getKind();
+        slot->builtin->prepare(rate, scratchBlockSize);
+        slot->scratch.clear();
+        slot->builtin->process(slot->scratch);
+    }
+    slot->scratch.clear();
+    return true;
+}
+
+std::shared_ptr<MixEngine::Track> MixEngine::makeTrackFromStaged(
+    StagedTrackSource&& source,
+    const juce::String& fallbackName)
+{
+    auto track = std::make_shared<Track>();
+    track->uid = source.uid.isEmpty() ? makeUid("track") : source.uid;
+    track->name = source.name.isNotEmpty()
+                ? source.name
+                : (fallbackName.isNotEmpty() ? fallbackName : juce::String("Track"));
+    track->sourceGeneration = juce::jmax<uint64_t>(1, source.generation);
+    track->plugin = std::move(source.plugin);
+    track->sf2 = std::move(source.sf2);
+    track->audio = std::move(source.audio);
+    track->gain = juce::jlimit(0.0f, 2.0f, source.gain);
+    track->pan = juce::jlimit(-1.0f, 1.0f, source.pan);
+    track->testPattern = source.testPattern;
+    track->noteOffset = source.noteOffset;
+    track->pendingAllNotesOff.store(true, std::memory_order_release);
+
+    if (source.renderBuffer.getNumSamples() > 0)
+        track->buffer = std::move(source.renderBuffer);
+    ensureTrackBuffers(*track, preparationSampleRate(), preparationBlockSize());
+    if (track->testPattern.load(std::memory_order_acquire))
+        buildTestPattern(*track, preparationSampleRate());
+    return track;
+}
+
+std::shared_ptr<MixEngine::Track> MixEngine::cloneTrackForSourceReplacement(
+    const std::shared_ptr<Track>& oldTrack,
+    StagedTrackSource&& source)
+{
+    if (oldTrack == nullptr)
+        return {};
+
+    const auto requestedGeneration = juce::jmax<uint64_t>(
+        source.generation, oldTrack->sourceGeneration + 1);
+    const auto requestedName = source.name.isNotEmpty() ? source.name : oldTrack->name;
+    source.generation = requestedGeneration;
+    source.name = requestedName;
+    auto replacement = makeTrackFromStaged(std::move(source), oldTrack->name);
+    replacement->uid = oldTrack->uid;
+    replacement->sourceGeneration = requestedGeneration;
+
+    {
+        const juce::SpinLock::ScopedLockType eventLock(oldTrack->eventsLock);
+        replacement->notes = oldTrack->notes;
+        replacement->events = oldTrack->events;
+        replacement->eventCursor = oldTrack->eventCursor;
+    }
+    {
+        const juce::SpinLock::ScopedLockType mixLock(oldTrack->mixLock);
+        replacement->effects = oldTrack->effects;
+        replacement->busName = oldTrack->busName;
+        replacement->targetBusIndex = oldTrack->targetBusIndex;
+        replacement->sends = oldTrack->sends;
+        replacement->automation = oldTrack->automation;
+        replacement->folderGain = oldTrack->folderGain;
+        replacement->folderAutomation = oldTrack->folderAutomation;
+    }
+    replacement->gain.store(oldTrack->gain.load(std::memory_order_acquire),
+                            std::memory_order_release);
+    replacement->pan.store(oldTrack->pan.load(std::memory_order_acquire),
+                           std::memory_order_release);
+    replacement->mute.store(oldTrack->mute.load(std::memory_order_acquire),
+                            std::memory_order_release);
+    replacement->pendingAllNotesOff.store(true, std::memory_order_release);
+    return replacement;
+}
+
+std::shared_ptr<MixEngine::Track> MixEngine::cloneTrackForEffectEdit(
+    const std::shared_ptr<Track>& oldTrack)
+{
+    if (oldTrack == nullptr)
+        return {};
+
+    auto replacement = std::make_shared<Track>();
+    replacement->uid = oldTrack->uid;
+    replacement->name = oldTrack->name;
+    replacement->sourceGeneration = oldTrack->sourceGeneration;
+    replacement->plugin = oldTrack->plugin;
+    replacement->sf2 = oldTrack->sf2;
+    replacement->audio = oldTrack->audio;
+    replacement->gain.store(oldTrack->gain.load(std::memory_order_acquire),
+                            std::memory_order_release);
+    replacement->pan.store(oldTrack->pan.load(std::memory_order_acquire),
+                           std::memory_order_release);
+    replacement->mute.store(oldTrack->mute.load(std::memory_order_acquire),
+                            std::memory_order_release);
+    replacement->testPattern.store(oldTrack->testPattern.load(std::memory_order_acquire),
+                                   std::memory_order_release);
+    replacement->noteOffset = oldTrack->noteOffset;
+    replacement->pendingAllNotesOff.store(true, std::memory_order_release);
+
+    {
+        const juce::SpinLock::ScopedLockType eventLock(oldTrack->eventsLock);
+        replacement->notes = oldTrack->notes;
+        replacement->events = oldTrack->events;
+        replacement->eventCursor = oldTrack->eventCursor;
+    }
+    {
+        const juce::SpinLock::ScopedLockType mixLock(oldTrack->mixLock);
+        replacement->effects = oldTrack->effects;
+        replacement->busName = oldTrack->busName;
+        replacement->targetBusIndex = oldTrack->targetBusIndex;
+        replacement->sends = oldTrack->sends;
+        replacement->automation = oldTrack->automation;
+        replacement->folderGain = oldTrack->folderGain;
+        replacement->folderAutomation = oldTrack->folderAutomation;
+    }
+    ensureTrackBuffers(*replacement,
+                       preparationSampleRate(),
+                       preparationBlockSize());
+    return replacement;
+}
+
+std::shared_ptr<MixEngine::Bus> MixEngine::cloneBusForEffectEdit(
+    const std::shared_ptr<Bus>& oldBus)
+{
+    if (oldBus == nullptr)
+        return {};
+
+    auto replacement = std::make_shared<Bus>();
+    replacement->uid = oldBus->uid;
+    replacement->name = oldBus->name;
+    replacement->gain.store(oldBus->gain.load(std::memory_order_acquire),
+                            std::memory_order_release);
+    replacement->pan.store(oldBus->pan.load(std::memory_order_acquire),
+                           std::memory_order_release);
+    replacement->mute.store(oldBus->mute.load(std::memory_order_acquire),
+                            std::memory_order_release);
+    {
+        const juce::SpinLock::ScopedLockType mixLock(oldBus->mixLock);
+        replacement->effects = oldBus->effects;
+        replacement->automation = oldBus->automation;
+    }
+    replacement->buffer.setSize(2, juce::jmax(1, preparationBlockSize()));
+    replacement->effectsScratch.setSize(2, juce::jmax(1, preparationBlockSize()));
+    replacement->buffer.clear();
+    replacement->effectsScratch.clear();
+    return replacement;
 }
 
 void MixEngine::buildTestPattern(Track& track, double sampleRate)
@@ -1083,9 +2417,14 @@ void MixEngine::buildTestPattern(Track& track, double sampleRate)
 
 void MixEngine::prepareTracks(double sampleRate, int blockSize)
 {
-    const juce::CriticalSection::ScopedLockType lock(effectsLock);
-    for (auto& track : tracks)
+    const auto snapshot = currentSnapshot();
+    if (snapshot == nullptr)
+        return;
+
+    for (auto& track : snapshot->tracks)
     {
+        if (track == nullptr)
+            continue;
         if (track->audio != nullptr)
         {
             track->buffer.setSize(2, blockSize);
@@ -1119,18 +2458,21 @@ void MixEngine::prepareTracks(double sampleRate, int blockSize)
             buildTestPattern(*track, sampleRate);
     }
 
-    masterFxScratch.setSize(2, blockSize);
-    masterFxScratch.clear();
-    for (auto& effect : masterEffects)
+    for (auto& effect : snapshot->masterEffects)
     {
+        if (effect == nullptr)
+            continue;
         if (effect->plugin != nullptr)
             effect->plugin->prepareToPlay(sampleRate, blockSize);
         if (effect->builtin != nullptr)
             effect->builtin->prepare(sampleRate, blockSize);
         effect->emptyMidi.clear();
+        effect->scratch.setSize(2, blockSize);
     }
-    for (auto& bus : buses)
+    for (auto& bus : snapshot->buses)
     {
+        if (bus == nullptr)
+            continue;
         bus->buffer.setSize(2, blockSize);
         bus->effectsScratch.setSize(2, blockSize);
         bus->buffer.clear();
@@ -1142,6 +2484,7 @@ void MixEngine::prepareTracks(double sampleRate, int blockSize)
             if (effect->builtin != nullptr)
                 effect->builtin->prepare(sampleRate, blockSize);
             effect->emptyMidi.clear();
+            effect->scratch.setSize(2, blockSize);
         }
     }
     preparedSampleRate = sampleRate;
@@ -1151,10 +2494,16 @@ void MixEngine::prepareTracks(double sampleRate, int blockSize)
 void MixEngine::play()
 {
     playhead = 0;
-    for (auto& track : tracks)
+    const auto snapshot = currentSnapshot();
+    if (snapshot != nullptr)
     {
-        const juce::SpinLock::ScopedLockType lock(track->eventsLock);
-        track->eventCursor = 0;
+        for (auto& track : snapshot->tracks)
+        {
+            if (track == nullptr)
+                continue;
+            const juce::SpinLock::ScopedLockType lock(track->eventsLock);
+            track->eventCursor = 0;
+        }
     }
     playing = true;
 }
@@ -1197,8 +2546,13 @@ void MixEngine::clearLoop()
 
 void MixEngine::resetEventCursorsTo(int64_t sample)
 {
-    for (auto& track : tracks)
+    const auto snapshot = currentSnapshot();
+    if (snapshot == nullptr)
+        return;
+    for (auto& track : snapshot->tracks)
     {
+        if (track == nullptr)
+            continue;
         const juce::SpinLock::ScopedLockType lock(track->eventsLock);
         track->eventCursor = (size_t) std::distance(
             track->events.begin(),
@@ -1215,8 +2569,13 @@ void MixEngine::resetEventCursorsTo(int64_t sample)
 
 void MixEngine::releaseActiveNotes()
 {
-    for (auto& track : tracks)
+    const auto snapshot = currentSnapshot();
+    if (snapshot == nullptr)
+        return;
+    for (auto& track : snapshot->tracks)
     {
+        if (track == nullptr)
+            continue;
         track->pendingAllNotesOff.store(true);
         if (track->sf2 != nullptr)
             track->sf2->allNotesOff();
@@ -1347,7 +2706,10 @@ bool MixEngine::runTransportNoteReleaseSelfTest(juce::String& error)
     auto activeNoteCount = [&engine]()
     {
         size_t count = 0;
-        for (const auto& channelNotes : engine.tracks[0]->activeNotes)
+        const auto snapshot = engine.currentSnapshot();
+        if (snapshot == nullptr || snapshot->tracks.empty())
+            return count;
+        for (const auto& channelNotes : snapshot->tracks[0]->activeNotes)
             for (const auto active : channelNotes)
                 count += active > 0 ? (size_t) 1 : (size_t) 0;
         return count;
@@ -1614,7 +2976,13 @@ bool MixEngine::runMixGraphSelfTest(juce::String& error)
             return false;
         }
 
-        const auto& events = engine.tracks[0]->events;
+        const auto snapshot = engine.currentSnapshot();
+        if (snapshot == nullptr || snapshot->tracks.empty())
+        {
+            error = "SF2 selftest track disappeared from active snapshot";
+            return false;
+        }
+        const auto& events = snapshot->tracks[0]->events;
         if (events.size() != 4
             || ! events[2].message.isNoteOff()
             || ! events[3].message.isPitchWheel())
@@ -1624,6 +2992,236 @@ bool MixEngine::runMixGraphSelfTest(juce::String& error)
         }
     }
 
+    juce::String hotSwapError;
+    if (! runHotSwapStressSelfTest(hotSwapError))
+    {
+        error = "hot-swap stress selftest failed: " + hotSwapError;
+        return false;
+    }
+
+    return true;
+}
+
+bool MixEngine::runHotSwapStressSelfTest(juce::String& error)
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int blockSize = 128;
+    MixEngine engine;
+    engine.cfg.sampleRate = sampleRate;
+    engine.cfg.blockSize = blockSize;
+    engine.actualSampleRate.store(sampleRate);
+    engine.actualBlockSize.store(blockSize);
+
+    auto makeAudio = []()
+    {
+        auto audio = std::make_unique<juce::AudioBuffer<float>>(2, 32768);
+        for (int i = 0; i < audio->getNumSamples(); ++i)
+        {
+            const auto value = (float) std::sin(
+                juce::MathConstants<double>::twoPi * 220.0
+                * (double) i / sampleRate) * 0.05f;
+            audio->setSample(0, i, value);
+            audio->setSample(1, i, value);
+        }
+        return audio;
+    };
+
+    if (engine.addAudioTrack(makeAudio(), "stress-root") < 0)
+    {
+        error = "could not create initial audio track";
+        return false;
+    }
+    engine.runNull(1);
+
+    std::atomic<bool> stopRender { false };
+    std::atomic<bool> renderBreach { false };
+    std::thread renderThread([&engine, &stopRender, &renderBreach]
+    {
+        juce::AudioBuffer<float> buffer(2, blockSize);
+        while (! stopRender.load(std::memory_order_acquire))
+        {
+            engine.renderBlock(buffer, blockSize);
+            if (! std::isfinite(engine.masterPeak()))
+                renderBreach.store(true, std::memory_order_release);
+            std::this_thread::yield();
+        }
+    });
+
+    // A manual render loop has no device callback, so mark the engine running
+    // for the duration of the stress test; the same AudioCallbackGuard then
+    // proves that retire waits for the renderer just like a real device.
+    engine.running.store(true, std::memory_order_release);
+
+    auto makeBuiltinSlot = []()
+    {
+        auto slot = std::make_shared<EffectSlot>();
+        slot->builtin = std::make_unique<BuiltinEffect>("gain");
+        slot->pluginPath = "gain";
+        return slot;
+    };
+
+    {
+        GraphTransaction setup(engine);
+        juce::String setupError;
+        uint64_t revision = 0;
+        std::vector<std::shared_ptr<Track>> retiredTracks;
+        std::vector<std::shared_ptr<EffectSlot>> retiredEffects;
+        std::vector<std::shared_ptr<Bus>> retiredBuses;
+        const auto inserted = setup.insertEffect("track", 0, 0,
+                                                 makeBuiltinSlot(), setupError);
+        const auto committed = inserted
+            && setup.commit(revision,
+                            retiredTracks,
+                            retiredEffects,
+                            retiredBuses,
+                            setupError);
+        if (! committed)
+        {
+            stopRender.store(true, std::memory_order_release);
+            renderThread.join();
+            engine.running.store(false, std::memory_order_release);
+            error = setupError.isNotEmpty() ? setupError : "pin setup transaction failed";
+            return false;
+        }
+        engine.retireObjects(std::move(retiredTracks),
+                             std::move(retiredEffects),
+                             std::move(retiredBuses));
+
+        auto pinned = engine.pinPlugin("effect", 0, 0, setupError, true);
+        if (pinned == nullptr || pinned->getEffectSlot() == nullptr
+            || pinned->getEffectSlot()->builtin == nullptr)
+        {
+            stopRender.store(true, std::memory_order_release);
+            renderThread.join();
+            engine.running.store(false, std::memory_order_release);
+            error = setupError.isNotEmpty() ? setupError : "exclusive pin failed";
+            return false;
+        }
+    }
+
+    for (int operation = 0; operation < 120; ++operation)
+    {
+        GraphTransaction transaction(engine);
+        uint64_t revision = 0;
+        std::vector<std::shared_ptr<Track>> retiredTracks;
+        std::vector<std::shared_ptr<EffectSlot>> retiredEffects;
+        std::vector<std::shared_ptr<Bus>> retiredBuses;
+        juce::String operationError;
+        bool ok = true;
+
+        StagedTrackSource replacement;
+        replacement.audio = makeAudio();
+        replacement.name = "stress-replaced";
+        ok = transaction.replaceTrackSource(0, std::move(replacement), operationError);
+
+        if (ok)
+            ok = transaction.insertEffect("track", 0, 0,
+                                          makeBuiltinSlot(), operationError);
+        if (ok)
+            ok = transaction.insertEffect("track", 0, 1,
+                                          makeBuiltinSlot(), operationError);
+        if (ok)
+            ok = transaction.replaceEffect("track", 0, 0,
+                                           makeBuiltinSlot(), operationError);
+        if (ok)
+        {
+            std::vector<int> effectOrder;
+            for (int i = (int) transaction.getStagingGraph().tracks[0]->effects.size() - 1;
+                 i >= 0;
+                 --i)
+                effectOrder.push_back(i);
+            ok = transaction.reorderEffects("track", 0, effectOrder, operationError);
+        }
+        const auto effectsToRemove = transaction.getStagingGraph().tracks[0]->effects.size();
+        for (size_t i = 0; ok && i < effectsToRemove; ++i)
+            ok = transaction.removeEffect("track", 0, 0, operationError);
+
+        if (ok)
+        {
+            StagedTrackSource inserted;
+            inserted.audio = makeAudio();
+            inserted.name = "stress-inserted";
+            int insertedIndex = -1;
+            ok = transaction.insertTrack(
+                juce::jmin(1, (int) transaction.getStagingGraph().tracks.size()),
+                std::move(inserted), insertedIndex, operationError);
+        }
+        if (ok)
+        {
+            std::vector<int> order;
+            for (int i = (int) transaction.getStagingGraph().tracks.size() - 1; i >= 0; --i)
+                order.push_back(i);
+            ok = transaction.moveTracks(order, operationError);
+        }
+        if (ok && transaction.getStagingGraph().tracks.size() > 1)
+            ok = transaction.removeTrack(
+                (int) transaction.getStagingGraph().tracks.size() - 1,
+                operationError);
+        if (ok)
+        {
+            int busIndex = -1;
+            ok = transaction.addBus("stress-bus-" + juce::String(operation),
+                                    1.0f, 0.0f, false,
+                                    busIndex, operationError,
+                                    "stress-bus-uid-" + juce::String(operation));
+        }
+        if (ok)
+        {
+            const auto busUid = "stress-bus-uid-" + juce::String(operation);
+            ok = transaction.removeBus(busUid, operationError);
+        }
+
+        if (ok)
+            ok = transaction.commit(revision,
+                                    retiredTracks,
+                                    retiredEffects,
+                                    retiredBuses,
+                                    operationError);
+        if (ok)
+            engine.retireObjects(std::move(retiredTracks),
+                                 std::move(retiredEffects),
+                                 std::move(retiredBuses));
+
+        const auto snapshot = engine.currentSnapshot();
+        if (! ok
+            || snapshot == nullptr
+            || snapshot->revision != engine.graphRevision()
+            || engine.retiredObjectCount() != 0)
+        {
+            stopRender.store(true, std::memory_order_release);
+            renderThread.join();
+            engine.running.store(false, std::memory_order_release);
+            error = operationError.isNotEmpty()
+                  ? operationError
+                  : "graph revision or retire queue invariant failed at operation "
+                    + juce::String(operation);
+            return false;
+        }
+        for (const auto& track : snapshot->tracks)
+            if (track == nullptr)
+            {
+                stopRender.store(true, std::memory_order_release);
+                renderThread.join();
+                engine.running.store(false, std::memory_order_release);
+                error = "null track in active snapshot";
+                return false;
+            }
+    }
+
+    stopRender.store(true, std::memory_order_release);
+    renderThread.join();
+    engine.running.store(false, std::memory_order_release);
+
+    if (renderBreach.load(std::memory_order_acquire))
+    {
+        error = "non-finite output observed by concurrent render loop";
+        return false;
+    }
+    if (engine.retiredObjectCount() != 0)
+    {
+        error = "retire queue did not drain";
+        return false;
+    }
     return true;
 }
 
@@ -1644,7 +3242,8 @@ void MixEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
     // Plugins often allocate/reset DSP state on their first processBlock. Do one
     // silent block now, before the transport starts, so the first audible block
     // does not overrun the device buffer (observed as a single xrun at ~90 ms).
-    if (! tracks.empty() && actualBlockSize.load() > 0)
+    const auto snapshot = currentSnapshot();
+    if (snapshot != nullptr && ! snapshot->tracks.empty() && actualBlockSize.load() > 0)
     {
         juce::AudioBuffer<float> warmup(2, actualBlockSize.load());
         const auto wasPlaying = playing.load();
@@ -1750,12 +3349,16 @@ void MixEngine::audioDeviceIOCallbackWithContext(const float* const* inputChanne
     callbacks += 1;
 }
 
-void MixEngine::processEffects(const std::vector<std::unique_ptr<EffectSlot>>& effects,
+void MixEngine::processEffects(const std::vector<std::shared_ptr<EffectSlot>>& effects,
                                juce::AudioBuffer<float>& buffer)
 {
     for (const auto& effect : effects)
     {
         if (effect == nullptr || effect->bypass.load())
+            continue;
+
+        SlotInFlightGuard guard(*effect);
+        if (! guard.isSafe())
             continue;
 
         if (effect->plugin != nullptr)
@@ -1817,9 +3420,9 @@ void MixEngine::mixMetronome(juce::AudioBuffer<float>& buffer, int numSamples, b
 
 void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
 {
+    const AudioCallbackGuard callbackGuard(*this);
     buffer.clear();
-    const juce::CriticalSection::ScopedTryLockType effectsGuard(effectsLock);
-    const auto effectsSafe = effectsGuard.isLocked();
+    const auto snapshot = currentSnapshot();
     const auto isPlaying = playing.load();
     const auto start = isPlaying ? playhead.load() : 0;
     const auto blockEnd = start + numSamples;
@@ -1847,22 +3450,22 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
             masterPeakValue = peak;
     };
 
-    // Structural graph edits are published on the message thread under
-    // effectsLock. Try-lock keeps the audio thread non-blocking; the next block
-    // resumes as soon as the edit is complete.
-    if (! effectsSafe)
-    {
-        mixMetronome(buffer, numSamples, isPlaying);
-        updateMeters();
+    if (snapshot == nullptr)
         return;
-    }
 
-    for (auto& bus : buses)
-        if (bus->buffer.getNumSamples() >= numSamples)
+    for (auto& bus : snapshot->buses)
+        if (bus != nullptr && bus->buffer.getNumSamples() >= numSamples)
             bus->buffer.clear();
 
-    for (auto& track : tracks)
+    for (auto& track : snapshot->tracks)
     {
+        if (track == nullptr)
+            continue;
+
+        SourceInFlightGuard sourceGuard(*track);
+        if (! sourceGuard.isSafe())
+            continue;
+
         const auto muted = track->mute.load();
         auto releasePending = false;
         {
@@ -2044,7 +3647,7 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
         for (int channel = 0; channel < audibleBuffer->getNumChannels(); ++channel)
             peak = juce::jmax(peak, audibleBuffer->getMagnitude(channel, 0, numSamples));
         if (peak > track->peak.load())
-            track->peak = peak;
+            track->peak.store(peak);
 
         const juce::SpinLock::ScopedTryLockType mixGuard(track->mixLock);
         if (! mixGuard.isLocked())
@@ -2075,9 +3678,9 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
         }
 
         if (track->targetBusIndex >= 0
-            && track->targetBusIndex < (int) buses.size())
+            && track->targetBusIndex < (int) snapshot->buses.size())
         {
-            auto& target = *buses[(size_t) track->targetBusIndex];
+            auto& target = *snapshot->buses[(size_t) track->targetBusIndex];
             if (target.buffer.getNumChannels() >= 2
                 && target.buffer.getNumSamples() >= numSamples)
             {
@@ -2097,9 +3700,9 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
         {
             if (send.amount <= 0.0f)
                 continue;
-            if (send.busIndex >= 0 && send.busIndex < (int) buses.size())
+            if (send.busIndex >= 0 && send.busIndex < (int) snapshot->buses.size())
             {
-                auto& target = *buses[(size_t) send.busIndex];
+                auto& target = *snapshot->buses[(size_t) send.busIndex];
                 if (target.buffer.getNumChannels() >= 2
                     && target.buffer.getNumSamples() >= numSamples)
                 {
@@ -2117,8 +3720,10 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
         }
     }
 
-    for (auto& bus : buses)
+    for (auto& bus : snapshot->buses)
     {
+        if (bus == nullptr)
+            continue;
         if (bus->mute.load())
             continue;
         if (bus->buffer.getNumChannels() < 2
@@ -2170,10 +3775,10 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
         }
     }
 
-    if (! masterEffects.empty())
+    if (! snapshot->masterEffects.empty())
     {
         bool hasEnabledEffect = false;
-        for (const auto& effect : masterEffects)
+        for (const auto& effect : snapshot->masterEffects)
             if (effect != nullptr
                 && (effect->plugin != nullptr || effect->builtin != nullptr)
                 && ! effect->bypass.load())
@@ -2182,22 +3787,9 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
                 break;
             }
 
-        if (hasEnabledEffect
-            && masterFxScratch.getNumChannels() >= 2
-            && masterFxScratch.getNumSamples() >= numSamples)
+        if (hasEnabledEffect)
         {
-            masterFxScratch.clear();
-            for (int channel = 0; channel < 2; ++channel)
-            {
-                if (channel < buffer.getNumChannels())
-                    masterFxScratch.copyFrom(channel, 0, buffer, channel, 0, numSamples);
-                else if (buffer.getNumChannels() > 0)
-                    masterFxScratch.copyFrom(channel, 0, buffer, 0, 0, numSamples);
-            }
-
-            processEffects(masterEffects, masterFxScratch);
-            for (int channel = 0; channel < juce::jmin(2, buffer.getNumChannels()); ++channel)
-                buffer.copyFrom(channel, 0, masterFxScratch, channel, 0, numSamples);
+            processEffects(snapshot->masterEffects, buffer);
         }
     }
 

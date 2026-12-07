@@ -80,6 +80,30 @@ bool configureStereoEffect(juce::AudioPluginInstance& instance, juce::String& er
     return true;
 }
 
+juce::String normalizeParamToken(const juce::String& text)
+{
+    juce::String out;
+    auto prevUnderscore = true;
+    for (int i = 0; i < text.length(); ++i)
+    {
+        const auto ch = juce::CharacterFunctions::toLowerCase(text[i]);
+        const auto isAlnum = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+        if (isAlnum)
+        {
+            out << ch;
+            prevUnderscore = false;
+        }
+        else if (! prevUnderscore)
+        {
+            out << '_';
+            prevUnderscore = true;
+        }
+    }
+    while (out.endsWithChar('_'))
+        out = out.dropLastCharacters(1);
+    return out;
+}
+
 juce::AudioProcessorParameter* findParameter(juce::AudioPluginInstance& instance,
                                              const juce::String& rawKey)
 {
@@ -109,6 +133,47 @@ juce::AudioProcessorParameter* findParameter(juce::AudioPluginInstance& instance
     for (auto* parameter : parameters)
         if (parameter != nullptr && parameter->getName(256).trim().equalsIgnoreCase(key))
             return parameter;
+
+    const auto token = normalizeParamToken(key);
+    if (token.isNotEmpty())
+    {
+        juce::AudioProcessorParameter* byNameAndLabel = nullptr;
+        int byNameAndLabelCount = 0;
+        juce::AudioProcessorParameter* byName = nullptr;
+        int byNameCount = 0;
+
+        for (auto* parameter : parameters)
+        {
+            if (parameter == nullptr)
+                continue;
+
+            const auto name = parameter->getName(256).trim();
+            const auto label = parameter->getLabel().trim();
+            if (label.isNotEmpty() && normalizeParamToken(name + " " + label) == token)
+            {
+                byNameAndLabel = parameter;
+                ++byNameAndLabelCount;
+            }
+            if (normalizeParamToken(name) == token)
+            {
+                byName = parameter;
+                ++byNameCount;
+            }
+            else if (auto* withId = dynamic_cast<juce::AudioProcessorParameterWithID*>(parameter))
+            {
+                if (normalizeParamToken(withId->paramID) == token)
+                {
+                    byName = parameter;
+                    ++byNameCount;
+                }
+            }
+        }
+
+        if (byNameAndLabelCount == 1)
+            return byNameAndLabel;
+        if (byNameCount == 1)
+            return byName;
+    }
 
     return nullptr;
 }
@@ -256,7 +321,8 @@ std::unique_ptr<juce::AudioPluginInstance> PluginHost::createEffect(const juce::
 
 bool PluginHost::applyParams(juce::AudioPluginInstance& instance,
                              const juce::var& paramsObj,
-                             juce::String& error)
+                             juce::String& error,
+                             juce::StringArray* warnings)
 {
     auto* object = paramsObj.getDynamicObject();
     if (object == nullptr)
@@ -272,20 +338,40 @@ bool PluginHost::applyParams(juce::AudioPluginInstance& instance,
     {
         const auto key = property.name.toString();
         const auto& value = property.value;
-        if (! value.isInt() && ! value.isInt64() && ! value.isDouble())
-        {
-            error = "parameter '" + key + "' must be numeric";
-            return false;
-        }
 
         auto* parameter = findParameter(instance, key);
         if (parameter == nullptr)
         {
+            if (warnings != nullptr)
+            {
+                warnings->add("skipped unknown parameter: " + key);
+                continue;
+            }
             error = "unknown parameter: " + key;
             return false;
         }
 
-        const auto normalised = juce::jlimit(0.0f, 1.0f, (float) (double) value);
+        float rawNormalised = 0.0f;
+        if (value.isBool())
+        {
+            rawNormalised = ((bool) value) ? 1.0f : 0.0f;
+        }
+        else if (value.isInt() || value.isInt64() || value.isDouble())
+        {
+            rawNormalised = (float) (double) value;
+        }
+        else
+        {
+            if (warnings != nullptr)
+            {
+                warnings->add("skipped non-numeric parameter: " + key);
+                continue;
+            }
+            error = "parameter '" + key + "' must be numeric";
+            return false;
+        }
+
+        const auto normalised = juce::jlimit(0.0f, 1.0f, rawNormalised);
         updates.emplace_back(parameter, normalised);
     }
 

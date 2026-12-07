@@ -44,9 +44,12 @@ public:
                                                                    juce::String& error);
 
     // Applies a JSON-style {key: normalisedValue} object to a plugin instance.
+    // When warnings is non-null, unknown or non-numeric entries are recorded and skipped
+    // instead of aborting plugin initialisation.
     static bool applyParams(juce::AudioPluginInstance& instance,
                             const juce::var& paramsObj,
-                            juce::String& error);
+                            juce::String& error,
+                            juce::StringArray* warnings = nullptr);
 
     // VST3 state blob persistence (plugin preset/kit/multi lives here).
     static bool loadState(juce::AudioPluginInstance& instance,

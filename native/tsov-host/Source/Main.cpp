@@ -12,9 +12,12 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <iostream>
+#include <limits>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -38,17 +41,21 @@ void line(const juce::String& text)
 struct MixEffectSpec
 {
     juce::String type { "vst3" };
+    juce::String uid;
     juce::String name;
     juce::String plugin;
     juce::String state;
     juce::String kind;
     juce::var params;
+    uint64_t generation = 1;
     bool bypass = false;
 };
 
 struct MixTrackSpec
 {
     juce::String type { "vst3" };
+    juce::String uid;
+    uint64_t generation = 1;
     juce::String name;
     juce::String plugin;
     juce::String state;
@@ -66,6 +73,7 @@ struct MixTrackSpec
 
 struct MixBusSpec
 {
+    juce::String uid;
     juce::String name;
     double gain = 1.0;
     double pan = 0.0;
@@ -85,6 +93,113 @@ juce::File resolveMixPath(const juce::File& base, const juce::String& path, bool
     if (fileOnly ? relative.existsAsFile() : relative.exists())
         return relative;
     return direct;
+}
+
+bool readOptionalUid(const juce::DynamicObject& object,
+                     const juce::String& context,
+                     juce::String& outUid,
+                     juce::String& error)
+{
+    if (! object.hasProperty("uid"))
+        return true;
+
+    const auto value = object.getProperty("uid");
+    if (! value.isString())
+    {
+        error = context + ".uid must be a string";
+        return false;
+    }
+
+    outUid = value.toString().trim();
+    if (outUid.isEmpty())
+    {
+        error = context + ".uid must not be empty";
+        return false;
+    }
+    return true;
+}
+
+bool readOptionalGeneration(const juce::DynamicObject& object,
+                            const juce::String& context,
+                            uint64_t& outGeneration,
+                            juce::String& error)
+{
+    outGeneration = 1;
+    if (! object.hasProperty("generation"))
+        return true;
+
+    const auto value = object.getProperty("generation");
+    if (! (value.isInt() || value.isInt64() || value.isDouble()))
+    {
+        error = context + ".generation must be an integer";
+        return false;
+    }
+
+    const auto numeric = (double) value;
+    if (! std::isfinite(numeric)
+        || numeric < 1.0
+        || numeric > (double) std::numeric_limits<int64_t>::max()
+        || std::floor(numeric) != numeric)
+    {
+        error = context + ".generation must be a positive integer";
+        return false;
+    }
+
+    outGeneration = (uint64_t) numeric;
+    return true;
+}
+
+bool validateUniqueMixIds(const std::vector<MixTrackSpec>& specs,
+                          const std::vector<MixBusSpec>& busSpecs,
+                          const std::vector<MixEffectSpec>& masterEffects,
+                          juce::String& error)
+{
+    std::vector<juce::String> seen;
+    const auto checkOwner = [&seen, &error](const juce::String& uid,
+                                            const juce::String& context)
+    {
+        if (uid.isEmpty())
+        {
+            error = context + " has an empty uid";
+            return false;
+        }
+        if (std::find(seen.begin(), seen.end(), uid) != seen.end())
+        {
+            error = "duplicate graph uid: " + uid;
+            return false;
+        }
+        seen.push_back(uid);
+        return true;
+    };
+    const auto checkEffects = [&checkOwner](const std::vector<MixEffectSpec>& effects,
+                                            const juce::String& context)
+    {
+        for (int i = 0; i < (int) effects.size(); ++i)
+            if (! checkOwner(effects[(size_t) i].uid,
+                             context + "[" + juce::String(i) + "]"))
+                return false;
+        return true;
+    };
+
+    for (int i = 0; i < (int) specs.size(); ++i)
+    {
+        if (! checkOwner(specs[(size_t) i].uid,
+                         "manifest item " + juce::String(i)))
+            return false;
+        if (! checkEffects(specs[(size_t) i].effects,
+                           "manifest item " + juce::String(i) + ".effects"))
+            return false;
+    }
+    for (int i = 0; i < (int) busSpecs.size(); ++i)
+    {
+        if (! checkOwner(busSpecs[(size_t) i].uid,
+                         "manifest.buses[" + juce::String(i) + "]"))
+            return false;
+        if (! checkEffects(busSpecs[(size_t) i].effects,
+                           "manifest.buses[" + juce::String(i) + "].effects"))
+            return false;
+    }
+    return checkEffects(masterEffects, "master_effects");
 }
 
 bool loadMixManifest(const juce::File& file,
@@ -127,6 +242,7 @@ bool loadMixManifest(const juce::File& file,
     auto parseEffects = [&base](const juce::var& value,
                                 std::vector<MixEffectSpec>& destination,
                                 const juce::String& context,
+                                const juce::String& ownerUid,
                                 juce::String& parseError) -> bool
     {
         if (value.isVoid())
@@ -149,6 +265,18 @@ bool loadMixManifest(const juce::File& file,
             }
 
             MixEffectSpec effect;
+            if (! readOptionalUid(*object,
+                                  context + "[" + juce::String(effectIndex) + "]",
+                                  effect.uid,
+                                  parseError))
+                return false;
+            if (effect.uid.isEmpty())
+                effect.uid = "slot-" + ownerUid + "-" + juce::String(effectIndex);
+            if (! readOptionalGeneration(*object,
+                                         context + "[" + juce::String(effectIndex) + "]",
+                                         effect.generation,
+                                         parseError))
+                return false;
             effect.type = object->getProperty("type").toString().toLowerCase();
             if (effect.type.isEmpty())
                 effect.type = "vst3";
@@ -217,6 +345,13 @@ bool loadMixManifest(const juce::File& file,
         }
 
         MixTrackSpec spec;
+        if (! readOptionalUid(*object,
+                              "manifest item " + juce::String(index),
+                              spec.uid,
+                              error))
+            return false;
+        if (spec.uid.isEmpty())
+            spec.uid = "trk-" + juce::String(index);
         spec.type = object->getProperty("type").toString().toLowerCase();
         if (spec.type.isEmpty())
             spec.type = "vst3";
@@ -273,6 +408,7 @@ bool loadMixManifest(const juce::File& file,
         if (! parseEffects(object->getProperty("effects"),
                            spec.effects,
                            "manifest item " + juce::String(index) + ".effects",
+                           spec.uid,
                            error))
             return false;
 
@@ -302,6 +438,13 @@ bool loadMixManifest(const juce::File& file,
             }
 
             MixBusSpec bus;
+            if (! readOptionalUid(*object,
+                                  "manifest.buses[" + juce::String(busIndex) + "]",
+                                  bus.uid,
+                                  error))
+                return false;
+            if (bus.uid.isEmpty())
+                bus.uid = "bus-" + juce::String(busIndex);
             bus.name = object->getProperty("name").toString().trim();
             if (bus.name.isEmpty() || bus.name == "master")
             {
@@ -324,6 +467,7 @@ bool loadMixManifest(const juce::File& file,
             if (! parseEffects(object->getProperty("effects"),
                                bus.effects,
                                "manifest.buses[" + juce::String(busIndex) + "].effects",
+                               bus.uid,
                                error))
                 return false;
 
@@ -333,7 +477,7 @@ bool loadMixManifest(const juce::File& file,
         }
     }
 
-    if (! parseEffects(masterEffectsValue, masterEffects, "master_effects", error))
+    if (! parseEffects(masterEffectsValue, masterEffects, "master_effects", "master", error))
         return false;
 
     if (specs.empty() && ! allowEmpty)
@@ -341,7 +485,7 @@ bool loadMixManifest(const juce::File& file,
         error = "manifest has no tracks";
         return false;
     }
-    return true;
+    return validateUniqueMixIds(specs, busSpecs, masterEffects, error);
 }
 
 std::unique_ptr<juce::AudioBuffer<float>> loadAudioAsset(const juce::File& file, juce::String& error)
@@ -388,11 +532,14 @@ bool applyStateAndParams(juce::AudioPluginInstance& instance,
     if (! params.isVoid())
     {
         juce::String paramsError;
-        if (! tsov::PluginHost::applyParams(instance, params, paramsError))
+        juce::StringArray warnings;
+        if (! tsov::PluginHost::applyParams(instance, params, paramsError, &warnings))
         {
             error = context + " params failed: " + paramsError;
             return false;
         }
+        for (const auto& w : warnings)
+            std::cerr << context << " params warning: " << w << "\n";
     }
 
     return true;
@@ -435,6 +582,70 @@ std::unique_ptr<tsov::BuiltinEffect> createBuiltinEffectFromSpec(const MixEffect
     return effect;
 }
 
+bool assignTrackIdentity(tsov::MixEngine& engine,
+                         int trackIndex,
+                         const juce::String& uid,
+                         juce::String& error)
+{
+    const auto snapshot = engine.currentSnapshot();
+    if (snapshot == nullptr
+        || trackIndex < 0
+        || trackIndex >= (int) snapshot->tracks.size()
+        || snapshot->tracks[(size_t) trackIndex] == nullptr)
+    {
+        error = "track identity target not found";
+        return false;
+    }
+
+    snapshot->tracks[(size_t) trackIndex]->uid =
+        uid.isNotEmpty() ? uid : "trk-" + juce::String(trackIndex);
+    return true;
+}
+
+bool assignEffectIdentity(tsov::MixEngine& engine,
+                          const juce::String& target,
+                          int ownerIndex,
+                          int effectIndex,
+                          const MixEffectSpec& spec,
+                          juce::String& error)
+{
+    auto pin = engine.pinPlugin(target, ownerIndex, effectIndex, error, false, 200);
+    if (pin == nullptr || ! pin->isValid() || pin->getEffectSlot() == nullptr)
+    {
+        if (error.isEmpty())
+            error = "staged effect identity target not found";
+        return false;
+    }
+
+    auto& slot = *pin->getEffectSlot();
+    slot.uid = spec.uid.isNotEmpty()
+             ? spec.uid
+             : "slot-" + target + "-" + juce::String(ownerIndex)
+               + "-" + juce::String(effectIndex);
+    slot.instanceGeneration = juce::jmax<uint64_t>(1, spec.generation);
+    return true;
+}
+
+bool assignBusIdentity(tsov::MixEngine& engine,
+                       int busIndex,
+                       const juce::String& uid,
+                       juce::String& error)
+{
+    const auto snapshot = engine.currentSnapshot();
+    if (snapshot == nullptr
+        || busIndex < 0
+        || busIndex >= (int) snapshot->buses.size()
+        || snapshot->buses[(size_t) busIndex] == nullptr)
+    {
+        error = "bus identity target not found";
+        return false;
+    }
+
+    snapshot->buses[(size_t) busIndex]->uid =
+        uid.isNotEmpty() ? uid : "bus-" + juce::String(busIndex);
+    return true;
+}
+
 bool addEffectsToTrack(tsov::MixEngine& engine,
                        int trackIndex,
                        const std::vector<MixEffectSpec>& effects,
@@ -461,6 +672,8 @@ bool addEffectsToTrack(tsov::MixEngine& engine,
                 error = context + " could not be added";
                 return false;
             }
+            if (! assignEffectIdentity(engine, "effect", trackIndex, i, spec, error))
+                return false;
         }
         else
         {
@@ -476,6 +689,8 @@ bool addEffectsToTrack(tsov::MixEngine& engine,
                 error = context + " could not be added";
                 return false;
             }
+            if (! assignEffectIdentity(engine, "effect", trackIndex, i, spec, error))
+                return false;
         }
     }
     return true;
@@ -504,6 +719,8 @@ bool addMasterEffectsToEngine(tsov::MixEngine& engine,
                 error = context + " could not be added";
                 return false;
             }
+            if (! assignEffectIdentity(engine, "master_effect", -1, i, spec, error))
+                return false;
         }
         else
         {
@@ -518,6 +735,8 @@ bool addMasterEffectsToEngine(tsov::MixEngine& engine,
                 error = context + " could not be added";
                 return false;
             }
+            if (! assignEffectIdentity(engine, "master_effect", -1, i, spec, error))
+                return false;
         }
     }
     return true;
@@ -549,6 +768,8 @@ bool addEffectsToBus(tsov::MixEngine& engine,
                 error = context + " could not be added";
                 return false;
             }
+            if (! assignEffectIdentity(engine, "bus_effect", busIndex, i, spec, error))
+                return false;
         }
         else
         {
@@ -564,6 +785,8 @@ bool addEffectsToBus(tsov::MixEngine& engine,
                 error = context + " could not be added";
                 return false;
             }
+            if (! assignEffectIdentity(engine, "bus_effect", busIndex, i, spec, error))
+                return false;
         }
     }
     return true;
@@ -586,6 +809,8 @@ bool addBusSpecsToEngine(tsov::MixEngine& engine,
             error = "could not add bus: " + spec.name;
             return false;
         }
+        if (! assignBusIdentity(engine, busIndex, spec.uid, error))
+            return false;
         if (! addEffectsToBus(engine, busIndex, spec.effects, sampleRate, blockSize, error))
             return false;
     }
@@ -651,6 +876,8 @@ bool addMixSpecToEngine(tsov::MixEngine& engine,
         }
     }
 
+    if (! assignTrackIdentity(engine, trackIndex, spec.uid, error))
+        return false;
     if (! addEffectsToTrack(engine, trackIndex, spec.effects, sampleRate, blockSize, error))
         return false;
     engine.setTrackRouting(trackIndex, spec.bus, {});
@@ -919,6 +1146,300 @@ bool parsePerfEvents(const juce::var& value,
         out.push_back({ (juce::int64) std::llround(time * sampleRate), message });
     }
     return true;
+}
+
+bool parseEffectSpecValue(const juce::var& value,
+                          const juce::File& base,
+                          const juce::String& ownerUid,
+                          int effectIndex,
+                          const juce::String& context,
+                          MixEffectSpec& out,
+                          juce::String& error)
+{
+    auto* object = value.getDynamicObject();
+    if (object == nullptr)
+    {
+        error = context + " must be an object";
+        return false;
+    }
+
+    if (! readOptionalUid(*object, context, out.uid, error))
+        return false;
+    if (out.uid.isEmpty())
+        out.uid = "slot-" + ownerUid + "-" + juce::String(effectIndex);
+    if (! readOptionalGeneration(*object, context, out.generation, error))
+        return false;
+
+    out.type = object->getProperty("type").toString().toLowerCase();
+    if (out.type.isEmpty())
+        out.type = "vst3";
+    if (out.type != "vst3" && out.type != "builtin")
+    {
+        error = context + " unsupported effect type: " + out.type;
+        return false;
+    }
+
+    if (out.type == "builtin")
+    {
+        out.kind = object->getProperty("kind").toString().toLowerCase();
+        if (! tsov::BuiltinEffect::isSupportedKind(out.kind))
+        {
+            error = context + " unsupported builtin kind: " + out.kind;
+            return false;
+        }
+        out.plugin = out.kind;
+    }
+    else
+    {
+        const auto pluginValue = object->hasProperty("plugin")
+                               ? object->getProperty("plugin")
+                               : object->getProperty("plugin_path");
+        out.plugin = resolveMixPath(base, pluginValue.toString(), false).getFullPathName();
+        if (out.plugin.isEmpty())
+        {
+            error = context + " has no plugin";
+            return false;
+        }
+        const auto stateValue = object->hasProperty("state")
+                              ? object->getProperty("state")
+                              : object->getProperty("state_path");
+        out.state = resolveMixPath(base, stateValue.toString(), true).getFullPathName();
+    }
+
+    out.name = object->getProperty("name").toString();
+    if (out.name.isEmpty())
+        out.name = out.type == "builtin"
+                 ? out.kind + "-" + juce::String(effectIndex + 1)
+                 : "fx-" + juce::String(effectIndex + 1);
+    out.bypass = object->hasProperty("bypass")
+               ? (bool) object->getProperty("bypass")
+               : false;
+    if (object->hasProperty("params"))
+    {
+        out.params = object->getProperty("params");
+        if (out.params.getDynamicObject() == nullptr)
+        {
+            error = context + ".params must be an object";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool parseTrackSpecValue(const juce::var& value,
+                         const juce::File& base,
+                         const juce::String& defaultUid,
+                         const juce::String& context,
+                         MixTrackSpec& out,
+                         juce::String& error)
+{
+    auto* object = value.getDynamicObject();
+    if (object == nullptr)
+    {
+        error = context + " must be an object";
+        return false;
+    }
+
+    if (! readOptionalUid(*object, context, out.uid, error))
+        return false;
+    if (out.uid.isEmpty())
+        out.uid = defaultUid;
+    out.type = object->getProperty("type").toString().toLowerCase();
+    if (out.type.isEmpty())
+        out.type = "vst3";
+    if (out.type == "sf2")
+    {
+        out.soundfont = resolveMixPath(base,
+                                       object->getProperty("soundfont").toString(),
+                                       true).getFullPathName();
+        if (out.soundfont.isEmpty())
+        {
+            error = context + " has no soundfont";
+            return false;
+        }
+        out.bank = object->hasProperty("bank")
+                 ? (int) object->getProperty("bank")
+                 : 0;
+        out.program = object->hasProperty("program")
+                    ? (int) object->getProperty("program")
+                    : 0;
+    }
+    else if (out.type == "audio")
+    {
+        const auto pathValue = object->hasProperty("path")
+                             ? object->getProperty("path")
+                             : object->getProperty("audio");
+        out.audio = resolveMixPath(base, pathValue.toString(), true).getFullPathName();
+        if (out.audio.isEmpty())
+        {
+            error = context + " has no audio path";
+            return false;
+        }
+    }
+    else if (out.type == "vst3")
+    {
+        const auto pluginValue = object->hasProperty("plugin")
+                               ? object->getProperty("plugin")
+                               : object->getProperty("plugin_path");
+        out.plugin = resolveMixPath(base, pluginValue.toString(), false).getFullPathName();
+        if (out.plugin.isEmpty())
+        {
+            error = context + " has no plugin";
+            return false;
+        }
+        const auto stateValue = object->hasProperty("state")
+                              ? object->getProperty("state")
+                              : object->getProperty("state_path");
+        out.state = resolveMixPath(base, stateValue.toString(), true).getFullPathName();
+    }
+    else
+    {
+        error = context + " unsupported track type: " + out.type;
+        return false;
+    }
+
+    out.name = object->getProperty("name").toString();
+    if (out.name.isEmpty())
+        out.name = "track";
+    const auto readNumber = [object, &context, &error](const juce::String& key,
+                                                       double& destination) -> bool
+    {
+        if (! object->hasProperty(key))
+            return true;
+        const auto numeric = object->getProperty(key);
+        if (! varIsNumeric(numeric) || ! std::isfinite((double) numeric))
+        {
+            error = context + "." + key + " must be numeric";
+            return false;
+        }
+        destination = (double) numeric;
+        return true;
+    };
+    if (! readNumber("gain", out.gain)
+        || ! readNumber("pan", out.pan))
+        return false;
+    if (object->hasProperty("bus"))
+        out.bus = object->getProperty("bus").toString();
+    if (object->hasProperty("note"))
+        out.note = juce::jlimit(0, 127, (int) object->getProperty("note"));
+    out.gain = juce::jlimit(0.0, 2.0, out.gain);
+    out.pan = juce::jlimit(-1.0, 1.0, out.pan);
+    if (object->hasProperty("params"))
+    {
+        out.params = object->getProperty("params");
+        if (out.params.getDynamicObject() == nullptr)
+        {
+            error = context + ".params must be an object";
+            return false;
+        }
+    }
+
+    if (object->hasProperty("effects"))
+    {
+        auto* effects = object->getProperty("effects").getArray();
+        if (effects == nullptr)
+        {
+            error = context + ".effects must be an array";
+            return false;
+        }
+        for (int i = 0; i < effects->size(); ++i)
+        {
+            MixEffectSpec effect;
+            if (! parseEffectSpecValue((*effects)[i],
+                                       base,
+                                       out.uid,
+                                       i,
+                                       context + ".effects[" + juce::String(i) + "]",
+                                       effect,
+                                       error))
+                return false;
+            out.effects.push_back(std::move(effect));
+        }
+    }
+    return true;
+}
+
+bool buildStagedTrackSource(const MixTrackSpec& spec,
+                            double sampleRate,
+                            int blockSize,
+                            bool testPattern,
+                            tsov::MixEngine::StagedTrackSource& out,
+                            juce::String& error)
+{
+    out.uid = spec.uid;
+    out.name = spec.name;
+    out.generation = juce::jmax<uint64_t>(1, spec.generation);
+    out.noteOffset = spec.note - 60;
+    out.gain = (float) spec.gain;
+    out.pan = (float) spec.pan;
+    out.testPattern = testPattern;
+
+    if (spec.type == "audio")
+    {
+        out.audio = loadAudioAsset(juce::File(spec.audio), error);
+        return out.audio != nullptr;
+    }
+    if (spec.type == "sf2")
+    {
+        out.sf2 = std::make_unique<tsov::SF2Synth>();
+        return out.sf2->load(spec.soundfont,
+                             spec.bank,
+                             spec.program,
+                             sampleRate,
+                             {},
+                             error);
+    }
+    if (spec.type != "vst3")
+    {
+        error = "unsupported track type: " + spec.type;
+        return false;
+    }
+
+    out.plugin = tsov::PluginHost::create(spec.plugin, sampleRate, blockSize, error);
+    if (out.plugin == nullptr)
+        return false;
+    return applyStateAndParams(*out.plugin,
+                               spec.state,
+                               spec.params,
+                               "staged track instrument " + spec.uid,
+                               error);
+}
+
+std::shared_ptr<tsov::MixEngine::EffectSlot> buildStagedEffectSlot(
+    const MixEffectSpec& spec,
+    double sampleRate,
+    int blockSize,
+    const juce::String& context,
+    juce::String& error)
+{
+    auto slot = std::make_shared<tsov::MixEngine::EffectSlot>();
+    slot->uid = spec.uid;
+    slot->name = spec.name;
+    slot->pluginPath = spec.plugin;
+    slot->instanceGeneration = juce::jmax<uint64_t>(1, spec.generation);
+    slot->bypass.store(spec.bypass, std::memory_order_release);
+
+    if (spec.type == "builtin")
+    {
+        slot->builtin = createBuiltinEffectFromSpec(spec,
+                                                    sampleRate,
+                                                    blockSize,
+                                                    context,
+                                                    error);
+        if (slot->builtin == nullptr)
+            return {};
+    }
+    else
+    {
+        slot->plugin = createEffectFromSpec(spec,
+                                            sampleRate,
+                                            blockSize,
+                                            context,
+                                            error);
+        if (slot->plugin == nullptr)
+            return {};
+    }
+    return slot;
 }
 
 bool runBuiltinEffectSelfTest(juce::String& error)
@@ -1677,7 +2198,27 @@ public:
         juce::String error;
         juce::String plugin;
         juce::String statePath;
+        juce::String windowUid;
+        juce::String ownerUid;
+        juce::String slotUid;
+        uint64_t instanceGeneration = 1;
         int windowCount = 0;
+    };
+
+    struct CloseTarget
+    {
+        enum class Kind
+        {
+            trackSource,
+            trackAll,
+            effect,
+            busAll
+        };
+
+        Kind kind = Kind::effect;
+        juce::String ownerUid;
+        juce::String slotUid;
+        juce::String reason { "removed" };
     };
 
     explicit EditorManager(tsov::MixEngine& engineToUse)
@@ -1701,29 +2242,87 @@ public:
             return result;
         }
 
-        juce::String pluginName;
-        juce::String pluginPath;
-        auto* plugin = engine.findPlugin(normalisedTarget, trackIndex, fxIndex, &pluginName, &pluginPath);
-        if (plugin == nullptr)
+        juce::String pinError;
+        auto windowPin = engine.pinPlugin(normalisedTarget,
+                                          trackIndex,
+                                          fxIndex,
+                                          pinError,
+                                          false,
+                                          200);
+        if (windowPin == nullptr || ! windowPin->isValid())
         {
-            result.error = "plugin not found";
+            result.error = pinError.isNotEmpty() ? pinError : "plugin not found";
             return result;
         }
+
+        auto* plugin = windowPin->getPlugin();
+        if (plugin == nullptr)
+        {
+            result.error = "plugin has no VST3 editor";
+            return result;
+        }
+
+        juce::String ownerUid;
+        juce::String slotUid;
+        uint64_t instanceGeneration = 1;
+        juce::String pluginName;
+        juce::String pluginPath = plugin->getPluginDescription().fileOrIdentifier;
+        if (normalisedTarget == "track")
+        {
+            auto* track = windowPin->getTrack();
+            if (track == nullptr)
+            {
+                result.error = "track source not found";
+                return result;
+            }
+            ownerUid = track->uid;
+            slotUid = track->uid;
+            instanceGeneration = track->sourceGeneration;
+            pluginName = track->name;
+        }
+        else
+        {
+            auto* slot = windowPin->getEffectSlot();
+            if (slot == nullptr)
+            {
+                result.error = "effect slot not found";
+                return result;
+            }
+            ownerUid = ownerUidForEffect(normalisedTarget, trackIndex, fxIndex, slot);
+            if (ownerUid.isEmpty())
+            {
+                result.error = "effect owner not found";
+                return result;
+            }
+            slotUid = slot->uid;
+            instanceGeneration = slot->instanceGeneration;
+            pluginName = slot->name;
+            pluginPath = slot->pluginPath;
+        }
+        if (pluginName.isEmpty())
+            pluginName = plugin->getName();
 
         const EditorKey key { normalisedTarget, trackIndex, fxIndex };
         {
             const juce::CriticalSection::ScopedLockType lock(windowsLock);
             for (auto& entry : windows)
             {
-                if (! (entry.key == key))
+                if (! (entry.key == key
+                       || (entry.slotUid == slotUid
+                           && entry.instanceGeneration == instanceGeneration)))
                     continue;
 
                 if (statePath.isNotEmpty())
                     entry.statePath = statePath;
+                entry.key = key;
                 result.ok = true;
                 result.alreadyOpen = true;
                 result.plugin = entry.pluginName;
                 result.statePath = entry.statePath;
+                result.windowUid = entry.windowUid;
+                result.ownerUid = entry.ownerUid;
+                result.slotUid = entry.slotUid;
+                result.instanceGeneration = entry.instanceGeneration;
                 result.windowCount = (int) windows.size();
                 if (entry.window != nullptr)
                     entry.window->toFront(true);
@@ -1739,80 +2338,169 @@ public:
         }
 
         auto window = std::make_unique<PluginEditorWindow>(
-            "tsov-host - " + (pluginName.isEmpty() ? plugin->getName() : pluginName),
+            "tsov-host - " + pluginName,
             juce::Colours::darkgrey);
+        const auto windowUid =
+            "win-" + juce::String(nextWindowSequence.fetch_add(1));
         window->setUsingNativeTitleBar(true);
         window->setContentOwned(editor, true);
         window->setResizable(true, false);
         window->centreWithSize(juce::jmax(480, editor->getWidth()),
                                juce::jmax(320, editor->getHeight()));
-        window->onClose = [this, key]
+        window->onClose = [this, windowUid]
         {
-            juce::MessageManager::callAsync([this, key]
+            juce::MessageManager::callAsync([this, windowUid]
             {
-                closeByKey(key);
+                juce::String closeError;
+                closeEntry(windowUid, "user", true, &closeError);
             });
         };
+        window->setVisible(true);
+        window->toFront(true);
 
         {
             const juce::CriticalSection::ScopedLockType lock(windowsLock);
             Entry entry;
+            entry.windowUid = windowUid;
+            entry.ownerUid = ownerUid;
+            entry.slotUid = slotUid;
+            entry.instanceGeneration = instanceGeneration;
             entry.key = key;
-            entry.pluginName = pluginName.isEmpty() ? plugin->getName() : pluginName;
+            entry.pluginName = pluginName;
             entry.pluginPath = pluginPath;
             entry.statePath = statePath;
             entry.window = std::move(window);
+            entry.windowPin = std::move(windowPin);
             windows.push_back(std::move(entry));
             result.windowCount = (int) windows.size();
         }
 
-        auto& addedWindow = windows.back().window;
-        addedWindow->setVisible(true);
-        addedWindow->toFront(true);
-
         result.ok = true;
-        result.plugin = pluginName.isEmpty() ? plugin->getName() : pluginName;
+        result.plugin = pluginName;
         result.statePath = statePath;
+        result.windowUid = windowUid;
+        result.ownerUid = ownerUid;
+        result.slotUid = slotUid;
+        result.instanceGeneration = instanceGeneration;
         return result;
     }
 
     int close(const juce::String& target, int trackIndex, int fxIndex, bool all)
     {
-        std::vector<EditorKey> keys;
+        return closeMatching([&](const Entry& entry)
         {
-            const juce::CriticalSection::ScopedLockType lock(windowsLock);
-            for (const auto& entry : windows)
-            {
-                const auto matches = all
-                    || (target == "track"
-                        && entry.key.target == "track"
-                        && (trackIndex < 0 || entry.key.track == trackIndex))
-                    || (target == "effect"
-                        && entry.key.target == "effect"
-                        && (trackIndex < 0 || entry.key.track == trackIndex)
-                        && (fxIndex < 0 || entry.key.fxIndex == fxIndex))
-                    || (target == "bus_effect"
-                        && entry.key.target == "bus_effect"
-                        && (trackIndex < 0 || entry.key.track == trackIndex)
-                        && (fxIndex < 0 || entry.key.fxIndex == fxIndex))
-                    || (target == "master_effect"
-                        && entry.key.target == "master_effect"
-                        && (fxIndex < 0 || entry.key.fxIndex == fxIndex));
-                if (matches)
-                    keys.push_back(entry.key);
-            }
-        }
-
-        int closed = 0;
-        for (const auto& key : keys)
-            if (closeByKey(key))
-                ++closed;
-        return closed;
+            return all
+                || (target == "track"
+                    && entry.key.target == "track"
+                    && (trackIndex < 0 || entry.key.track == trackIndex))
+                || (target == "effect"
+                    && entry.key.target == "effect"
+                    && (trackIndex < 0 || entry.key.track == trackIndex)
+                    && (fxIndex < 0 || entry.key.fxIndex == fxIndex))
+                || (target == "bus_effect"
+                    && entry.key.target == "bus_effect"
+                    && (trackIndex < 0 || entry.key.track == trackIndex)
+                    && (fxIndex < 0 || entry.key.fxIndex == fxIndex))
+                || (target == "master_effect"
+                    && entry.key.target == "master_effect"
+                    && (fxIndex < 0 || entry.key.fxIndex == fxIndex));
+        }, "user", true).size();
     }
 
     int closeAll()
     {
         return close({}, -1, -1, true);
+    }
+
+    juce::Array<juce::var> closeForGraphPatch(const std::vector<CloseTarget>& targets)
+    {
+        std::map<juce::String, juce::String> matches;
+        {
+            const juce::CriticalSection::ScopedLockType lock(windowsLock);
+            for (const auto& entry : windows)
+            {
+                for (const auto& target : targets)
+                {
+                    bool matched = false;
+                    switch (target.kind)
+                    {
+                        case CloseTarget::Kind::trackSource:
+                            matched = entry.key.target == "track"
+                                   && entry.ownerUid == target.ownerUid;
+                            break;
+                        case CloseTarget::Kind::trackAll:
+                            matched = (entry.key.target == "track"
+                                       || entry.key.target == "effect")
+                                   && entry.ownerUid == target.ownerUid;
+                            break;
+                        case CloseTarget::Kind::effect:
+                            matched = entry.slotUid == target.slotUid
+                                   && (target.ownerUid.isEmpty()
+                                       || entry.ownerUid == target.ownerUid);
+                            break;
+                        case CloseTarget::Kind::busAll:
+                            matched = entry.key.target == "bus_effect"
+                                   && entry.ownerUid == target.ownerUid;
+                            break;
+                    }
+                    if (matched)
+                    {
+                        matches[entry.windowUid] = target.reason;
+                        break;
+                    }
+                }
+            }
+        }
+
+        juce::Array<juce::var> closed;
+        for (const auto& match : matches)
+        {
+            juce::String closeError;
+            const auto record = closeEntry(match.first,
+                                           match.second,
+                                           true,
+                                           &closeError);
+            if (! record.isVoid())
+                closed.add(record);
+            else if (closeError.isNotEmpty())
+                std::cerr << "editor close failed: " << closeError << std::endl;
+        }
+        return closed;
+    }
+
+    juce::Array<juce::var> updateWindowLocations()
+    {
+        jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
+
+        const auto snapshot = engine.currentSnapshot();
+        juce::Array<juce::var> updates;
+        if (snapshot == nullptr)
+            return updates;
+
+        const juce::CriticalSection::ScopedLockType lock(windowsLock);
+        for (auto& entry : windows)
+        {
+            int track = -1;
+            int fxIndex = -1;
+            if (! findDisplayLocation(*snapshot, entry, track, fxIndex))
+                continue;
+            if (entry.key.track == track && entry.key.fxIndex == fxIndex)
+                continue;
+
+            entry.key.track = track;
+            entry.key.fxIndex = fxIndex;
+            auto* update = new juce::DynamicObject();
+            update->setProperty("window_uid", entry.windowUid);
+            update->setProperty("owner_uid", entry.ownerUid);
+            update->setProperty("slot_uid", entry.slotUid);
+            update->setProperty("instance_generation",
+                                (juce::int64) entry.instanceGeneration);
+            update->setProperty("target", entry.key.target);
+            update->setProperty("track", entry.key.track);
+            update->setProperty("fx_index", entry.key.fxIndex);
+            updates.add(juce::var(update));
+        }
+        return updates;
     }
 
     juce::var statusObject() const
@@ -1832,6 +2520,11 @@ public:
         for (const auto& entry : windows)
         {
             auto* window = new juce::DynamicObject();
+            window->setProperty("window_uid", entry.windowUid);
+            window->setProperty("owner_uid", entry.ownerUid);
+            window->setProperty("slot_uid", entry.slotUid);
+            window->setProperty("instance_generation",
+                                (juce::int64) entry.instanceGeneration);
             window->setProperty("target", entry.key.target);
             window->setProperty("track", entry.key.track);
             window->setProperty("fx_index", entry.key.fxIndex);
@@ -1840,6 +2533,11 @@ public:
             windowArray.add(juce::var(window));
         }
         result->setProperty("windows", windowArray);
+
+        juce::Array<juce::var> closedArray;
+        for (const auto& closed : recentClosed)
+            closedArray.add(closed);
+        result->setProperty("recent_closed", closedArray);
 
         if (! windows.empty())
         {
@@ -1858,72 +2556,274 @@ public:
 private:
     struct Entry
     {
+        juce::String windowUid;
+        juce::String ownerUid;
+        juce::String slotUid;
+        uint64_t instanceGeneration = 1;
         EditorKey key;
         juce::String pluginName;
         juce::String pluginPath;
         juce::String statePath;
         std::unique_ptr<PluginEditorWindow> window;
+        std::shared_ptr<tsov::MixEngine::PluginPinGuard> windowPin;
     };
 
-    bool closeByKey(const EditorKey& key)
+    juce::String ownerUidForEffect(const juce::String& target,
+                                   int ownerIndex,
+                                   int fxIndex,
+                                   const tsov::MixEngine::EffectSlot* slot) const
+    {
+        if (target == "master_effect")
+            return "master";
+
+        const auto snapshot = engine.currentSnapshot();
+        if (snapshot == nullptr)
+            return {};
+        if (target == "effect")
+        {
+            if (ownerIndex < 0 || ownerIndex >= (int) snapshot->tracks.size())
+                return {};
+            const auto& effects = snapshot->tracks[(size_t) ownerIndex]->effects;
+            if (fxIndex >= 0
+                && fxIndex < (int) effects.size()
+                && effects[(size_t) fxIndex].get() == slot)
+                return snapshot->tracks[(size_t) ownerIndex]->uid;
+        }
+        else if (target == "bus_effect")
+        {
+            if (ownerIndex < 0 || ownerIndex >= (int) snapshot->buses.size())
+                return {};
+            const auto& effects = snapshot->buses[(size_t) ownerIndex]->effects;
+            if (fxIndex >= 0
+                && fxIndex < (int) effects.size()
+                && effects[(size_t) fxIndex].get() == slot)
+                return snapshot->buses[(size_t) ownerIndex]->uid;
+        }
+        return {};
+    }
+
+    bool findDisplayLocation(const tsov::MixEngine::GraphSnapshot& snapshot,
+                             const Entry& entry,
+                             int& track,
+                             int& fxIndex) const
+    {
+        if (entry.key.target == "track")
+        {
+            for (int i = 0; i < (int) snapshot.tracks.size(); ++i)
+                if (snapshot.tracks[(size_t) i] != nullptr
+                    && snapshot.tracks[(size_t) i]->uid == entry.ownerUid)
+                {
+                    track = i;
+                    fxIndex = 0;
+                    return true;
+                }
+            return false;
+        }
+
+        if (entry.key.target == "effect")
+        {
+            for (int i = 0; i < (int) snapshot.tracks.size(); ++i)
+            {
+                const auto& owner = snapshot.tracks[(size_t) i];
+                if (owner == nullptr || owner->uid != entry.ownerUid)
+                    continue;
+                for (int j = 0; j < (int) owner->effects.size(); ++j)
+                {
+                    const auto& effect = owner->effects[(size_t) j];
+                    if (effect != nullptr
+                        && effect->uid == entry.slotUid
+                        && effect->instanceGeneration == entry.instanceGeneration)
+                    {
+                        track = i;
+                        fxIndex = j;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        if (entry.key.target == "bus_effect")
+        {
+            for (int i = 0; i < (int) snapshot.buses.size(); ++i)
+            {
+                const auto& owner = snapshot.buses[(size_t) i];
+                if (owner == nullptr || owner->uid != entry.ownerUid)
+                    continue;
+                for (int j = 0; j < (int) owner->effects.size(); ++j)
+                {
+                    const auto& effect = owner->effects[(size_t) j];
+                    if (effect != nullptr
+                        && effect->uid == entry.slotUid
+                        && effect->instanceGeneration == entry.instanceGeneration)
+                    {
+                        track = i;
+                        fxIndex = j;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        if (entry.key.target == "master_effect")
+        {
+            for (int i = 0; i < (int) snapshot.masterEffects.size(); ++i)
+            {
+                const auto& effect = snapshot.masterEffects[(size_t) i];
+                if (effect != nullptr
+                    && effect->uid == entry.slotUid
+                    && effect->instanceGeneration == entry.instanceGeneration)
+                {
+                    track = -1;
+                    fxIndex = i;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    template <typename Match>
+    juce::Array<juce::var> closeMatching(Match&& matches,
+                                         const juce::String& reason,
+                                         bool saveBeforeClose)
+    {
+        std::vector<juce::String> windowUids;
+        {
+            const juce::CriticalSection::ScopedLockType lock(windowsLock);
+            for (const auto& entry : windows)
+                if (matches(entry))
+                    windowUids.push_back(entry.windowUid);
+        }
+
+        juce::Array<juce::var> closed;
+        for (const auto& windowUid : windowUids)
+        {
+            juce::String closeError;
+            auto record = closeEntry(windowUid,
+                                     reason,
+                                     saveBeforeClose,
+                                     &closeError);
+            if (! record.isVoid())
+                closed.add(record);
+            else if (closeError.isNotEmpty())
+                std::cerr << "editor close failed: " << closeError << std::endl;
+        }
+        return closed;
+    }
+
+    juce::var closeEntry(const juce::String& windowUid,
+                         const juce::String& reason,
+                         bool saveBeforeClose,
+                         juce::String* outError)
     {
         jassert(juce::MessageManager::getInstance()->isThisTheMessageThread());
 
         Entry entry;
         bool found = false;
+        juce::int64 recordEpoch = 0;
         {
             const juce::CriticalSection::ScopedLockType lock(windowsLock);
-            auto it = std::find_if(windows.begin(), windows.end(), [&key](const Entry& candidate)
+            auto it = std::find_if(windows.begin(), windows.end(), [&windowUid](const Entry& candidate)
             {
-                return candidate.key == key;
+                return candidate.windowUid == windowUid;
             });
             if (it != windows.end())
             {
                 entry = std::move(*it);
                 windows.erase(it);
-                ++closedEpoch;
+                if (reason == "user")
+                    ++closedEpoch;
+                recordEpoch = closedEpoch;
                 found = true;
             }
         }
 
         if (! found)
-            return false;
+        {
+            if (outError != nullptr)
+                *outError = "editor window not found";
+            return {};
+        }
 
         bool savedOk = true;
-        if (entry.statePath.isNotEmpty())
+        bool attemptedSave = false;
+        if (saveBeforeClose && entry.statePath.isNotEmpty())
         {
-            auto* plugin = engine.findPlugin(entry.key.target, entry.key.track, entry.key.fxIndex);
-            if (plugin == nullptr)
+            juce::String pinError;
+            auto pin = engine.pinPlugin(entry.key.target,
+                                        entry.key.track,
+                                        entry.key.fxIndex,
+                                        pinError,
+                                        true,
+                                        200);
+            auto* plugin = pin != nullptr ? pin->getPlugin() : nullptr;
+            if (plugin != nullptr)
             {
-                savedOk = false;
-            }
-            else
-            {
+                attemptedSave = true;
                 juce::String saveError;
                 savedOk = tsov::PluginHost::saveState(*plugin, juce::File(entry.statePath), saveError);
                 if (! savedOk)
                     std::cerr << "editor state save failed: " << saveError << std::endl;
             }
+            else
+            {
+                // Builtin/SF2/audio sources have no VST3 state to persist.
+                savedOk = entry.key.target != "track"
+                       && entry.key.target != "effect"
+                       && entry.key.target != "bus_effect"
+                       && entry.key.target != "master_effect";
+                if (! pinError.isEmpty())
+                    std::cerr << "editor state pin failed: " << pinError << std::endl;
+            }
         }
+
+        auto* record = new juce::DynamicObject();
+        record->setProperty("window_uid", entry.windowUid);
+        record->setProperty("owner_uid", entry.ownerUid);
+        record->setProperty("slot_uid", entry.slotUid);
+        record->setProperty("instance_generation",
+                            (juce::int64) entry.instanceGeneration);
+        record->setProperty("target", entry.key.target);
+        record->setProperty("track", entry.key.track);
+        record->setProperty("fx_index", entry.key.fxIndex);
+        record->setProperty("reason", reason);
+        record->setProperty("plugin", entry.pluginName);
+        record->setProperty("state_path", entry.statePath);
+        record->setProperty("epoch", (juce::int64) recordEpoch);
+        record->setProperty("save_attempted", attemptedSave);
+        record->setProperty("saved_ok", savedOk);
+        const auto recordVar = juce::var(record);
 
         {
             const juce::CriticalSection::ScopedLockType lock(windowsLock);
-            lastSavedPlugin = entry.pluginName;
-            lastSavedStatePath = entry.statePath;
-            lastSavedOk = savedOk;
+            if (reason == "user")
+            {
+                lastSavedPlugin = entry.pluginName;
+                lastSavedStatePath = entry.statePath;
+                lastSavedOk = savedOk;
+            }
+            recentClosed.push_back(recordVar);
+            while (recentClosed.size() > 64)
+                recentClosed.pop_front();
         }
 
         if (entry.window != nullptr)
         {
             entry.window->setVisible(false);
             entry.window->clearContentComponent();
+            entry.window.reset();
         }
-        return true;
+        entry.windowPin.reset();
+        return recordVar;
     }
 
     tsov::MixEngine& engine;
     mutable juce::CriticalSection windowsLock;
     std::vector<Entry> windows;
+    std::deque<juce::var> recentClosed;
+    std::atomic<int> nextWindowSequence { 0 };
     juce::int64 closedEpoch = 0;
     juce::String lastSavedPlugin;
     juce::String lastSavedStatePath;
@@ -1935,9 +2835,20 @@ struct MessageThreadCall
     std::function<void()> function;
     juce::WaitableEvent done;
     juce::String error;
+    std::atomic<bool> cancelled { false };
 };
 
-bool runOnMessageThread(std::function<void()> function, juce::String& error)
+thread_local std::atomic<bool>* activeMessageThreadCancellation = nullptr;
+
+bool messageThreadCallCancelled()
+{
+    return activeMessageThreadCancellation != nullptr
+        && activeMessageThreadCancellation->load(std::memory_order_acquire);
+}
+
+bool runOnMessageThread(std::function<void()> function,
+                        juce::String& error,
+                        int timeoutMs = 15000)
 {
     auto* messageManager = juce::MessageManager::getInstance();
     if (messageManager->isThisTheMessageThread())
@@ -1962,6 +2873,13 @@ bool runOnMessageThread(std::function<void()> function, juce::String& error)
     call->function = std::move(function);
     if (! juce::MessageManager::callAsync([call]
         {
+            if (call->cancelled.load(std::memory_order_acquire))
+            {
+                call->done.signal();
+                return;
+            }
+            auto* previousCancellation = activeMessageThreadCancellation;
+            activeMessageThreadCancellation = &call->cancelled;
             try
             {
                 call->function();
@@ -1974,6 +2892,7 @@ bool runOnMessageThread(std::function<void()> function, juce::String& error)
             {
                 call->error = "unknown exception on message thread";
             }
+            activeMessageThreadCancellation = previousCancellation;
 
             call->done.signal();
         }))
@@ -1982,7 +2901,12 @@ bool runOnMessageThread(std::function<void()> function, juce::String& error)
         return false;
     }
 
-    call->done.wait();
+    if (! call->done.wait(juce::jmax(0, timeoutMs)))
+    {
+        call->cancelled.store(true, std::memory_order_release);
+        error = "message thread timeout";
+        return false;
+    }
     if (call->error.isNotEmpty())
     {
         error = call->error;
@@ -2188,8 +3112,8 @@ int runIpcServer(const juce::String& manifestPath,
         return true;
     };
 
-    auto applyGraph = [&engine, &parseNotes, sampleRate](const juce::var& graphValue,
-                                                         juce::String& error) -> bool
+    auto applyGraph = [&engine, parseNotes, sampleRate](const juce::var& graphValue,
+                                                        juce::String& error) -> bool
     {
         auto* graph = graphValue.getDynamicObject();
         if (graph == nullptr)
@@ -2461,8 +3385,8 @@ int runIpcServer(const juce::String& manifestPath,
         return true;
     };
 
-    auto applyOps = [&engine, &parseNotes, sampleRate](const juce::var& opsValue,
-                                                       juce::String& error) -> bool
+    auto applyOps = [&engine, parseNotes, sampleRate](const juce::var& opsValue,
+                                                      juce::String& error) -> bool
     {
         auto* ops = opsValue.getArray();
         if (ops == nullptr)
@@ -2671,6 +3595,817 @@ int runIpcServer(const juce::String& manifestPath,
         return true;
     };
 
+    const auto manifestBase = manifestPath.isNotEmpty()
+                            ? juce::File(manifestPath).getParentDirectory()
+                            : juce::File::getCurrentWorkingDirectory();
+    auto applyGraphPatch = [&engine,
+                            &editorManager,
+                            manifestBase,
+                            sampleRate,
+                            blockSize](const juce::var& params,
+                                       juce::String& error,
+                                       juce::var& resultValue) -> bool
+    {
+        auto* paramsObject = params.getDynamicObject();
+        if (paramsObject == nullptr)
+        {
+            error = "graph_patch params must be an object";
+            return false;
+        }
+
+        juce::int64 baseGraphRev = -1;
+        if (paramsObject->hasProperty("base_graph_rev"))
+        {
+            const auto value = paramsObject->getProperty("base_graph_rev");
+            if (! varIsNumeric(value)
+                || ! std::isfinite((double) value)
+                || std::floor((double) value) != (double) value)
+            {
+                error = "base_graph_rev must be an integer";
+                return false;
+            }
+            baseGraphRev = (juce::int64) value;
+        }
+        if (baseGraphRev >= 0
+            && (uint64_t) baseGraphRev != engine.graphRevision())
+        {
+            error = "graph revision conflict";
+            return false;
+        }
+
+        auto* ops = paramsObject->getProperty("ops").getArray();
+        if (ops == nullptr)
+        {
+            error = "graph_patch.ops must be an array";
+            return false;
+        }
+
+        tsov::MixEngine::GraphTransaction transaction(engine);
+        if (! transaction.cloneCurrentGraph(error))
+            return false;
+
+        const auto findTrackIndex = [&transaction](const juce::String& uid) -> int
+        {
+            const auto& tracks = transaction.getStagingGraph().tracks;
+            for (int i = 0; i < (int) tracks.size(); ++i)
+                if (tracks[(size_t) i] != nullptr && tracks[(size_t) i]->uid == uid)
+                    return i;
+            return -1;
+        };
+        const auto findBusIndex = [&transaction](const juce::String& uid) -> int
+        {
+            const auto& buses = transaction.getStagingGraph().buses;
+            for (int i = 0; i < (int) buses.size(); ++i)
+                if (buses[(size_t) i] != nullptr && buses[(size_t) i]->uid == uid)
+                    return i;
+            return -1;
+        };
+        const auto findBusIndexByName = [&transaction](const juce::String& name) -> int
+        {
+            const auto& buses = transaction.getStagingGraph().buses;
+            for (int i = 0; i < (int) buses.size(); ++i)
+                if (buses[(size_t) i] != nullptr && buses[(size_t) i]->name == name)
+                    return i;
+            return -1;
+        };
+        const auto effectList = [&transaction](const juce::String& target,
+                                               int ownerIndex)
+            -> std::vector<std::shared_ptr<tsov::MixEngine::EffectSlot>>*
+        {
+            auto& staged = transaction.getStagingGraph();
+            if (target == "effect")
+            {
+                if (ownerIndex < 0 || ownerIndex >= (int) staged.tracks.size())
+                    return nullptr;
+                return &staged.tracks[(size_t) ownerIndex]->effects;
+            }
+            if (target == "bus_effect")
+            {
+                if (ownerIndex < 0 || ownerIndex >= (int) staged.buses.size())
+                    return nullptr;
+                return &staged.buses[(size_t) ownerIndex]->effects;
+            }
+            if (target == "master_effect")
+                return &staged.masterEffects;
+            return nullptr;
+        };
+        const auto findEffectIndex = [&effectList](const juce::String& target,
+                                                   int ownerIndex,
+                                                   const juce::String& slotUid) -> int
+        {
+            auto* effects = effectList(target, ownerIndex);
+            if (effects == nullptr)
+                return -1;
+            for (int i = 0; i < (int) effects->size(); ++i)
+                if ((*effects)[(size_t) i] != nullptr
+                    && (*effects)[(size_t) i]->uid == slotUid)
+                    return i;
+            return -1;
+        };
+        const auto readGeneration = [](const juce::var& opValue,
+                                       uint64_t fallback,
+                                       juce::String& parseError) -> uint64_t
+        {
+            if (! opValue.hasProperty("instance_generation"))
+                return fallback;
+            const auto generationValue = opValue.getProperty("instance_generation", {});
+            if (! varIsNumeric(generationValue)
+                || ! std::isfinite((double) generationValue)
+                || (double) generationValue < 1.0
+                || (double) generationValue
+                   > (double) std::numeric_limits<int64_t>::max()
+                || std::floor((double) generationValue) != (double) generationValue)
+            {
+                parseError = "instance_generation must be a positive integer";
+                return 0;
+            }
+            return (uint64_t) (double) generationValue;
+        };
+
+        std::vector<EditorManager::CloseTarget> closeTargets;
+        std::vector<juce::String> appliedOpIds;
+        std::map<juce::String, uint64_t> newGenerations;
+        auto recordGeneration = [&newGenerations](const juce::String& uid,
+                                                   uint64_t generation)
+        {
+            if (uid.isNotEmpty())
+                newGenerations[uid] = juce::jmax<uint64_t>(1, generation);
+        };
+
+        for (int opIndex = 0; opIndex < ops->size(); ++opIndex)
+        {
+            if (messageThreadCallCancelled())
+            {
+                error = "message thread timeout";
+                return false;
+            }
+            const auto opValue = (*ops)[opIndex];
+            auto* op = opValue.getDynamicObject();
+            if (op == nullptr)
+            {
+                error = "graph_patch.ops[" + juce::String(opIndex) + "] must be an object";
+                return false;
+            }
+            const auto kind = opValue.getProperty("op", {}).toString().toLowerCase();
+            const auto context = "graph_patch.ops[" + juce::String(opIndex) + "]";
+            auto opId = opValue.getProperty("op_id", {}).toString();
+            if (opId.isEmpty())
+                opId = opValue.getProperty("id", {}).toString();
+            if (opId.isEmpty())
+                opId = "op-" + juce::String(opIndex);
+
+            if (kind == "replace_track_source")
+            {
+                const auto trackUid = opValue.getProperty("track_uid", {}).toString();
+                if (trackUid.isEmpty())
+                {
+                    error = context + " requires track_uid";
+                    return false;
+                }
+                const auto currentIndex = findTrackIndex(trackUid);
+                if (currentIndex < 0)
+                {
+                    error = "track uid not found: " + trackUid;
+                    return false;
+                }
+                if (op->hasProperty("expected_index")
+                    && (int) opValue.getProperty("expected_index", {}) != currentIndex)
+                {
+                    error = context + " expected_index does not match track uid";
+                    return false;
+                }
+
+                const auto sourceValue = op->hasProperty("source")
+                                       ? opValue.getProperty("source", {})
+                                       : (op->hasProperty("spec")
+                                          ? opValue.getProperty("spec", {})
+                                          : opValue);
+                MixTrackSpec spec;
+                if (! parseTrackSpecValue(sourceValue,
+                                          manifestBase,
+                                          trackUid,
+                                          context + ".source",
+                                          spec,
+                                          error))
+                    return false;
+                spec.uid = trackUid;
+                const auto requestedGeneration = readGeneration(opValue,
+                                                                spec.generation,
+                                                                error);
+                if (requestedGeneration == 0)
+                    return false;
+                spec.generation = requestedGeneration;
+
+                tsov::MixEngine::StagedTrackSource staged;
+                if (! buildStagedTrackSource(spec,
+                                             sampleRate,
+                                             blockSize,
+                                             false,
+                                             staged,
+                                             error))
+                    return false;
+                if (! transaction.replaceTrackSource(currentIndex,
+                                                     std::move(staged),
+                                                     error))
+                    return false;
+
+                EditorManager::CloseTarget closed;
+                closed.kind = EditorManager::CloseTarget::Kind::trackSource;
+                closed.ownerUid = trackUid;
+                closed.reason = "replaced";
+                closeTargets.push_back(std::move(closed));
+            }
+            else if (kind == "add_track")
+            {
+                const auto specValue = op->hasProperty("spec")
+                                     ? opValue.getProperty("spec", {})
+                                     : opValue;
+                MixTrackSpec spec;
+                const auto defaultUid = "trk-"
+                                      + juce::String((int) transaction.getStagingGraph().tracks.size());
+                if (! parseTrackSpecValue(specValue,
+                                          manifestBase,
+                                          defaultUid,
+                                          context + ".spec",
+                                          spec,
+                                          error))
+                    return false;
+                const auto requestedUid = opValue.getProperty("track_uid", {}).toString();
+                if (requestedUid.isNotEmpty())
+                    spec.uid = requestedUid;
+
+                tsov::MixEngine::StagedTrackSource staged;
+                if (! buildStagedTrackSource(spec,
+                                             sampleRate,
+                                             blockSize,
+                                             false,
+                                             staged,
+                                             error))
+                    return false;
+                const auto atIndex = op->hasProperty("at")
+                                   ? (int) opValue.getProperty("at", {})
+                                   : (int) transaction.getStagingGraph().tracks.size();
+                int insertedIndex = -1;
+                if (! transaction.insertTrack(atIndex,
+                                              std::move(staged),
+                                              insertedIndex,
+                                              error))
+                    return false;
+
+                auto& inserted = transaction.getStagingGraph().tracks[(size_t) insertedIndex];
+                inserted->busName = spec.bus;
+                for (int effectIndex = 0;
+                     effectIndex < (int) spec.effects.size();
+                     ++effectIndex)
+                {
+                    const auto& effectSpec = spec.effects[(size_t) effectIndex];
+                    auto slot = buildStagedEffectSlot(
+                        effectSpec,
+                        sampleRate,
+                        blockSize,
+                        context + ".spec.effects[" + juce::String(effectIndex) + "]",
+                        error);
+                    if (slot == nullptr)
+                        return false;
+                    if (! transaction.insertEffect("effect",
+                                                   insertedIndex,
+                                                   effectIndex,
+                                                   slot,
+                                                   error))
+                        return false;
+                    recordGeneration(effectSpec.uid, slot->instanceGeneration);
+                }
+            }
+            else if (kind == "remove_track")
+            {
+                if (! op->hasProperty("track_uid") && ! op->hasProperty("expected_index"))
+                {
+                    error = context + " requires track_uid or expected_index";
+                    return false;
+                }
+                const auto trackUid = opValue.getProperty("track_uid", {}).toString();
+                const auto index = trackUid.isNotEmpty()
+                                 ? findTrackIndex(trackUid)
+                                 : (int) opValue.getProperty("expected_index", -1);
+                if (index < 0
+                    || index >= (int) transaction.getStagingGraph().tracks.size())
+                {
+                    error = context + " track not found";
+                    return false;
+                }
+                if (op->hasProperty("expected_index")
+                    && (int) opValue.getProperty("expected_index", {}) != index)
+                {
+                    error = context + " expected_index does not match track uid";
+                    return false;
+                }
+                const auto removedUid =
+                    transaction.getStagingGraph().tracks[(size_t) index]->uid;
+                if (! transaction.removeTrack(index, error))
+                    return false;
+
+                EditorManager::CloseTarget closed;
+                closed.kind = EditorManager::CloseTarget::Kind::trackAll;
+                closed.ownerUid = removedUid;
+                closed.reason = "removed";
+                closeTargets.push_back(std::move(closed));
+            }
+            else if (kind == "move_tracks" || kind == "move_track")
+            {
+                std::vector<int> order;
+                if (op->hasProperty("order"))
+                {
+                    auto* orderArray = opValue.getProperty("order", {}).getArray();
+                    if (orderArray == nullptr)
+                    {
+                        error = context + ".order must be an array";
+                        return false;
+                    }
+                    for (const auto& item : *orderArray)
+                    {
+                        if (varIsNumeric(item))
+                        {
+                            order.push_back((int) item);
+                        }
+                        else
+                        {
+                            const auto index = findTrackIndex(item.toString());
+                            if (index < 0)
+                            {
+                                error = context + ".order contains unknown track uid";
+                                return false;
+                            }
+                            order.push_back(index);
+                        }
+                    }
+                }
+                else
+                {
+                    const auto trackUid = opValue.getProperty("track_uid", {}).toString();
+                    const auto from = findTrackIndex(trackUid);
+                    const auto to = (int) opValue.getProperty("to_index", -1);
+                    if (from < 0
+                        || to < 0
+                        || to >= (int) transaction.getStagingGraph().tracks.size())
+                    {
+                        error = context + " requires a valid track_uid/to_index";
+                        return false;
+                    }
+                    for (int i = 0;
+                         i < (int) transaction.getStagingGraph().tracks.size();
+                         ++i)
+                        order.push_back(i);
+                    const auto moved = order[(size_t) from];
+                    order.erase(order.begin() + from);
+                    order.insert(order.begin() + to, moved);
+                }
+                if (! transaction.moveTracks(order, error))
+                    return false;
+            }
+            else if (kind == "insert_effect"
+                     || kind == "replace_effect"
+                     || kind == "replace_bus_effect"
+                     || kind == "remove_effect"
+                     || kind == "reorder_effects")
+            {
+                const auto ownerUid = opValue.getProperty("owner_uid", {}).toString();
+                auto target = opValue.getProperty("target", {}).toString().toLowerCase();
+                if (target == "track" || target == "track_effect")
+                    target = "effect";
+                else if (target == "bus")
+                    target = "bus_effect";
+                else if (target == "master")
+                    target = "master_effect";
+                if (target.isEmpty())
+                {
+                    if (ownerUid == "master")
+                        target = "master_effect";
+                    else if (findTrackIndex(ownerUid) >= 0)
+                        target = "effect";
+                    else if (findBusIndex(ownerUid) >= 0)
+                        target = "bus_effect";
+                }
+                if (target != "effect"
+                    && target != "bus_effect"
+                    && target != "master_effect")
+                {
+                    error = context + " has unknown effect owner target";
+                    return false;
+                }
+
+                int ownerIndex = -1;
+                if (target == "effect")
+                {
+                    ownerIndex = findTrackIndex(ownerUid);
+                    if (ownerIndex < 0)
+                    {
+                        error = context + " track owner not found: " + ownerUid;
+                        return false;
+                    }
+                }
+                else if (target == "bus_effect")
+                {
+                    ownerIndex = findBusIndex(ownerUid);
+                    if (ownerIndex < 0)
+                    {
+                        error = context + " bus owner not found: " + ownerUid;
+                        return false;
+                    }
+                }
+
+                if (kind == "insert_effect")
+                {
+                    const auto slotUid = opValue.getProperty("slot_uid", {}).toString();
+                    if (slotUid.isEmpty())
+                    {
+                        error = context + " requires slot_uid";
+                        return false;
+                    }
+                    const auto effectValue = op->hasProperty("effect")
+                                           ? opValue.getProperty("effect", {})
+                                           : (op->hasProperty("spec")
+                                              ? opValue.getProperty("spec", {})
+                                              : opValue);
+                    MixEffectSpec spec;
+                    if (! parseEffectSpecValue(effectValue,
+                                               manifestBase,
+                                               ownerUid,
+                                               0,
+                                               context + ".effect",
+                                               spec,
+                                               error))
+                        return false;
+                    spec.uid = slotUid;
+                    const auto generation = readGeneration(opValue,
+                                                           spec.generation,
+                                                           error);
+                    if (generation == 0)
+                        return false;
+                    spec.generation = generation;
+
+                    auto slot = buildStagedEffectSlot(spec,
+                                                      sampleRate,
+                                                      blockSize,
+                                                      context + ".effect",
+                                                      error);
+                    if (slot == nullptr)
+                        return false;
+                    const auto atIndex = op->hasProperty("at")
+                                       ? (int) opValue.getProperty("at", {})
+                                       : (int) effectList(target, ownerIndex)->size();
+                    if (! transaction.insertEffect(target,
+                                                   ownerIndex,
+                                                   atIndex,
+                                                   slot,
+                                                   error))
+                        return false;
+                    recordGeneration(spec.uid, slot->instanceGeneration);
+                }
+                else if (kind == "reorder_effects")
+                {
+                    auto* ordered = opValue.getProperty("ordered_slot_uids", {}).getArray();
+                    if (ordered == nullptr)
+                    {
+                        error = context + " requires ordered_slot_uids";
+                        return false;
+                    }
+                    std::vector<int> order;
+                    order.reserve((size_t) ordered->size());
+                    for (const auto& item : *ordered)
+                    {
+                        const auto index = findEffectIndex(target,
+                                                           ownerIndex,
+                                                           item.toString());
+                        if (index < 0)
+                        {
+                            error = context + " ordered_slot_uids contains unknown slot";
+                            return false;
+                        }
+                        order.push_back(index);
+                    }
+                    if (! transaction.reorderEffects(target,
+                                                     ownerIndex,
+                                                     order,
+                                                     error))
+                        return false;
+                }
+                else
+                {
+                    const auto slotUid = opValue.getProperty("slot_uid", {}).toString();
+                    if (slotUid.isEmpty())
+                    {
+                        error = context + " requires slot_uid";
+                        return false;
+                    }
+                    const auto fxIndex = findEffectIndex(target, ownerIndex, slotUid);
+                    if (fxIndex < 0)
+                    {
+                        error = "effect slot uid not found: " + slotUid;
+                        return false;
+                    }
+                    if (op->hasProperty("expected_index")
+                        && (int) opValue.getProperty("expected_index", {}) != fxIndex)
+                    {
+                        error = context + " expected_index does not match slot uid";
+                        return false;
+                    }
+
+                    if (kind == "replace_effect" || kind == "replace_bus_effect")
+                    {
+                        const auto effectValue = op->hasProperty("effect")
+                                               ? opValue.getProperty("effect", {})
+                                               : (op->hasProperty("spec")
+                                                  ? opValue.getProperty("spec", {})
+                                                  : opValue);
+                        MixEffectSpec spec;
+                        if (! parseEffectSpecValue(effectValue,
+                                                   manifestBase,
+                                                   ownerUid,
+                                                   fxIndex,
+                                                   context + ".effect",
+                                                   spec,
+                                                   error))
+                            return false;
+                        spec.uid = slotUid;
+                        const auto generation = readGeneration(opValue,
+                                                               spec.generation,
+                                                               error);
+                        if (generation == 0)
+                            return false;
+                        spec.generation = generation;
+                        auto slot = buildStagedEffectSlot(spec,
+                                                          sampleRate,
+                                                          blockSize,
+                                                          context + ".effect",
+                                                          error);
+                        if (slot == nullptr)
+                            return false;
+                        if (! transaction.replaceEffect(target,
+                                                        ownerIndex,
+                                                        fxIndex,
+                                                        slot,
+                                                        error))
+                            return false;
+                        recordGeneration(spec.uid, slot->instanceGeneration);
+                    }
+                    else if (kind == "remove_effect")
+                    {
+                        if (! transaction.removeEffect(target,
+                                                       ownerIndex,
+                                                       fxIndex,
+                                                       error))
+                            return false;
+                    }
+                    if (kind == "replace_effect"
+                        || kind == "replace_bus_effect"
+                        || kind == "remove_effect")
+                    {
+                        EditorManager::CloseTarget closed;
+                        closed.kind = EditorManager::CloseTarget::Kind::effect;
+                        closed.ownerUid = ownerUid;
+                        closed.slotUid = slotUid;
+                        closed.reason = kind == "remove_effect" ? "removed" : "replaced";
+                        closeTargets.push_back(std::move(closed));
+                    }
+                }
+            }
+            else if (kind == "add_bus")
+            {
+                const auto busValue = op->hasProperty("spec")
+                                    ? opValue.getProperty("spec", {})
+                                    : opValue;
+                auto* busObject = busValue.getDynamicObject();
+                if (busObject == nullptr)
+                {
+                    error = context + ".spec must be an object";
+                    return false;
+                }
+                const auto name = busValue.getProperty("name", {}).toString().trim();
+                if (name.isEmpty())
+                {
+                    error = context + " requires name";
+                    return false;
+                }
+                auto uid = busValue.getProperty("uid", {}).toString().trim();
+                if (uid.isEmpty())
+                    uid = busValue.getProperty("bus_uid", {}).toString().trim();
+                if (uid.isEmpty())
+                    uid = "bus-" + juce::String((int) transaction.getStagingGraph().buses.size());
+                if (busObject->hasProperty("gain")
+                    && (! varIsNumeric(busValue.getProperty("gain", {}))
+                        || ! std::isfinite((double) busValue.getProperty("gain", {}))))
+                {
+                    error = context + ".gain must be finite numeric";
+                    return false;
+                }
+                if (busObject->hasProperty("pan")
+                    && (! varIsNumeric(busValue.getProperty("pan", {}))
+                        || ! std::isfinite((double) busValue.getProperty("pan", {}))))
+                {
+                    error = context + ".pan must be finite numeric";
+                    return false;
+                }
+                const auto gain = busObject->hasProperty("gain")
+                                ? (float) (double) busValue.getProperty("gain", {})
+                                : 1.0f;
+                const auto pan = busObject->hasProperty("pan")
+                               ? (float) (double) busValue.getProperty("pan", {})
+                               : 0.0f;
+                const auto mute = busObject->hasProperty("mute")
+                                ? (bool) busValue.getProperty("mute", {})
+                                : false;
+                int busIndex = -1;
+                if (! transaction.addBus(name,
+                                         gain,
+                                         pan,
+                                         mute,
+                                         busIndex,
+                                         error,
+                                         uid))
+                    return false;
+                if (busObject->hasProperty("effects"))
+                {
+                    auto* effects = busValue.getProperty("effects", {}).getArray();
+                    if (effects == nullptr)
+                    {
+                        error = context + ".effects must be an array";
+                        return false;
+                    }
+                    for (int i = 0; i < effects->size(); ++i)
+                    {
+                        MixEffectSpec effectSpec;
+                        if (! parseEffectSpecValue(
+                                (*effects)[i],
+                                manifestBase,
+                                uid,
+                                i,
+                                context + ".effects[" + juce::String(i) + "]",
+                                effectSpec,
+                                error))
+                            return false;
+                        auto slot = buildStagedEffectSlot(
+                            effectSpec,
+                            sampleRate,
+                            blockSize,
+                            context + ".effects[" + juce::String(i) + "]",
+                            error);
+                        if (slot == nullptr)
+                            return false;
+                        if (! transaction.insertEffect("bus_effect",
+                                                       busIndex,
+                                                       i,
+                                                       slot,
+                                                       error))
+                            return false;
+                        recordGeneration(effectSpec.uid, slot->instanceGeneration);
+                    }
+                }
+            }
+            else if (kind == "remove_bus")
+            {
+                auto busUid = opValue.getProperty("bus_uid", {}).toString().trim();
+                if (busUid.isEmpty())
+                    busUid = opValue.getProperty("uid", {}).toString().trim();
+                auto busIndex = busUid.isNotEmpty()
+                              ? findBusIndex(busUid)
+                              : -1;
+                if (busIndex < 0 && op->hasProperty("name"))
+                    busIndex = findBusIndexByName(opValue.getProperty("name", {}).toString());
+                if (busIndex < 0)
+                {
+                    error = context + " bus not found";
+                    return false;
+                }
+                busUid = transaction.getStagingGraph().buses[(size_t) busIndex]->uid;
+                if (! transaction.removeBus(busIndex, error))
+                    return false;
+
+                EditorManager::CloseTarget closed;
+                closed.kind = EditorManager::CloseTarget::Kind::busAll;
+                closed.ownerUid = busUid;
+                closed.reason = "removed";
+                closeTargets.push_back(std::move(closed));
+            }
+            else
+            {
+                error = "unsupported graph_patch op: " + kind;
+                return false;
+            }
+
+            appliedOpIds.push_back(opId);
+        }
+
+        if (messageThreadCallCancelled())
+        {
+            error = "message thread timeout";
+            return false;
+        }
+
+        {
+            const auto& staged = transaction.getStagingGraph();
+            std::vector<juce::String> ids;
+            const auto checkUnique = [&ids, &error](const juce::String& uid,
+                                                    const juce::String& context)
+            {
+                if (uid.isEmpty())
+                {
+                    error = context + " has an empty uid";
+                    return false;
+                }
+                if (std::find(ids.begin(), ids.end(), uid) != ids.end())
+                {
+                    error = "duplicate graph uid: " + uid;
+                    return false;
+                }
+                ids.push_back(uid);
+                return true;
+            };
+            for (int i = 0; i < (int) staged.tracks.size(); ++i)
+                if (staged.tracks[(size_t) i] == nullptr
+                    || ! checkUnique(staged.tracks[(size_t) i]->uid,
+                                     "staged track " + juce::String(i)))
+                    return false;
+            for (int i = 0; i < (int) staged.buses.size(); ++i)
+                if (staged.buses[(size_t) i] == nullptr
+                    || ! checkUnique(staged.buses[(size_t) i]->uid,
+                                     "staged bus " + juce::String(i)))
+                    return false;
+
+            const auto checkEffects = [&checkUnique](
+                const std::vector<std::shared_ptr<tsov::MixEngine::EffectSlot>>& effects,
+                const juce::String& context)
+            {
+                for (int i = 0; i < (int) effects.size(); ++i)
+                    if (effects[(size_t) i] == nullptr
+                        || ! checkUnique(effects[(size_t) i]->uid,
+                                         context + "[" + juce::String(i) + "]"))
+                        return false;
+                return true;
+            };
+            for (const auto& track : staged.tracks)
+                if (! checkEffects(track->effects, "staged track effect"))
+                    return false;
+            for (const auto& bus : staged.buses)
+                if (! checkEffects(bus->effects, "staged bus effect"))
+                    return false;
+            if (! checkEffects(staged.masterEffects, "staged master effect"))
+                return false;
+        }
+
+        if (engine.graphRevision()
+            != transaction.getStagingGraph().baseRevision)
+        {
+            error = "graph revision conflict";
+            return false;
+        }
+        if (messageThreadCallCancelled())
+        {
+            error = "message thread timeout";
+            return false;
+        }
+
+        const auto closedWindows = editorManager.closeForGraphPatch(closeTargets);
+        uint64_t committedRevision = 0;
+        std::vector<std::shared_ptr<tsov::MixEngine::Track>> retiredTracks;
+        std::vector<std::shared_ptr<tsov::MixEngine::EffectSlot>> retiredEffects;
+        std::vector<std::shared_ptr<tsov::MixEngine::Bus>> retiredBuses;
+        if (! transaction.commit(committedRevision,
+                                 retiredTracks,
+                                 retiredEffects,
+                                 retiredBuses,
+                                 error))
+            return false;
+
+        const auto indexUpdates = editorManager.updateWindowLocations();
+        engine.retireObjects(std::move(retiredTracks),
+                             std::move(retiredEffects),
+                             std::move(retiredBuses));
+
+        auto* result = new juce::DynamicObject();
+        auto transactionId = paramsObject->getProperty("transaction_id").toString().trim();
+        if (transactionId.isEmpty())
+            transactionId = "tx-" + juce::String((juce::int64) committedRevision);
+        result->setProperty("ok", true);
+        result->setProperty("transaction_id", transactionId);
+        result->setProperty("graph_rev", (juce::int64) committedRevision);
+
+        juce::Array<juce::var> appliedArray;
+        for (const auto& id : appliedOpIds)
+            appliedArray.add(id);
+        result->setProperty("applied_op_ids", appliedArray);
+        result->setProperty("closed_windows", closedWindows);
+        result->setProperty("editor_index_updates", indexUpdates);
+
+        auto* generations = new juce::DynamicObject();
+        for (const auto& entry : newGenerations)
+            generations->setProperty(juce::Identifier(entry.first),
+                                     (juce::int64) entry.second);
+        result->setProperty("new_instance_generations", juce::var(generations));
+        result->setProperty("requires_full_rebuild", false);
+        resultValue = juce::var(result);
+        return true;
+    };
+
     std::thread serverThread([&]
     {
         while (running.load())
@@ -2733,6 +4468,8 @@ int runIpcServer(const juce::String& manifestPath,
                             result->setProperty("blockSize", engine.blockSize());
                             result->setProperty("outputLatencySamples", engine.outputLatencySamples());
                             result->setProperty("tracks", engine.trackCount());
+                            result->setProperty("graph_rev",
+                                                (juce::int64) engine.graphRevision());
                             result->setProperty("revision", revision.load());
                             response = makeResponse(id, juce::var(result));
                         }
@@ -2756,12 +4493,40 @@ int runIpcServer(const juce::String& manifestPath,
                         result->setProperty("masterPeakR", engine.masterPeakR());
                         result->setProperty("inputPeak", engine.inputPeak());
                         result->setProperty("revision", revision.load());
+                        result->setProperty("graph_rev",
+                                            (juce::int64) engine.graphRevision());
 
+                        const auto snapshot = engine.currentSnapshot();
                         juce::Array<juce::var> tracks;
                         for (int i = 0; i < engine.trackCount(); ++i)
                         {
                             const auto info = engine.trackInfo(i);
                             auto* track = new juce::DynamicObject();
+                            if (snapshot != nullptr
+                                && i >= 0
+                                && i < (int) snapshot->tracks.size()
+                                && snapshot->tracks[(size_t) i] != nullptr)
+                            {
+                                const auto& controlTrack = *snapshot->tracks[(size_t) i];
+                                track->setProperty("uid", controlTrack.uid);
+                                track->setProperty("source_generation",
+                                                   (juce::int64) controlTrack.sourceGeneration);
+                                juce::Array<juce::var> effects;
+                                for (const auto& effect : controlTrack.effects)
+                                {
+                                    if (effect == nullptr)
+                                        continue;
+                                    auto* effectObject = new juce::DynamicObject();
+                                    effectObject->setProperty("uid", effect->uid);
+                                    effectObject->setProperty(
+                                        "instance_generation",
+                                        (juce::int64) effect->instanceGeneration);
+                                    effectObject->setProperty("name", effect->name);
+                                    effectObject->setProperty("plugin_path", effect->pluginPath);
+                                    effects.add(juce::var(effectObject));
+                                }
+                                track->setProperty("effects", effects);
+                            }
                             track->setProperty("name", info.name);
                             track->setProperty("peak", engine.trackPeak(i));
                             track->setProperty("notes", info.noteCount);
@@ -2776,23 +4541,38 @@ int runIpcServer(const juce::String& manifestPath,
                     }
                     else if (method == "load_graph")
                     {
-                        juce::String uiError;
-                        const auto ran = runOnMessageThread([&]
+                        struct LoadGraphState
                         {
-                            const auto current = revision.load();
-                            const auto expected = (juce::int64) params.getProperty("revision", current + 1);
+                            juce::var params;
+                            juce::var result;
+                            juce::String error;
+                            int code = 0;
+                        };
+                        auto state = std::make_shared<LoadGraphState>();
+                        state->params = params;
+                        auto graphFunction =
+                            std::make_shared<decltype(applyGraph)>(applyGraph);
+                        juce::String uiError;
+                        const auto ran = runOnMessageThread(
+                            [state, graphFunction, &engine, &revision]
+                        {
+                            const auto current = revision.load(std::memory_order_acquire);
+                            const auto expected = (juce::int64) state->params.getProperty(
+                                "revision", current + 1);
                             if (expected < current)
                             {
-                                response = makeError(id, -32001,
-                                                     "stale revision: current=" + juce::String(current));
+                                state->code = -32001;
+                                state->error = "stale revision: current="
+                                             + juce::String(current);
                                 return;
                             }
 
                             juce::String graphError;
-                            const auto graph = params.getProperty("graph", juce::var());
-                            if (! applyGraph(graph, graphError))
+                            const auto graph = state->params.getProperty("graph", juce::var());
+                            if (! (*graphFunction)(graph, graphError))
                             {
-                                response = makeError(id, -32602, graphError);
+                                state->code = -32602;
+                                state->error = graphError;
                                 return;
                             }
 
@@ -2801,30 +4581,53 @@ int runIpcServer(const juce::String& manifestPath,
                             result->setProperty("ok", true);
                             result->setProperty("revision", revision.load());
                             result->setProperty("tracks", engine.trackCount());
-                            response = makeResponse(id, juce::var(result));
+                            result->setProperty("graph_rev",
+                                                (juce::int64) engine.graphRevision());
+                            state->result = juce::var(result);
                         }, uiError);
                         if (! ran)
                             response = makeError(id, -32603, "message thread: " + uiError);
+                        else if (state->code != 0)
+                            response = makeError(id, state->code, state->error);
+                        else
+                            response = makeResponse(id, state->result);
                     }
                     else if (method == "patch")
                     {
-                        juce::String uiError;
-                        const auto ran = runOnMessageThread([&]
+                        struct PatchState
                         {
-                            const auto current = revision.load();
-                            const auto expected = (juce::int64) params.getProperty("revision", current);
+                            juce::var params;
+                            juce::var result;
+                            juce::String error;
+                            int code = 0;
+                        };
+                        auto state = std::make_shared<PatchState>();
+                        state->params = params;
+                        auto opsFunction =
+                            std::make_shared<decltype(applyOps)>(applyOps);
+                        juce::String uiError;
+                        const auto ran = runOnMessageThread(
+                            [state, opsFunction, &engine, &revision]
+                        {
+                            const auto current = revision.load(std::memory_order_acquire);
+                            const auto expected = (juce::int64) state->params.getProperty(
+                                "revision", current);
                             if (expected != current)
                             {
-                                response = makeError(id, -32001,
-                                                     "stale revision: expected=" + juce::String(expected)
-                                                     + " current=" + juce::String(current));
+                                state->code = -32001;
+                                state->error = "stale revision: expected="
+                                             + juce::String(expected)
+                                             + " current=" + juce::String(current);
                                 return;
                             }
 
                             juce::String opError;
-                            if (! applyOps(params.getProperty("ops", juce::var()), opError))
+                            if (! (*opsFunction)(
+                                    state->params.getProperty("ops", juce::var()),
+                                    opError))
                             {
-                                response = makeError(id, -32602, opError);
+                                state->code = -32602;
+                                state->error = opError;
                                 return;
                             }
 
@@ -2832,10 +4635,53 @@ int runIpcServer(const juce::String& manifestPath,
                             auto* result = new juce::DynamicObject();
                             result->setProperty("ok", true);
                             result->setProperty("revision", revision.load());
-                            response = makeResponse(id, juce::var(result));
+                            result->setProperty("graph_rev",
+                                                (juce::int64) engine.graphRevision());
+                            state->result = juce::var(result);
                         }, uiError);
                         if (! ran)
                             response = makeError(id, -32603, "message thread: " + uiError);
+                        else if (state->code != 0)
+                            response = makeError(id, state->code, state->error);
+                        else
+                            response = makeResponse(id, state->result);
+                    }
+                    else if (method == "graph_patch")
+                    {
+                        struct GraphPatchCallState
+                        {
+                            juce::var params;
+                            juce::var result;
+                            juce::String error;
+                            bool ok = false;
+                        };
+                        auto state = std::make_shared<GraphPatchCallState>();
+                        state->params = params;
+                        auto patchFunction =
+                            std::make_shared<decltype(applyGraphPatch)>(applyGraphPatch);
+                        juce::String uiError;
+                        const auto ran = runOnMessageThread([state, patchFunction]
+                        {
+                            state->ok = (*patchFunction)(state->params,
+                                                         state->error,
+                                                         state->result);
+                        }, uiError, 15000);
+                        if (! ran)
+                        {
+                            response = makeError(id, -32603,
+                                                 "message thread: " + uiError);
+                        }
+                        else if (! state->ok)
+                        {
+                            const auto code = state->error == "graph revision conflict"
+                                            ? -32001
+                                            : -32602;
+                            response = makeError(id, code, state->error);
+                        }
+                        else
+                        {
+                            response = makeResponse(id, state->result);
+                        }
                     }
                     else if (method == "transport")
                     {
@@ -2917,7 +4763,7 @@ int runIpcServer(const juce::String& manifestPath,
                         else if (action == "release_device")
                         {
                             juce::String uiError;
-                            const auto ran = runOnMessageThread([&]
+                            const auto ran = runOnMessageThread([&engine]
                             {
                                 engine.stop();
                                 engine.releaseDevice();
@@ -2934,12 +4780,16 @@ int runIpcServer(const juce::String& manifestPath,
                         }
                         else if (action == "acquire_device")
                         {
-                            juce::String openError;
-                            bool opened = false;
-                            juce::String uiError;
-                            const auto ran = runOnMessageThread([&]
+                            struct AcquireState
                             {
-                                opened = engine.openDevice(openError);
+                                bool opened = false;
+                                juce::String error;
+                            };
+                            auto state = std::make_shared<AcquireState>();
+                            juce::String uiError;
+                            const auto ran = runOnMessageThread([state, &engine]
+                            {
+                                state->opened = engine.openDevice(state->error);
                             }, uiError);
                             if (! ran)
                             {
@@ -2947,9 +4797,9 @@ int runIpcServer(const juce::String& manifestPath,
                             }
                             else
                             {
-                                result->setProperty("ok", opened);
-                                if (! opened)
-                                    result->setProperty("error", openError);
+                                result->setProperty("ok", state->opened);
+                                if (! state->opened)
+                                    result->setProperty("error", state->error);
                                 else
                                 {
                                     result->setProperty("sampleRate", engine.sampleRate());
@@ -2975,12 +4825,23 @@ int runIpcServer(const juce::String& manifestPath,
                         }
                         else
                         {
-                            bool ok = false;
-                            juce::String recordError;
-                            juce::String uiError;
-                            const auto ran = runOnMessageThread([&]
+                            struct RecordStartState
                             {
-                                ok = engine.startRecording(juce::File(path), channels, recordError);
+                                juce::String path;
+                                int channels = 1;
+                                bool ok = false;
+                                juce::String error;
+                            };
+                            auto state = std::make_shared<RecordStartState>();
+                            state->path = path;
+                            state->channels = channels;
+                            juce::String uiError;
+                            const auto ran = runOnMessageThread([state, &engine]
+                            {
+                                state->ok = engine.startRecording(
+                                    juce::File(state->path),
+                                    state->channels,
+                                    state->error);
                             }, uiError);
                             if (! ran)
                             {
@@ -2989,10 +4850,10 @@ int runIpcServer(const juce::String& manifestPath,
                             else
                             {
                                 auto* result = new juce::DynamicObject();
-                                result->setProperty("ok", ok);
-                                result->setProperty("path", path);
-                                if (! ok)
-                                    result->setProperty("error", recordError);
+                                result->setProperty("ok", state->ok);
+                                result->setProperty("path", state->path);
+                                if (! state->ok)
+                                    result->setProperty("error", state->error);
                                 response = makeResponse(id, juce::var(result));
                             }
                         }
@@ -3000,7 +4861,7 @@ int runIpcServer(const juce::String& manifestPath,
                     else if (method == "record_stop")
                     {
                         juce::String uiError;
-                        const auto ran = runOnMessageThread([&]
+                        const auto ran = runOnMessageThread([&engine]
                         {
                             engine.stopRecording();
                         }, uiError);
@@ -3033,34 +4894,54 @@ int runIpcServer(const juce::String& manifestPath,
                         const auto statePath = params.getProperty("state_path", {}).toString();
                         juce::String targetError;
                         const auto trackIndex = resolveEffectTargetIndex(params, target, targetError);
-                        EditorManager::OpenResult opened;
-                        juce::String uiError;
+                        struct OpenEditorState
+                        {
+                            juce::String target;
+                            int trackIndex = 0;
+                            int fxIndex = 0;
+                            juce::String statePath;
+                            EditorManager::OpenResult opened;
+                        };
+                        auto state = std::make_shared<OpenEditorState>();
+                        state->target = target;
+                        state->trackIndex = trackIndex;
+                        state->fxIndex = fxIndex;
+                        state->statePath = statePath;
                         if (targetError.isNotEmpty())
                         {
                             response = makeError(id, -32602, targetError);
                         }
                         else
                         {
-                            const auto ran = runOnMessageThread([&]
+                            juce::String uiError;
+                            const auto ran = runOnMessageThread([state, &editorManager]
                             {
-                                opened = editorManager.open(target, trackIndex, fxIndex, statePath);
+                                state->opened = editorManager.open(state->target,
+                                                                   state->trackIndex,
+                                                                   state->fxIndex,
+                                                                   state->statePath);
                             }, uiError);
                             if (! ran)
                             {
                                 response = makeError(id, -32603, "message thread: " + uiError);
                             }
-                            else if (! opened.ok)
+                            else if (! state->opened.ok)
                             {
-                                response = makeError(id, -32602, opened.error);
+                                response = makeError(id, -32602, state->opened.error);
                             }
                             else
                             {
                                 auto* result = new juce::DynamicObject();
                                 result->setProperty("ok", true);
-                                result->setProperty("already_open", opened.alreadyOpen);
-                                result->setProperty("plugin", opened.plugin);
-                                result->setProperty("state_path", opened.statePath);
-                                result->setProperty("window_count", opened.windowCount);
+                                result->setProperty("already_open", state->opened.alreadyOpen);
+                                result->setProperty("plugin", state->opened.plugin);
+                                result->setProperty("state_path", state->opened.statePath);
+                                result->setProperty("window_uid", state->opened.windowUid);
+                                result->setProperty("owner_uid", state->opened.ownerUid);
+                                result->setProperty("slot_uid", state->opened.slotUid);
+                                result->setProperty("instance_generation",
+                                                    (juce::int64) state->opened.instanceGeneration);
+                                result->setProperty("window_count", state->opened.windowCount);
                                 response = makeResponse(id, juce::var(result));
                             }
                         }
@@ -3074,17 +4955,32 @@ int runIpcServer(const juce::String& manifestPath,
                             : (int) params.getProperty("track", -1);
                         const auto fxIndex = (int) params.getProperty("fx_index", -1);
                         const auto all = (bool) params.getProperty("all", false);
-                        int closed = 0;
-                        juce::String uiError;
+                        struct CloseEditorState
+                        {
+                            juce::String target;
+                            int trackIndex = -1;
+                            int fxIndex = -1;
+                            bool all = false;
+                            int closed = 0;
+                        };
+                        auto state = std::make_shared<CloseEditorState>();
+                        state->target = target;
+                        state->trackIndex = trackIndex;
+                        state->fxIndex = fxIndex;
+                        state->all = all;
                         if (targetError.isNotEmpty())
                         {
                             response = makeError(id, -32602, targetError);
                         }
                         else
                         {
-                            const auto ran = runOnMessageThread([&]
+                            juce::String uiError;
+                            const auto ran = runOnMessageThread([state, &editorManager]
                             {
-                                closed = editorManager.close(target, trackIndex, fxIndex, all);
+                                state->closed = editorManager.close(state->target,
+                                                                    state->trackIndex,
+                                                                    state->fxIndex,
+                                                                    state->all);
                             }, uiError);
                             if (! ran)
                             {
@@ -3094,7 +4990,7 @@ int runIpcServer(const juce::String& manifestPath,
                             {
                                 auto* result = new juce::DynamicObject();
                                 result->setProperty("ok", true);
-                                result->setProperty("closed", closed);
+                                result->setProperty("closed", state->closed);
                                 result->setProperty("window_count", (int) editorManager.statusObject()
                                                                      .getProperty("count", 0));
                                 response = makeResponse(id, juce::var(result));
@@ -3103,14 +4999,14 @@ int runIpcServer(const juce::String& manifestPath,
                     }
                     else if (method == "editor_status")
                     {
-                        juce::var editorStatus;
+                        auto editorStatus = std::make_shared<juce::var>();
                         juce::String uiError;
-                        const auto ran = runOnMessageThread([&]
+                        const auto ran = runOnMessageThread([editorStatus, &editorManager]
                         {
-                            editorStatus = editorManager.statusObject();
+                            *editorStatus = editorManager.statusObject();
                         }, uiError);
                         response = ran
-                            ? makeResponse(id, editorStatus)
+                            ? makeResponse(id, *editorStatus)
                             : makeError(id, -32603, "message thread: " + uiError);
                     }
                     else if (method == "apply_params")
@@ -3120,52 +5016,78 @@ int runIpcServer(const juce::String& manifestPath,
                         const auto values = params.getProperty(juce::Identifier("params"), {});
                         juce::String targetError;
                         const auto trackIndex = resolveEffectTargetIndex(params, target, targetError);
-                        juce::String pluginName;
-                        juce::String uiError;
-                        auto builtinApplied = false;
+                        struct ApplyParamsState
+                        {
+                            juce::String target;
+                            int trackIndex = -1;
+                            int fxIndex = 0;
+                            juce::var values;
+                            juce::String pluginName;
+                            juce::String error;
+                            bool builtinApplied = false;
+                        };
+                        auto state = std::make_shared<ApplyParamsState>();
+                        state->target = target;
+                        state->trackIndex = trackIndex;
+                        state->fxIndex = fxIndex;
+                        state->values = values;
                         if (targetError.isNotEmpty())
                         {
                             response = makeError(id, -32602, targetError);
                         }
                         else
                         {
-                            const auto ran = runOnMessageThread([&]
+                            juce::String uiError;
+                            const auto ran = runOnMessageThread([state, &engine]
                             {
-                                juce::String builtinError;
-                                if (engine.setBuiltinEffectParams(target, trackIndex, fxIndex, values, builtinError))
+                                juce::String pinError;
+                                auto pin = engine.pinPlugin(state->target,
+                                                            state->trackIndex,
+                                                            state->fxIndex,
+                                                            pinError,
+                                                            true,
+                                                            200);
+                                if (pin == nullptr || ! pin->isValid())
                                 {
-                                    pluginName = "builtin";
-                                    builtinApplied = true;
-                                    return;
-                                }
-                                if (builtinError.isNotEmpty())
-                                {
-                                    uiError = builtinError;
+                                    state->error = "plugin not found";
                                     return;
                                 }
 
-                                juce::String outName;
-                                auto* plugin = engine.findPlugin(target, trackIndex, fxIndex, &outName);
-                                if (plugin == nullptr)
+                                auto* slot = pin->getEffectSlot();
+                                if (slot != nullptr && slot->builtin != nullptr)
                                 {
-                                    uiError = "plugin not found";
+                                    slot->builtin->setParams(state->values);
+                                    state->pluginName = slot->name;
+                                    state->builtinApplied = true;
                                     return;
                                 }
-                                pluginName = outName;
+
+                                auto* plugin = pin->getPlugin();
+                                if (plugin == nullptr)
+                                {
+                                    state->error = "plugin not found";
+                                    return;
+                                }
+                                if (state->target == "track" && pin->getTrack() != nullptr)
+                                    state->pluginName = pin->getTrack()->name;
+                                else if (slot != nullptr)
+                                    state->pluginName = slot->name;
                                 juce::String paramsError;
-                                if (! tsov::PluginHost::applyParams(*plugin, values, paramsError))
-                                    uiError = paramsError;
+                                if (! tsov::PluginHost::applyParams(*plugin,
+                                                                   state->values,
+                                                                   paramsError))
+                                    state->error = paramsError;
                             }, uiError);
                             if (! ran)
                                 response = makeError(id, -32603, "message thread: " + uiError);
-                            else if (uiError.isNotEmpty())
-                                response = makeError(id, -32602, uiError);
+                            else if (state->error.isNotEmpty())
+                                response = makeError(id, -32602, state->error);
                             else
                             {
                                 auto* result = new juce::DynamicObject();
                                 result->setProperty("ok", true);
-                                result->setProperty("plugin", pluginName);
-                                result->setProperty("builtin", builtinApplied);
+                                result->setProperty("plugin", state->pluginName);
+                                result->setProperty("builtin", state->builtinApplied);
                                 response = makeResponse(id, juce::var(result));
                             }
                         }
@@ -3177,43 +5099,68 @@ int runIpcServer(const juce::String& manifestPath,
                         const auto path = params.getProperty("path", {}).toString();
                         juce::String targetError;
                         const auto trackIndex = resolveEffectTargetIndex(params, target, targetError);
-                        juce::String pluginName;
-                        juce::String uiError;
+                        struct SaveStateState
+                        {
+                            juce::String target;
+                            int trackIndex = -1;
+                            int fxIndex = 0;
+                            juce::String path;
+                            juce::String pluginName;
+                            juce::String error;
+                        };
+                        auto state = std::make_shared<SaveStateState>();
+                        state->target = target;
+                        state->trackIndex = trackIndex;
+                        state->fxIndex = fxIndex;
+                        state->path = path;
                         if (targetError.isNotEmpty())
                         {
                             response = makeError(id, -32602, targetError);
                         }
                         else
                         {
-                            const auto ran = runOnMessageThread([&]
+                            juce::String uiError;
+                            const auto ran = runOnMessageThread([state, &engine]
                             {
-                                if (path.isEmpty())
+                                if (state->path.isEmpty())
                                 {
-                                    uiError = "state path required";
+                                    state->error = "state path required";
                                     return;
                                 }
-                                juce::String outName;
-                                auto* plugin = engine.findPlugin(target, trackIndex, fxIndex, &outName);
+                                juce::String pinError;
+                                auto pin = engine.pinPlugin(state->target,
+                                                            state->trackIndex,
+                                                            state->fxIndex,
+                                                            pinError,
+                                                            true,
+                                                            200);
+                                auto* plugin = pin != nullptr ? pin->getPlugin() : nullptr;
                                 if (plugin == nullptr)
                                 {
-                                    uiError = "plugin not found";
+                                    state->error = "plugin not found";
                                     return;
                                 }
-                                pluginName = outName;
+                                auto* slot = pin->getEffectSlot();
+                                if (state->target == "track" && pin->getTrack() != nullptr)
+                                    state->pluginName = pin->getTrack()->name;
+                                else if (slot != nullptr)
+                                    state->pluginName = slot->name;
                                 juce::String saveError;
-                                if (! tsov::PluginHost::saveState(*plugin, juce::File(path), saveError))
-                                    uiError = saveError;
+                                if (! tsov::PluginHost::saveState(*plugin,
+                                                                 juce::File(state->path),
+                                                                 saveError))
+                                    state->error = saveError;
                             }, uiError);
                             if (! ran)
                                 response = makeError(id, -32603, "message thread: " + uiError);
-                            else if (uiError.isNotEmpty())
-                                response = makeError(id, -32602, uiError);
+                            else if (state->error.isNotEmpty())
+                                response = makeError(id, -32602, state->error);
                             else
                             {
                                 auto* result = new juce::DynamicObject();
                                 result->setProperty("ok", true);
-                                result->setProperty("plugin", pluginName);
-                                result->setProperty("path", path);
+                                result->setProperty("plugin", state->pluginName);
+                                result->setProperty("path", state->path);
                                 response = makeResponse(id, juce::var(result));
                             }
                         }
@@ -3225,43 +5172,68 @@ int runIpcServer(const juce::String& manifestPath,
                         const auto path = params.getProperty("path", {}).toString();
                         juce::String targetError;
                         const auto trackIndex = resolveEffectTargetIndex(params, target, targetError);
-                        juce::String pluginName;
-                        juce::String uiError;
+                        struct LoadStateState
+                        {
+                            juce::String target;
+                            int trackIndex = -1;
+                            int fxIndex = 0;
+                            juce::String path;
+                            juce::String pluginName;
+                            juce::String error;
+                        };
+                        auto state = std::make_shared<LoadStateState>();
+                        state->target = target;
+                        state->trackIndex = trackIndex;
+                        state->fxIndex = fxIndex;
+                        state->path = path;
                         if (targetError.isNotEmpty())
                         {
                             response = makeError(id, -32602, targetError);
                         }
                         else
                         {
-                            const auto ran = runOnMessageThread([&]
+                            juce::String uiError;
+                            const auto ran = runOnMessageThread([state, &engine]
                             {
-                                if (path.isEmpty())
+                                if (state->path.isEmpty())
                                 {
-                                    uiError = "state path required";
+                                    state->error = "state path required";
                                     return;
                                 }
-                                juce::String outName;
-                                auto* plugin = engine.findPlugin(target, trackIndex, fxIndex, &outName);
+                                juce::String pinError;
+                                auto pin = engine.pinPlugin(state->target,
+                                                            state->trackIndex,
+                                                            state->fxIndex,
+                                                            pinError,
+                                                            true,
+                                                            200);
+                                auto* plugin = pin != nullptr ? pin->getPlugin() : nullptr;
                                 if (plugin == nullptr)
                                 {
-                                    uiError = "plugin not found";
+                                    state->error = "plugin not found";
                                     return;
                                 }
-                                pluginName = outName;
+                                auto* slot = pin->getEffectSlot();
+                                if (state->target == "track" && pin->getTrack() != nullptr)
+                                    state->pluginName = pin->getTrack()->name;
+                                else if (slot != nullptr)
+                                    state->pluginName = slot->name;
                                 juce::String loadError;
-                                if (! tsov::PluginHost::loadState(*plugin, juce::File(path), loadError))
-                                    uiError = loadError;
+                                if (! tsov::PluginHost::loadState(*plugin,
+                                                                 juce::File(state->path),
+                                                                 loadError))
+                                    state->error = loadError;
                             }, uiError);
                             if (! ran)
                                 response = makeError(id, -32603, "message thread: " + uiError);
-                            else if (uiError.isNotEmpty())
-                                response = makeError(id, -32602, uiError);
+                            else if (state->error.isNotEmpty())
+                                response = makeError(id, -32602, state->error);
                             else
                             {
                                 auto* result = new juce::DynamicObject();
                                 result->setProperty("ok", true);
-                                result->setProperty("plugin", pluginName);
-                                result->setProperty("path", path);
+                                result->setProperty("plugin", state->pluginName);
+                                result->setProperty("path", state->path);
                                 response = makeResponse(id, juce::var(result));
                             }
                         }
@@ -3273,17 +5245,21 @@ int runIpcServer(const juce::String& manifestPath,
                         const auto bypass = (bool) params.getProperty("bypass", false);
                         juce::String targetError;
                         const auto trackIndex = resolveEffectTargetIndex(params, target, targetError);
-                        bool ok = false;
-                        juce::String uiError;
+                        auto ok = std::make_shared<bool>(false);
                         if (targetError.isNotEmpty())
                         {
                             response = makeError(id, -32602, targetError);
                         }
                         else
                         {
-                            const auto ran = runOnMessageThread([&]
+                            juce::String uiError;
+                            const auto ran = runOnMessageThread(
+                                [ok, &engine, target, trackIndex, fxIndex, bypass]
                             {
-                                ok = engine.setEffectBypass(target, trackIndex, fxIndex, bypass);
+                                *ok = engine.setEffectBypass(target,
+                                                             trackIndex,
+                                                             fxIndex,
+                                                             bypass);
                             }, uiError);
                             if (! ran)
                             {
@@ -3292,12 +5268,12 @@ int runIpcServer(const juce::String& manifestPath,
                             else
                             {
                                 auto* result = new juce::DynamicObject();
-                                result->setProperty("ok", ok);
+                                result->setProperty("ok", *ok);
                                 result->setProperty("target", target);
                                 result->setProperty("track", trackIndex);
                                 result->setProperty("fx_index", fxIndex);
                                 result->setProperty("bypass", bypass);
-                                if (! ok)
+                                if (! *ok)
                                     result->setProperty("error", "effect not found");
                                 response = makeResponse(id, juce::var(result));
                             }
@@ -3306,7 +5282,8 @@ int runIpcServer(const juce::String& manifestPath,
                     else if (method == "shutdown")
                     {
                         juce::String uiError;
-                        const auto ran = runOnMessageThread([&]
+                        const auto ran = runOnMessageThread(
+                            [&editorManager, &engine, &running, &listener]
                         {
                             editorManager.closeAll();
                             engine.stop();
