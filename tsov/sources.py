@@ -169,7 +169,20 @@ _COLD_SILENT_HINTS = (
     ("m-tron", "流式采样冷挂首遍可能衰减/静音：建议挂载预设或重渲热身"),
     ("kontakt", "空壳采样器：未载入音色库 state 前默认静音"),
     ("ssdsampler", "空壳鼓采样器：未载入鼓组 state 前默认静音"),
+    ("bbc symphony", "空壳管弦采样器：未载入乐器 .state 预设前默认静音（须先 open_instrument_editor 选好声部存 .state 卡）"),
 )
+
+_SEARCH_ALIASES: tuple[tuple[str, str], ...] = (
+    ("agml", "ample guitar m lite acoustic guitar martin steel string 木吉他 吉他"),
+    ("abpl", "ample bass p lite electric bass 电贝斯 贝斯"),
+    ("pianophysics", "finalencore acoustic piano upright grand 钢琴 原声钢琴"),
+    ("bbc symphony", "spitfire bbc discover orchestra strings brass woodwinds percussion 管弦 弦乐"),
+)
+
+
+def _search_aliases_for(src: "Source") -> str:
+    head = f"{src.name} {src.path}".lower()
+    return " ".join(words for key, words in _SEARCH_ALIASES if key in head)
 
 
 def infer_source_role(src: "Source") -> str:
@@ -265,9 +278,13 @@ def infer_query_gap_hint(query: str, role: str, matched_items: list["Source"]) -
                 "纯男声请选 choir-MALE-sustain（A2–G4）"
             )
     if any(w in q for w in _GUITAR_QUERY_WORDS):
+        is_electric = "electric" in q or "电吉他" in q
         has_direct_guitar = any(
             infer_source_role(s) == "instrument" and s.kind in ("vst3", "sfz")
-            and "guitar" in f"{s.name} {s.path}".lower()
+            and (
+                "guitar" in f"{s.name} {s.path}".lower()
+                or (not is_electric and "agml" in f"{s.name} {s.path}".lower())
+            )
             for s in matched_items
         )
         if not has_direct_guitar:
@@ -386,7 +403,7 @@ class SourceLibrary:
                 continue
             if favorites_only and not src.favorite:
                 continue
-            blob = " ".join((src.name, src.path, src.class_id, " ".join(src.tags))).lower()
+            blob = " ".join((src.name, src.path, src.class_id, " ".join(src.tags), _search_aliases_for(src))).lower()
             if q and q not in blob:
                 continue
             rows.append(src)

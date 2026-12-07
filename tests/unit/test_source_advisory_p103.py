@@ -45,6 +45,46 @@ def test_infer_source_advisory_and_list_sources_gap_hint(tmp_path, monkeypatch):
     assert "Guitar Rig 7" in d_guitar.get("gap_hint", "")
 
 
+def test_bbc_cold_silent_and_agml_guitar_search_aliases(tmp_path, monkeypatch):
+    src_path = tmp_path / "sources.json"
+    lib = SourceLibrary(path=src_path, roots=[])
+    lib.sources = {
+        "vst3:bbc": Source(
+            id="vst3:bbc", kind="vst3", name="BBC Symphony Orchestra (64 Bit)",
+            path="C:/Program Files/Common Files/VST3/BBC Symphony Orchestra (64 Bit).vst3",
+        ),
+        "vst3:agml": Source(
+            id="vst3:agml", kind="vst3", name="AGML",
+            path="C:/Program Files/Common Files/VST3/AGML.vst3",
+        ),
+        "vst3:piano": Source(
+            id="vst3:piano", kind="vst3", name="PianoPhysics",
+            path="C:/Program Files/Common Files/VST3/PianoPhysics.vst3",
+        ),
+    }
+    lib.save()
+    monkeypatch.setenv("TSOV_SOURCES_PATH", str(src_path))
+
+    d_default = json.loads(tool_list_sources({"query": ""}))
+    ids_default = {it["id"] for it in d_default["items"]}
+    assert "vst3:bbc" not in ids_default
+    assert "vst3:agml" in ids_default
+
+    d_traps = json.loads(tool_list_sources({"query": "bbc", "include_traps": True}))
+    bbc_item = next(it for it in d_traps["items"] if it["id"] == "vst3:bbc")
+    assert bbc_item["trap"] == "cold_silent"
+
+    d_agml = json.loads(tool_list_sources({"query": "guitar"}))
+    assert [it["id"] for it in d_agml["items"]] == ["vst3:agml"]
+    assert "gap_hint" not in d_agml
+
+    d_eguitar = json.loads(tool_list_sources({"query": "electric guitar"}))
+    assert "gap_hint" in d_eguitar
+
+    d_piano = json.loads(tool_list_sources({"query": "FinalEncore"}))
+    assert [it["id"] for it in d_piano["items"]] == ["vst3:piano"]
+
+
 def test_scan_range_warnings_detects_choir_mixed_split_crossing(tmp_path, monkeypatch):
     # 1. 跨越 G4 (MIDI 67) -> 产出 register_split_crossing
     sc_cross = Score(
