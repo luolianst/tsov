@@ -256,6 +256,79 @@ def _apply_remove_bus(score: Score, c: EditCommand) -> str | None:
     return None
 
 
+def _apply_set_bus_mix(score: Score, c: EditCommand) -> str | None:
+    """value = {name | bus | ref, volume?, pan?, mute?}——设置普通总线或 master。
+
+    先校验全部字段，再统一落值。``volume`` / ``pan`` 接受数值，``mute`` 必须是
+    真正的布尔值；修改项至少给一个。``master`` 是 ``score.master`` 的隐式路由，
+    不出现在 ``score.buses`` 中。
+    """
+
+    v = c.value
+    if not isinstance(v, dict):
+        return "set_bus_mix value 需 {name|bus|ref, volume?, pan?, mute?}"
+    known = ("name", "bus", "ref", "volume", "pan", "mute")
+    for key in v:
+        if key not in known:
+            return f"set_bus_mix 未知键：{key!r}（可用：{', '.join(known)}）"
+
+    supplied_names = [
+        str(v[key]).strip()
+        for key in ("name", "bus", "ref")
+        if key in v and v[key] is not None
+    ]
+    if not supplied_names:
+        return "set_bus_mix 需要 name（兼容别名 bus / ref）"
+    name = supplied_names[0]
+    if not name:
+        return "set_bus_mix name 不能为空"
+    if any(candidate != name for candidate in supplied_names[1:]):
+        return "set_bus_mix name / bus / ref 不一致"
+
+    if name == "master":
+        target = getattr(score, "master", None)
+        if target is None:
+            return "master 不存在"
+    else:
+        target = next(
+            (bus for bus in (getattr(score, "buses", None) or []) if bus.name == name),
+            None,
+        )
+        if target is None:
+            available = ["master", *sorted(bus.name for bus in (getattr(score, "buses", None) or []))]
+            return f"未知总线：{name!r}（可用：{', '.join(available)}）"
+
+    mod_keys = ("volume", "pan", "mute")
+    if not any(key in v for key in mod_keys):
+        return "set_bus_mix 至少需要 volume / pan / mute 之一"
+
+    patch: dict[str, float | bool] = {}
+    for key, lo, hi in (("volume", 0.0, 2.0), ("pan", -1.0, 1.0)):
+        if key not in v:
+            continue
+        raw = v[key]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return f"set_bus_mix {key} 非法：{raw!r}"
+        value = float(raw)
+        if not (lo <= value <= hi):
+            return f"set_bus_mix {key} 越界（{lo}~{hi}）：{value}"
+        patch[key] = round(value, 4)
+    if "mute" in v:
+        if not isinstance(v["mute"], bool):
+            return f"set_bus_mix mute 非法：{v['mute']!r}"
+        patch["mute"] = v["mute"]
+
+    if "volume" in patch:
+        target.volume = float(patch["volume"])
+    if "pan" in patch:
+        target.pan = float(patch["pan"])
+    if "mute" in patch:
+        # Bus currently has no persisted mute field (ADR-0005 schema); keep the
+        # live object compatible with score_to_graph()'s getattr-based read.
+        target.mute = bool(patch["mute"])
+    return None
+
+
 
 def _apply_remove_track(score: Score, c: EditCommand) -> str | None:
     """track = 索引；删轨并同步清理引用（该轨 track 层书签；文件夹变空时连 folder 书签）。"""

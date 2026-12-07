@@ -14,6 +14,26 @@ from pathlib import Path
 from ..host import Project
 
 
+def _automation_counts(automation: dict | None) -> dict[str, int]:
+    """automation {param: points} → {param: point_count}。"""
+    counts: dict[str, int] = {}
+    for param, points in (automation or {}).items():
+        try:
+            count = len(points)
+        except TypeError:
+            continue
+        if count:
+            counts[str(param)] = count
+    return counts
+
+
+def _effects_data(effects) -> list[dict]:
+    return [
+        effect.to_dict() if hasattr(effect, "to_dict") else dict(effect)
+        for effect in (effects or [])
+    ]
+
+
 class McpError(Exception):
     """MCP 工具层可读错误（→ isError 文本；不吞信息）。"""
 
@@ -104,23 +124,70 @@ class ProjectStore:
         """结构化摘要：速度/调号/轨道清单/音符总数/文件夹（agent 友好）。"""
         proj = self.get_project(name)
         score = proj.score
+        master = getattr(score, "master", None)
         return {
             "name": proj.name,
             "title": str(getattr(score, "title", "") or proj.name),
             "tempo": float(getattr(score, "tempo", 120.0) or 120.0),
+            "time_signature": str(getattr(score, "time_signature", "4/4") or "4/4"),
             "keys": [str(k.key) for k in (getattr(score, "key_candidates", None) or [])],
             "tracks": [
                 {
-                    "index": i,
-                    "name": t.name,
-                    "kind": str(getattr(t, "kind", "midi") or "midi"),
-                    "program": t.instrument.program,
-                    "notes": len(t.notes),
+                    **{
+                        "index": i,
+                        "name": t.name,
+                        "kind": str(getattr(t, "kind", "midi") or "midi"),
+                        "program": t.instrument.program,
+                        "notes": len(t.notes),
+                        "bus": str(getattr(t, "bus", "master") or "master"),
+                        "sends": {
+                            str(bus): float(amount)
+                            for bus, amount in (getattr(t, "sends", None) or {}).items()
+                        },
+                        "folder": str(getattr(t, "folder", "") or ""),
+                        "automation": _automation_counts(getattr(t, "automation", None)),
+                    },
+                    **(
+                        {
+                            "parts": [
+                                {
+                                    "id": part.id,
+                                    "start": float(part.start),
+                                    "length": float(part.length),
+                                    "notes": len(part.notes),
+                                }
+                                for part in t.parts
+                            ]
+                        }
+                        if getattr(t, "parts", None) is not None
+                        else {}
+                    ),
                 }
                 for i, t in enumerate(score.tracks)
             ],
             "notes_total": sum(len(t.notes) for t in score.tracks),
             "folders": dict(getattr(score, "folders", None) or {}),
+            "buses": [
+                {
+                    "name": str(bus.name),
+                    "volume": float(bus.volume),
+                    "pan": float(bus.pan),
+                    "mute": bool(getattr(bus, "mute", False)),
+                    "effects": _effects_data(getattr(bus, "effects", None)),
+                    "automation": _automation_counts(getattr(bus, "automation", None)),
+                }
+                for bus in (getattr(score, "buses", None) or [])
+            ],
+            "master": (
+                {
+                    "volume": float(master.volume),
+                    "pan": float(master.pan),
+                    "effects": _effects_data(getattr(master, "effects", None)),
+                    "automation": _automation_counts(getattr(master, "automation", None)),
+                }
+                if master is not None
+                else None
+            ),
             "root": str(proj.root),
         }
 

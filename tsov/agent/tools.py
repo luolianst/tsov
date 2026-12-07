@@ -25,6 +25,43 @@ _SUMMARY_NOTE_CAP = 80  # load_score 每个轨最多列出的音符数（防超�
 # ---------------------------------------------------------------------------
 
 
+def _automation_counts(automation: dict | None) -> dict[str, int]:
+    """automation {param: points} → {param: point_count}（忽略空/坏曲线）。"""
+    counts: dict[str, int] = {}
+    for param, points in (automation or {}).items():
+        try:
+            count = len(points)
+        except TypeError:
+            continue
+        if count:
+            counts[str(param)] = count
+    return counts
+
+
+def _effect_types(effects) -> str:
+    return ",".join(str(getattr(effect, "type", "") or "?") for effect in (effects or []))
+
+
+def _parts_summary(parts) -> str:
+    return json.dumps(
+        [
+            {
+                "id": str(part.id),
+                "start": float(part.start),
+                "length": float(part.length),
+                "notes": len(part.notes),
+            }
+            for part in parts
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _has_automation(automation: dict | None) -> bool:
+    return bool(_automation_counts(automation))
+
+
 def _score_from_path(score_path: str):
     from ..core.score import Score
 
@@ -50,9 +87,60 @@ def tool_load_score(args: dict) -> str:
         raise ValueError(f"不是 JSON 文件（{e}）；文本文件请用 read_text 读取") from None
     lines = [f"score: {score.title or '(无标题)'} tempo={score.tempo} sig={score.time_signature} "
              f"keys={[k.key for k in score.key_candidates]} tracks={len(score.tracks)}"]
+    if score.buses:
+        bus_summaries = []
+        for bus in score.buses:
+            auto = _automation_counts(getattr(bus, "automation", None))
+            auto_text = ",".join(f"{param}:{count}" for param, count in auto.items()) or "-"
+            bus_summaries.append(
+                f"{bus.name}(volume={float(bus.volume):g},pan={float(bus.pan):g},"
+                f"mute={bool(getattr(bus, 'mute', False))},"
+                f"effects={_effect_types(getattr(bus, 'effects', None)) or '-'},auto={auto_text})"
+            )
+        lines.append(f"buses: {'; '.join(bus_summaries)}")
+    master = getattr(score, "master", None)
+    if (
+        master is not None
+        and (
+            abs(float(master.volume) - 1.0) > 1e-9
+            or abs(float(master.pan)) > 1e-9
+            or bool(getattr(master, "effects", None))
+            or _has_automation(getattr(master, "automation", None))
+        )
+    ):
+        auto = _automation_counts(getattr(master, "automation", None))
+        auto_text = ",".join(f"{param}:{count}" for param, count in auto.items()) or "-"
+        lines.append(
+            f"master: volume={float(master.volume):g},pan={float(master.pan):g},"
+            f"effects={_effect_types(getattr(master, 'effects', None)) or '-'},auto={auto_text}"
+        )
     for ti, track in enumerate(score.tracks):
         lines.append(f"track[{ti}] name={track.name!r} program={track.instrument.program!r} "
                      f"volume={track.instrument.volume} notes={len(track.notes)}")
+        parts = getattr(track, "parts", None)
+        parts_need_summary = bool(parts) and (len(parts) > 1 or float(parts[0].start) != 0.0)
+        auto = _automation_counts(getattr(track, "automation", None))
+        if (
+            str(getattr(track, "bus", "master") or "master") != "master"
+            or bool(getattr(track, "sends", None))
+            or bool(getattr(track, "folder", ""))
+            or bool(auto)
+            or parts_need_summary
+        ):
+            sends = json.dumps(
+                {str(name): float(amount) for name, amount in (getattr(track, "sends", None) or {}).items()},
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            meta = (
+                f"  meta: bus={str(getattr(track, 'bus', 'master') or 'master')!r} "
+                f"sends={sends} folder={str(getattr(track, 'folder', '') or '')!r} "
+                f"auto={json.dumps(auto, ensure_ascii=False, sort_keys=True, separators=(',', ':'))}"
+            )
+            if parts_need_summary:
+                meta += f" parts={_parts_summary(parts)}"
+            lines.append(meta)
         for i, n in enumerate(track.notes):
             if i >= _SUMMARY_NOTE_CAP:
                 lines.append(f"  …共 {len(track.notes)} 音，其余省略")

@@ -94,7 +94,8 @@ READ_REGISTRY_TOOLS = (
 )
 WRITE_REGISTRY_TOOLS = (
     "edit_score", "set_tempo", "create_track", "write_notes", "duplicate_bars",
-    "set_track_mix", "apply_effect", "fx", "apply_pattern", "remove_track", "rename_track",
+    "set_track_mix", "set_automation", "manage_routing", "import_midi",
+    "apply_effect", "fx", "apply_pattern", "remove_track", "rename_track",
     "mount_source",
     "freeze_track", "unfreeze_track",
     "set_instrument_param", "load_instrument_preset", "open_instrument_editor",
@@ -263,6 +264,7 @@ def build_server(store: ProjectStore) -> Server:
                     "score_path": str(work_in),
                     "output": str(work_out),
                     "_live_project": proj_name,
+                    "_repo_root": str(store.repo_root),
                 }
                 if "path" not in _KEEP_PROPS.get(name, ()):
                     hargs.pop("path", None)

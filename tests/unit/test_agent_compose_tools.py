@@ -103,18 +103,25 @@ def test_write_notes_grid_math(tmp_path):
     assert notes[0]["start"] == pytest.approx(0.0) and notes[0]["end"] == pytest.approx(0.15)
     assert notes[1]["start"] == pytest.approx(1.35) and notes[1]["end"] == pytest.approx(1.425)
 
-    # 越界校验：grid 超每小节格数 / len 跨小节
+    # 越界校验：grid 超每小节格数；跨小节长音现为合法
     with pytest.raises(ValueError):
         tc.tool_write_notes({"score_path": str(sp), "output": str(sp),
                              "notes": [{"bar": 1, "grid": 13, "len": 1, "pitch_midi": 60}]})
+    tc.tool_write_notes({"score_path": str(sp), "output": str(sp),
+                         "notes": [{"bar": 1, "grid": 12, "len": 2, "pitch_midi": 60}]})
+    cross_bar = next(
+        note for note in _load(sp)["tracks"][0]["notes"]
+        if note["pitch_midi"] == 60 and abs(note["start"] - 0.825) < 1e-6
+    )
+    assert cross_bar["end"] == pytest.approx(0.975)
     with pytest.raises(ValueError):
         tc.tool_write_notes({"score_path": str(sp), "output": str(sp),
-                             "notes": [{"bar": 1, "grid": 12, "len": 2, "pitch_midi": 60}]})
+                             "notes": [{"bar": 1, "grid": 1, "len": 0, "pitch_midi": 60}]})
 
     # replace 覆盖语义（批A P31）：只重写本次涉及的小节范围，范围外保留
     msg = tc.tool_write_notes({"score_path": str(sp), "output": str(sp), "mode": "replace",
                                "notes": [{"bar": 1, "grid": 1, "len": 12, "pitch_midi": 72}]})
-    assert "范围外保留" in msg and "替换原 1 音" in msg
+    assert "范围外保留" in msg and "替换原 2 音" in msg
     notes = _load(sp)["tracks"][0]["notes"]
     assert len(notes) == 2                                # bar2 的原音保留
     assert {n["pitch_midi"] for n in notes} == {60, 72}

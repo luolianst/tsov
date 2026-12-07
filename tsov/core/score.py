@@ -285,11 +285,12 @@ class Track:
 
 @dataclass
 class Bus:
-    """混音总线（M-V4）：若干 track 的汇聚点，经总线处理（volume/pan/automation）后进 master。"""
+    """混音总线（M-V4）：若干 track 的汇聚点，经总线处理（volume/pan/mute/automation）后进 master。"""
 
     name: str = "master"
     volume: float = 1.0
     pan: float = 0.0
+    mute: bool = False
     automation: dict = field(default_factory=dict)
     # ---- M-V8 E5：总线效果链（additive；处理序 效果 → 音量/automation → 声像）----
     effects: list[Effect] = field(default_factory=list)  # master 同 Bus 类，一并可用
@@ -303,6 +304,7 @@ class Bus:
             name=data.get("name", "master") or "master",
             volume=float(data["volume"]) if data.get("volume") is not None else 1.0,
             pan=float(data["pan"]) if data.get("pan") is not None else 0.0,
+            mute=bool(data.get("mute", False)),
             automation=dict(data.get("automation") or {}),
             effects=[Effect.from_dict(e) for e in data.get("effects") or []],
         )

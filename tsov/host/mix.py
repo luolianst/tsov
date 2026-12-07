@@ -276,6 +276,8 @@ def render_buses(
     for name, bb in bus_bufs.items():
         bdef = bus_defs.get(name)
         if bdef is not None:
+            if bool(getattr(bdef, "mute", False)):
+                continue
             fx = getattr(bdef, "effects", None) or []
             if fx:
                 bb = apply_effect_chain(np.asarray(bb, dtype=np.float32), samplerate, fx)
@@ -290,16 +292,19 @@ def render_buses(
 
     # master 处理（效果 → 音量/automation → 声像）
     if include_master_processing:
-        fx = getattr(mdef, "effects", None) or []
-        if fx:
-            master = apply_effect_chain(np.asarray(master, dtype=np.float32), samplerate, fx)
-        vol_curve = _curve((mdef.automation or {}).get("volume"), times)
-        if vol_curve is not None:
-            master = master * vol_curve[:, None].astype(np.float32)
-        master = master * _num(mdef.volume, 1.0)
-        pan_curve = _curve((mdef.automation or {}).get("pan"), times)
-        lg, rg = _pan_gains(pan_curve if pan_curve is not None else _num(mdef.pan, 0.0))
-        master = master * _pan_matrix(lg, rg)
+        if bool(getattr(mdef, "mute", False)):
+            master.fill(0.0)
+        else:
+            fx = getattr(mdef, "effects", None) or []
+            if fx:
+                master = apply_effect_chain(np.asarray(master, dtype=np.float32), samplerate, fx)
+            vol_curve = _curve((mdef.automation or {}).get("volume"), times)
+            if vol_curve is not None:
+                master = master * vol_curve[:, None].astype(np.float32)
+            master = master * _num(mdef.volume, 1.0)
+            pan_curve = _curve((mdef.automation or {}).get("pan"), times)
+            lg, rg = _pan_gains(pan_curve if pan_curve is not None else _num(mdef.pan, 0.0))
+            master = master * _pan_matrix(lg, rg)
 
     if auto_scale and master.size:
         peak = float(np.max(np.abs(master)))

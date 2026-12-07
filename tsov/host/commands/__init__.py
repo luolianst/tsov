@@ -74,6 +74,7 @@ from .tracks import (
     _apply_remove_track,
     _apply_rename_track,
     _apply_set_bookmark,
+    _apply_set_bus_mix,
     _apply_set_folder_mix,
     _apply_set_track_folder,
     _bookmark_scope_ok,

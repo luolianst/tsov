@@ -15,6 +15,7 @@ list_instrument_params / set_instrument_param / load_instrument_preset（批L VS
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -26,6 +27,8 @@ from pathlib import Path
 from ..core.notes import Note, Voice
 from ..core.score import Instrument, Score, Track, parse_time_signature
 from ..core.units import midi_to_hz
+from ..host.command import EditBatch
+from ..host.params import curve_specs
 from .registry import ToolRegistry, ToolSpec
 
 _NOTE_BASE = {"c": 0, "d": 2, "e": 4, "f": 5, "g": 7, "a": 9, "b": 11}
@@ -114,6 +117,162 @@ def _track_line(score: Score) -> str:
     return "；".join(f"[{i}]{t.name}({t.instrument.program or 'piano'},{len(t.notes)}音)" for i, t in enumerate(score.tracks))
 
 
+def _commit_batch(args: dict, score: Score, batch: EditBatch) -> tuple[Score, str]:
+    """执行命令批次；任一命令失败则整批不落盘，避免工具层半改状态。"""
+    new_score, result = batch.apply(score)
+    if not result.ok:
+        details = "；".join(result.errors) or "未知命令层错误"
+        raise ValueError(f"命令层拒绝：{details}")
+    return new_score, _save(new_score, _out_path(args, args["score_path"]))
+
+
+def _part_gate(track: Track, requested, action: str) -> None:
+    """与 set_notes 对齐：多 Part / 偏移 Part 未显式指定目标时拒绝写入。"""
+    if requested is None and track.parts is not None and (
+        len(track.parts) > 1
+        or (len(track.parts) == 1 and float(track.parts[0].start) != 0.0)
+    ):
+        raise ValueError(
+            f"{action}：该轨是多 Part 或偏移 Part，必须显式指定 part（id 或索引）或先合并 Part"
+        )
+
+
+def _resolve_part(track: Track, value):
+    parts = track.parts or []
+    if isinstance(value, bool) or value is None:
+        raise ValueError("part 需为 Part id 或轨道内索引")
+    if isinstance(value, int) or (isinstance(value, str) and value.lstrip("-").isdigit()):
+        idx = int(value)
+        if not (0 <= idx < len(parts)):
+            raise ValueError(f"part 索引越界：{idx}（共 {len(parts)} 个）")
+        return parts[idx]
+    pid = str(value)
+    for part in parts:
+        if part.id == pid:
+            return part
+    raise ValueError(f"part 不存在：{pid!r}")
+
+
+def _set_notes_command(batch: EditBatch, track: int, notes: list[Note], part=None) -> None:
+    value: dict = {"notes": [note.to_dict() for note in notes]}
+    if part is not None:
+        value["part"] = part
+    batch.add("set_notes", track=track, value=value)
+
+
+def _bar_to_sec(score: Score, bar: int, *, grid=None, beat=None) -> float:
+    """音乐坐标 → 秒；bar/beat/grid 均从 1 起，grid 为 16 分格且允许小数。"""
+    try:
+        bar_int = int(bar)
+        valid_bar = not isinstance(bar, bool) and float(bar) == bar_int
+    except (TypeError, ValueError):
+        valid_bar = False
+    if not valid_bar or bar_int < 1:
+        raise ValueError(f"bar 需为 ≥1 的整数：{bar!r}")
+    bar = bar_int
+    if grid is not None and beat is not None:
+        raise ValueError("grid 与 beat 互斥，只能指定一个")
+    num, den = parse_time_signature(score.time_signature)
+    beat_count = 4.0 * num / den
+    bar_sec = (60.0 / float(score.tempo or 120.0)) * beat_count
+    if grid is not None:
+        try:
+            g = float(grid)
+        except (TypeError, ValueError):
+            raise ValueError(f"grid 非法：{grid!r}") from None
+        gpb = 4.0 * beat_count
+        if not math.isfinite(g) or not (1.0 <= g <= gpb + 1e-9):
+            raise ValueError(f"grid 需在 1..{gpb:g}（16 分格，支持小数）：{grid!r}")
+        offset = (g - 1.0) * (bar_sec / gpb)
+    elif beat is not None:
+        try:
+            b = float(beat)
+        except (TypeError, ValueError):
+            raise ValueError(f"beat 非法：{beat!r}") from None
+        if not math.isfinite(b) or not (1.0 <= b <= beat_count + 1e-9):
+            raise ValueError(f"beat 需在 1..{beat_count:g}：{beat!r}")
+        offset = (b - 1.0) * (60.0 / float(score.tempo or 120.0))
+    else:
+        offset = 0.0
+    return (bar - 1) * bar_sec + offset
+
+
+def _range_bars_to_sec(score: Score, bar_range) -> tuple[float, float]:
+    if not isinstance(bar_range, (list, tuple)) or len(bar_range) != 2:
+        raise ValueError("bar_range 需为 [start_bar, end_bar]")
+    start, end = bar_range
+    try:
+        start_int, end_int = int(start), int(end)
+        valid = (
+            not any(isinstance(v, bool) for v in (start, end))
+            and float(start) == start_int
+            and float(end) == end_int
+        )
+    except (TypeError, ValueError):
+        valid = False
+    if not valid:
+        raise ValueError("bar_range 的小节号需为整数")
+    start, end = start_int, end_int
+    if start < 1 or end < start:
+        raise ValueError(f"bar_range 非法：{bar_range!r}")
+    num, den = parse_time_signature(score.time_signature)
+    bar_sec = (60.0 / float(score.tempo or 120.0)) * (4.0 * num / den)
+    return (start - 1) * bar_sec, end * bar_sec
+
+
+def _midi_repo_root(args: dict) -> Path:
+    """MIDI 导入路径护栏的仓库根；MCP 传真实 store 根，CLI 用本仓根。"""
+    raw = args.get("_repo_root")
+    return Path(raw).resolve() if raw else Path(__file__).resolve().parents[2]
+
+
+def _resolve_midi_source(args: dict) -> Path:
+    """解析并校验仓库内 MIDI 文件（扩展名、大小、存在性、路径穿越）。"""
+    from ..host.project import MIDI_EXTS, MIDI_MAX_BYTES
+
+    raw = str(args.get("midi_path") or "").strip()
+    if not raw:
+        raise ValueError("midi_path 必填")
+    root = _midi_repo_root(args)
+    candidate = Path(raw)
+    path = (candidate if candidate.is_absolute() else root / candidate).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError(f"midi_path 越出仓库范围：{raw!r}（仓库根 {root}）")
+    if not path.is_file():
+        raise FileNotFoundError(f"MIDI 源文件不存在：{path}")
+    ext = path.suffix.lower()
+    if ext not in MIDI_EXTS:
+        raise ValueError(
+            f"不支持的 MIDI 扩展名：{ext!r}（支持 {', '.join(sorted(MIDI_EXTS))}）"
+        )
+    size = path.stat().st_size
+    if size <= 0:
+        raise ValueError(f"MIDI 文件为空：{path}")
+    if size > MIDI_MAX_BYTES:
+        raise ValueError(
+            f"MIDI 文件过大：{size / 1e6:.1f}MB（上限 {MIDI_MAX_BYTES / 1e6:.0f}MB）"
+        )
+    return path
+
+
+def _shift_import_notes(notes: list[Note], offset: float, part_start: float = 0.0) -> list[Note]:
+    """按工程小节偏移并转为目标落点坐标；Part 目标进一步转 part-local。"""
+    out: list[Note] = []
+    for note in notes:
+        shifted = copy.deepcopy(note)
+        start = float(note.start) + offset - part_start
+        end = float(note.end) + offset - part_start
+        if start < -1e-9 or end <= 0:
+            raise ValueError(
+                f"导入音符位于 Part 起点之前（Part start={part_start:.6f}s，"
+                f"音符 {float(note.start) + offset:.6f}s）"
+            )
+        shifted.start = round(max(0.0, start), 6)
+        shifted.end = round(end, 6)
+        out.append(shifted)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 工具实现
 # ---------------------------------------------------------------------------
@@ -161,13 +320,29 @@ def tool_create_track(args: dict) -> str:
         raise ValueError(f"未知音色名 {program!r}；可用：{sorted(GM_PROGRAMS)}")
     name = str(args.get("name") or program)
     volume = float(args.get("volume", 0.8))
-    score.tracks.append(Track(name=name, instrument=Instrument(backend="fluidsynth", program=program, volume=volume),
-                              notes=[]))
-    out = _save(score, _out_path(args, args["score_path"]))
-    return f"已新增 track[{len(score.tracks) - 1}] name={name!r} program={program}；现有：{_track_line(score)} ｜ 写回：{out}"
+    new_index = len(score.tracks)
+    batch = EditBatch(label="create_track").add(
+        "add_track", value={"name": name, "unique": True}
+    ).add(
+        "set_instrument", track=new_index, value={"program": program}
+    ).add(
+        "set_track_mix", track=new_index, value={"volume": volume}
+    )
+    if args.get("bus") is not None:
+        batch.add("set_track_mix", track=new_index, value={"bus": str(args["bus"])})
+    if args.get("folder") is not None:
+        batch.add("set_track_folder", track=new_index, value={"folder": str(args["folder"])})
+    score, out = _commit_batch(args, score, batch)
+    actual = score.tracks[new_index]
+    route = f" bus={actual.bus}" if actual.bus != "master" else ""
+    folder = f" folder={actual.folder!r}" if actual.folder else ""
+    return (
+        f"已新增 track[{new_index}] name={actual.name!r} program={program}{route}{folder}；"
+        f"现有：{_track_line(score)} ｜ 写回：{out}"
+    )
 
 
-def _resolve_velocity_scale(parsed: list[tuple[int, int, int, dict]]) -> float:
+def _resolve_velocity_scale(parsed: list[tuple[int, float, float, dict]]) -> float:
     """判定整批音符力度刻度：任一显式值 > 1.0 → 按 MIDI 0..127 归一化（/127.0）；否则维持 0..1。"""
     explicit: list[float] = []
     for idx, (_bar, _grid, _ln, spec) in enumerate(parsed):
@@ -223,60 +398,105 @@ def _parse_notes_input(args: dict) -> list[dict]:
 
 
 def tool_write_notes(args: dict) -> str:
-    """按「小节+16分格」写音符（bar/grid/len → 秒），mode=append|replace。
-
-    replace = 覆盖写入：只重写「本次涉及的小节范围」内旧音（范围外保留；批A P31 语义修正）。
-    """
+    """按小节网格写音符；支持跨小节长音、8T/16T 与 Part-local 写入。"""
     score = _load(args["score_path"])
     ti = _resolve_track(score, args.get("track", 0))
     notes_in = _parse_notes_input(args)
     mode = str(args.get("mode", "append")).lower()
     if mode not in ("append", "replace"):
         raise ValueError(f"mode 只支持 append/replace：{mode!r}")
-    bar_sec, gpb, grid_sec = _bar_grid_sec(score)
+    subdiv = str(args.get("subdiv", "16")).upper()
+    if subdiv not in ("16", "8T", "16T"):
+        raise ValueError(f"subdiv 只支持 16 / 8T / 16T：{subdiv!r}")
     tr = score.tracks[ti]
-    # 先解析全部 specs（校验 + 定范围），再落笔
-    parsed = []
-    bar_lo, bar_hi = None, None
+    part_ref = args.get("part")
+    _part_gate(tr, part_ref, "write_notes")
+    part = _resolve_part(tr, part_ref) if part_ref is not None else None
+    part_start = float(part.start) if part is not None else 0.0
+    num, den = parse_time_signature(score.time_signature)
+    beat_count = 4.0 * num / den
+    bar_sec = (60.0 / float(score.tempo or 120.0)) * beat_count
+    multiplier = {"16": 4.0, "8T": 3.0, "16T": 6.0}[subdiv]
+    subdiv_count = beat_count * multiplier
+    grid_sec = bar_sec / subdiv_count
+    parsed: list[tuple[int, float, float, dict]] = []
     for i, spec in enumerate(notes_in):
         try:
-            bar = int(spec["bar"]); grid = int(spec["grid"]); ln = int(spec.get("len", 2))
+            bar_raw = spec["bar"]
+            if isinstance(bar_raw, bool) or int(bar_raw) != float(bar_raw):
+                raise ValueError
+            bar = int(bar_raw)
+            grid = float(spec["grid"])
+            ln = float(spec.get("len", 2))
         except (KeyError, TypeError, ValueError):
             raise ValueError(f"第 {i} 个音符缺 bar/grid（或格式错）：{spec!r}") from None
         if bar < 1:
             raise ValueError(f"第 {i} 音 bar 需 ≥1：{bar}")
-        if not (1 <= grid <= gpb):
-            raise ValueError(f"第 {i} 音 grid 需在 1..{gpb}（本工程每小节 {gpb} 个 16 分格）：{grid}")
-        if ln < 1 or grid - 1 + ln > gpb:
-            raise ValueError(f"第 {i} 音 len 越界（grid {grid} + len {ln} > {gpb}）：{spec!r}")
+        if not math.isfinite(grid) or not (1 <= grid <= subdiv_count + 1e-9):
+            raise ValueError(
+                f"第 {i} 音 grid 需在 1..{subdiv_count:g}"
+                f"（本工程 {subdiv} 网格）：{grid}"
+            )
+        if not math.isfinite(ln) or ln <= 0:
+            raise ValueError(f"第 {i} 音 len 需 >0（可跨小节）：{ln}")
         parsed.append((bar, grid, ln, spec))
-        bar_lo = bar if bar_lo is None else min(bar_lo, bar)
-        bar_hi = bar if bar_hi is None else max(bar_hi, bar)
     vel_div = _resolve_velocity_scale(parsed)
-    removed = 0
-    if mode == "replace":
-        lo = (bar_lo - 1) * bar_sec - 1e-6
-        hi = bar_hi * bar_sec - 1e-6          # [bar_lo 起, bar_hi 末) 区间
-        kept = [n for n in tr.notes if not (lo <= n.start < hi)]
-        removed = len(tr.notes) - len(kept)
-        tr.assign_notes(kept)
-    added = 0
+
+    new_notes: list[Note] = []
+    abs_starts: list[float] = []
+    abs_ends: list[float] = []
     for bar, grid, ln, spec in parsed:
         pm = _pitch_of(spec)
-        start = (bar - 1) * bar_sec + (grid - 1) * grid_sec
+        abs_start = (bar - 1) * bar_sec + (grid - 1.0) * grid_sec
+        abs_end = abs_start + ln * grid_sec
         raw_vel = spec.get("velocity")
         vel = 0.8 if raw_vel is None else float(raw_vel) / vel_div
-        tr.notes.append(_make_note(pm, start, start + ln * grid_sec, vel))
-        added += 1
-    tr.notes.sort(key=lambda n: (n.start, n.pitch_midi))
-    tr.sync_default_part_length()
-    out = _save(score, _out_path(args, args["score_path"]))
-    vel_note = "（velocity 已按 MIDI 0-127 自动归一化）" if vel_div > 1.0 else ""
+        local_start = abs_start - part_start
+        local_end = abs_end - part_start
+        if local_start < -1e-9 or local_end <= 0:
+            raise ValueError(
+                f"第 {len(new_notes)} 音位于 Part 起点之前"
+                f"（Part start={part_start:.6f}s，音符 {abs_start:.6f}s）"
+            )
+        new_notes.append(_make_note(pm, max(0.0, local_start), local_end, vel))
+        abs_starts.append(abs_start)
+        abs_ends.append(abs_end)
+
+    bar_lo = int(math.floor(min(abs_starts) / bar_sec + 1e-9)) + 1
+    bar_hi = int(math.floor(max(end - 1e-6 for end in abs_ends) / bar_sec + 1e-9)) + 1
+    existing = list(part.notes) if part is not None else list(tr.notes)
+    removed = 0
     if mode == "replace":
-        return (f"已重写 {added} 音 → track[{ti}] {tr.name}（覆盖小节 {bar_lo}-{bar_hi}，替换原 {removed} 音；"
-                f"范围外保留{vel_note}）；该轨共 {len(tr.notes)} 音 ｜ 写回：{out}")
-    return (f"已追加 {added} 音 → track[{ti}] {tr.name}；"
-            f"覆盖小节 {bar_lo}-{bar_hi}（{gpb} 格/小节{vel_note}）；该轨共 {len(tr.notes)} 音 ｜ 写回：{out}")
+        lo_abs = (bar_lo - 1) * bar_sec
+        hi_abs = bar_hi * bar_sec
+        lo = lo_abs - part_start
+        hi = hi_abs - part_start
+        kept = [n for n in existing if not (lo - 1e-6 <= n.start < hi - 1e-6)]
+        removed = len(existing) - len(kept)
+        existing = kept
+    existing.extend(new_notes)
+    existing.sort(key=lambda n: (n.start, n.pitch_midi))
+    batch = EditBatch(label="write_notes")
+    _set_notes_command(batch, ti, existing, part_ref)
+    score, out = _commit_batch(args, score, batch)
+    total = (
+        len(_resolve_part(score.tracks[ti], part_ref).notes)
+        if part_ref is not None
+        else len(score.tracks[ti].notes)
+    )
+    vel_note = "（velocity 已按 MIDI 0-127 自动归一化）" if vel_div > 1.0 else ""
+    part_note = f"，Part {part_ref!r}" if part_ref is not None else ""
+    if mode == "replace":
+        return (
+            f"已重写 {len(new_notes)} 音 → track[{ti}] {tr.name}{part_note}"
+            f"（覆盖小节 {bar_lo}-{bar_hi}，替换原 {removed} 音；范围外保留{vel_note}）；"
+            f"该轨共 {total} 音 ｜ 写回：{out}"
+        )
+    return (
+        f"已追加 {len(new_notes)} 音 → track[{ti}] {tr.name}{part_note}；"
+        f"覆盖小节 {bar_lo}-{bar_hi}（{subdiv}，{subdiv_count:g} 格/小节{vel_note}）；"
+        f"该轨共 {total} 音 ｜ 写回：{out}"
+    )
 
 
 def tool_duplicate_bars(args: dict) -> str:
@@ -289,18 +509,35 @@ def tool_duplicate_bars(args: dict) -> str:
     s0, s1 = (src0 - 1) * bar_sec, src1 * bar_sec          # [s0, s1) = 源小节区间
     shift = (dest - 1) * bar_sec - s0
     targets = [_resolve_track(score, args["track"])] if args.get("track") is not None else range(len(score.tracks))
+    part_ref = args.get("part")
+    if part_ref is not None and args.get("track") is None:
+        raise ValueError("指定 part 时必须同时指定 track")
+    for ti in targets:
+        _part_gate(score.tracks[ti], part_ref, "duplicate_bars")
+
+    batch = EditBatch(label="duplicate_bars")
     copied = 0
     for ti in targets:
         tr = score.tracks[ti]
-        picked = [n for n in tr.notes if s0 - 1e-6 <= n.start < s1 - 1e-6]
+        part = _resolve_part(tr, part_ref) if part_ref is not None else None
+        part_start = float(part.start) if part is not None else 0.0
+        source_notes = list(part.notes) if part is not None else list(tr.notes)
+        picked = [
+            n for n in source_notes
+            if s0 - 1e-6 <= n.start + part_start < s1 - 1e-6
+        ]
+        updated = list(source_notes)
         for n in picked:
-            tr.notes.append(Note(start=round(n.start + shift, 6), end=round(n.end + shift, 6),
-                                 pitch_midi=n.pitch_midi, pitch_hz=n.pitch_hz, velocity=n.velocity,
-                                 confidence=n.confidence, deviation_cents=n.deviation_cents))
+            copied_note = copy.deepcopy(n)
+            copied_note.start = round(n.start + shift, 6)
+            copied_note.end = round(n.end + shift, 6)
+            if copied_note.start < -1e-9:
+                raise ValueError("复制结果位于 Part 起点之前")
+            updated.append(copied_note)
             copied += 1
-        tr.notes.sort(key=lambda n: (n.start, n.pitch_midi))
-        tr.sync_default_part_length()
-    out = _save(score, _out_path(args, args["score_path"]))
+        updated.sort(key=lambda n: (n.start, n.pitch_midi))
+        _set_notes_command(batch, ti, updated, part_ref)
+    score, out = _commit_batch(args, score, batch)
     if args.get("track") is None:
         return (f"已全轨复制 小节 {src0}-{src1} → {dest}（追加 {copied} 音；目标区原有音符保留）"
                 f"｜ 写回：{out}")
@@ -309,33 +546,357 @@ def tool_duplicate_bars(args: dict) -> str:
 
 
 def tool_set_track_mix(args: dict) -> str:
-    """调轨音量（Instrument.volume 0-2）、声像（pan -1..1，负左正右）与静音/独奏（mute/solo，bool）。"""
+    """调轨音量、声像、静音、独奏、总线路由与 Send（全部经 EditBatch）。"""
     score = _load(args["score_path"])
     ti = _resolve_track(score, args.get("track", 0))
     tr = score.tracks[ti]
-    parts = []
+    payload: dict = {}
     if args.get("volume") is not None:
-        v = float(args["volume"])
-        if not (0.0 <= v <= 2.0):
-            raise ValueError(f"volume 越界（0-2）：{v}")
-        parts.append(f"volume {tr.instrument.volume}→{v}")
-        tr.instrument.volume = v
+        payload["volume"] = args["volume"]
     if args.get("pan") is not None:
-        p = float(args["pan"])
-        if not (-1.0 <= p <= 1.0):
-            raise ValueError(f"pan 越界（-1..1）：{p}")
-        parts.append(f"pan {getattr(tr, 'pan', 0)}→{p}")
-        tr.pan = p
+        payload["pan"] = args["pan"]
     if args.get("mute") is not None:
-        parts.append(f"mute {getattr(tr, 'mute', False)}→{bool(args['mute'])}")
-        tr.mute = bool(args["mute"])
+        payload["mute"] = args["mute"]
     if args.get("solo") is not None:
-        parts.append(f"solo {getattr(tr, 'solo', False)}→{bool(args['solo'])}")
-        tr.solo = bool(args["solo"])
-    if not parts:
-        raise ValueError("至少给 volume / pan / mute / solo 之一")
-    out = _save(score, _out_path(args, args["score_path"]))
-    return f"track[{ti}] {tr.name}：{'、'.join(parts)} ｜ 写回：{out}"
+        payload["solo"] = args["solo"]
+    if args.get("bus") is not None:
+        payload["bus"] = str(args["bus"]).strip() or "master"
+    if args.get("sends") is not None:
+        payload["sends"] = args["sends"]
+    if not payload:
+        raise ValueError("至少给 volume / pan / mute / solo / bus / sends 之一")
+
+    changes = []
+    if "volume" in payload:
+        changes.append(f"volume {tr.instrument.volume}→{payload['volume']}")
+    if "pan" in payload:
+        changes.append(f"pan {tr.pan}→{payload['pan']}")
+    if "mute" in payload:
+        changes.append(f"mute {tr.mute}→{bool(payload['mute'])}")
+    if "solo" in payload:
+        changes.append(f"solo {tr.solo}→{bool(payload['solo'])}")
+    if "bus" in payload:
+        changes.append(f"bus {tr.bus}→{payload['bus']}")
+    if "sends" in payload:
+        changes.append(f"sends→{payload['sends']}")
+
+    batch = EditBatch(label="set_track_mix").add("set_track_mix", track=ti, value=payload)
+    score, out = _commit_batch(args, score, batch)
+    return f"track[{ti}] {score.tracks[ti].name}：{'、'.join(changes)} ｜ 写回：{out}"
+
+
+def tool_manage_routing(args: dict) -> str:
+    """管理总线、文件夹混音与轨道文件夹归属（动作统一经 EditBatch）。"""
+    score = _load(args["score_path"])
+    action = str(args.get("action") or "").strip()
+    allowed = ("add_bus", "remove_bus", "set_bus_mix", "set_folder_mix", "set_track_folder")
+    if action not in allowed:
+        raise ValueError(f"action 需为 {', '.join(allowed)}：{action!r}")
+
+    batch = EditBatch(label=f"manage_routing:{action}")
+    summary = ""
+    if action == "add_bus":
+        value: dict = {}
+        if args.get("name") is not None:
+            value["name"] = str(args["name"])
+        for key in ("volume", "pan", "mute"):
+            if args.get(key) is not None:
+                value[key] = args[key]
+        batch.add("add_bus", value=value)
+    elif action == "remove_bus":
+        name = str(args.get("name") or "").strip()
+        if not name:
+            raise ValueError("remove_bus 需要 name")
+        batch.add("remove_bus", value={"name": name})
+        summary = f"已删除总线 {name!r}"
+    elif action == "set_bus_mix":
+        name = str(args.get("name") or "").strip()
+        if not name:
+            raise ValueError("set_bus_mix 需要 name")
+        value = {"name": name}
+        for key in ("volume", "pan", "mute"):
+            if args.get(key) is not None:
+                value[key] = args[key]
+        if len(value) == 1:
+            raise ValueError("set_bus_mix 至少给 volume / pan / mute 之一")
+        batch.add("set_bus_mix", value=value)
+        summary = f"已设置总线 {name!r} 的混音参数"
+    elif action == "set_folder_mix":
+        folder = str(args.get("folder") or "").strip()
+        if not folder:
+            raise ValueError("set_folder_mix 需要 folder")
+        value = {"folder": folder}
+        for key in ("volume", "mute", "solo"):
+            if args.get(key) is not None:
+                value[key] = args[key]
+        if len(value) == 1:
+            raise ValueError("set_folder_mix 至少给 volume / mute / solo 之一")
+        batch.add("set_folder_mix", value=value)
+        summary = f"已设置文件夹 {folder!r} 的混音参数"
+    else:
+        ti = _resolve_track(score, args.get("track", 0))
+        if args.get("folder") is None:
+            raise ValueError("set_track_folder 需要 folder（空串表示移出文件夹）")
+        folder = str(args["folder"]).strip()
+        batch.add("set_track_folder", track=ti, value={"folder": folder})
+        summary = f"track[{ti}] {score.tracks[ti].name} → folder={folder!r}"
+
+    score, out = _commit_batch(args, score, batch)
+    if action == "add_bus":
+        bus = score.buses[-1]
+        summary = f"已新增总线 {bus.name!r}（volume={bus.volume}，pan={bus.pan}）"
+    return f"{summary} ｜ 写回：{out}"
+
+
+def tool_set_automation(args: dict) -> str:
+    """非破坏写入 track/bus/master 自动化曲线；音乐坐标自动换算秒。"""
+    score = _load(args["score_path"])
+    target = str(args.get("target") or "track").strip()
+    if target not in ("track", "bus", "master"):
+        raise ValueError(f"target 需为 track / bus / master：{target!r}")
+    param = str(args.get("param") or "").strip()
+    specs = curve_specs()
+    if param not in specs:
+        raise ValueError(f"param 需为 {', '.join(specs)}：{param!r}")
+    mode = str(args.get("mode") or "upsert").strip()
+    if mode not in ("upsert", "replace", "delete_range", "clear"):
+        raise ValueError(f"mode 需为 upsert / replace / delete_range / clear：{mode!r}")
+
+    ti = 0
+    if target == "track":
+        ti = _resolve_track(score, args.get("track", 0))
+        host = score.tracks[ti]
+    elif target == "bus":
+        name = str(args.get("ref") or "").strip()
+        host = next((b for b in score.buses if b.name == name), None)
+        if host is None:
+            known = [b.name for b in score.buses]
+            raise ValueError(f"总线不存在：{name!r}（可用：{known}）")
+    else:
+        host = score.master
+
+    if "points" in args and args.get("points") is not None and args.get("bar_points") is not None:
+        raise ValueError("points 与 bar_points 二选一")
+    incoming: list[list[float]] = []
+    if args.get("bar_points") is not None:
+        raw_bar_points = args["bar_points"]
+        if not isinstance(raw_bar_points, list):
+            raise ValueError("bar_points 需为数组")
+        for i, point in enumerate(raw_bar_points):
+            if not isinstance(point, dict) or "value" not in point or "bar" not in point:
+                raise ValueError(f"bar_points 第 {i} 项需含 bar/value：{point!r}")
+            t = _bar_to_sec(score, point["bar"], grid=point.get("grid"), beat=point.get("beat"))
+            incoming.append([t, point["value"]])
+    elif args.get("points") is not None:
+        raw_points = args["points"]
+        if not isinstance(raw_points, list):
+            raise ValueError("points 需为数组 [[t_sec, value], ...]")
+        for i, point in enumerate(raw_points):
+            if not isinstance(point, (list, tuple)) or len(point) < 2:
+                raise ValueError(f"points 第 {i} 项需为 [t_sec, value]：{point!r}")
+            incoming.append([point[0], point[1]])
+
+    normalized: list[list[float]] = []
+    for i, point in enumerate(incoming):
+        try:
+            t, value = float(point[0]), float(point[1])
+        except (TypeError, ValueError):
+            raise ValueError(f"自动化第 {i} 点非法：{point!r}") from None
+        if not math.isfinite(t) or t < 0:
+            raise ValueError(f"自动化第 {i} 点时间越界：{t}")
+        normalized.append([round(t, 6), round(value, 4)])
+
+    current = [list(p) for p in ((getattr(host, "automation", None) or {}).get(param) or [])]
+    if mode in ("upsert", "replace") and not normalized:
+        raise ValueError(f"{mode} 模式需要 points 或 bar_points")
+    if mode == "upsert":
+        final = [list(point) for point in current]
+        for point in normalized:
+            same = [i for i, old in enumerate(final) if abs(float(old[0]) - point[0]) < 1e-4]
+            if same:
+                first = same[0]
+                final[first] = point
+                for i in reversed(same[1:]):
+                    final.pop(i)
+            else:
+                final.append(point)
+        final.sort(key=lambda p: float(p[0]))
+        deduped: list[list[float]] = []
+        for point in final:
+            if deduped and abs(float(deduped[-1][0]) - float(point[0])) < 1e-4:
+                deduped[-1] = point
+            else:
+                deduped.append(point)
+        final = deduped
+    elif mode == "replace":
+        final = normalized
+        final.sort(key=lambda p: p[0])
+    elif mode == "delete_range":
+        lo = args.get("range_start")
+        hi = args.get("range_end")
+        if args.get("bar_range") is not None:
+            if lo is not None or hi is not None:
+                raise ValueError("bar_range 与 range_start/range_end 二选一")
+            lo, hi = _range_bars_to_sec(score, args["bar_range"])
+        try:
+            lo_f, hi_f = float(lo), float(hi)
+        except (TypeError, ValueError):
+            raise ValueError("delete_range 需要 range_start/range_end 或 bar_range") from None
+        if not math.isfinite(lo_f) or not math.isfinite(hi_f) or lo_f < 0 or hi_f <= lo_f:
+            raise ValueError(f"删除区间非法：[{lo_f}, {hi_f})")
+        final = [
+            point for point in current
+            if not (lo_f - 1e-6 <= float(point[0]) <= hi_f + 1e-6)
+        ]
+    else:
+        final = []
+
+    if current == final:
+        return f"set_automation {target}/{param}：曲线未变化，无写入"
+
+    batch = EditBatch(label="set_automation")
+    lanes = getattr(host, "lanes", None)
+    if (
+        target == "track"
+        and lanes is not None
+        and final
+        and param not in {str(item.get("param")) for item in lanes if isinstance(item, dict)}
+    ):
+        batch.add("add_lane", track=ti, value={"param": param})
+    value = {"target": target, "param": param, "points": final}
+    if target == "bus":
+        value["ref"] = host.name
+    batch.add("set_automation", track=ti, value=value)
+    score, out = _commit_batch(args, score, batch)
+    return (
+        f"已写 {target}/{param} 自动化：{len(current)} → {len(final)} 点"
+        f"（mode={mode}）｜ 写回：{out}"
+    )
+
+
+def tool_import_midi(args: dict) -> str:
+    """把仓库内 MIDI 导入为新区块轨，或合并进目标轨/Part；经 EditBatch 落定。"""
+    from importlib import import_module
+
+    from ..core.score import ensure_parts
+
+    mode = str(args.get("mode") or "new_tracks").strip()
+    if mode not in ("new_tracks", "merge_into"):
+        raise ValueError(f"mode 需为 new_tracks / merge_into：{mode!r}")
+    tempo_policy = str(args.get("tempo_policy") or "adopt_if_empty").strip()
+    if tempo_policy not in ("adopt_if_empty", "keep_project", "adopt_midi"):
+        raise ValueError(
+            "tempo_policy 需为 adopt_if_empty / keep_project / adopt_midi："
+            f"{tempo_policy!r}"
+        )
+    try:
+        start_bar = int(args.get("start_bar", 1))
+        valid_start_bar = (
+            not isinstance(args.get("start_bar", 1), bool)
+            and float(args.get("start_bar", 1)) == start_bar
+        )
+    except (TypeError, ValueError):
+        valid_start_bar = False
+    if not valid_start_bar or start_bar < 1:
+        raise ValueError(f"start_bar 需为 ≥1 的整数：{args.get('start_bar')!r}")
+
+    score = _load(args["score_path"])
+    ensure_parts(score)
+    was_empty = not any(track.notes for track in score.tracks)
+    before_tempo = float(score.tempo)
+    before_signature = str(score.time_signature)
+    bar_sec, _, _ = _bar_grid_sec(score)
+    offset = float(start_bar - 1) * bar_sec
+
+    midi_path = _resolve_midi_source(args)
+    midi_to_score = import_module("tsov.midi.import").midi_to_score
+    parsed = midi_to_score(midi_path, title=midi_path.stem)
+    ensure_parts(parsed)
+    kept = [track for track in parsed.tracks if track.notes]
+    if not kept:
+        raise ValueError("MIDI 不含任何音符（全部轨为空）")
+
+    adopted = tempo_policy == "adopt_midi" or (
+        tempo_policy == "adopt_if_empty" and was_empty
+    )
+    batch = EditBatch(label="import_midi")
+    source_tracks = [track.name for track in kept]
+    imported_notes = sum(len(track.notes) for track in kept)
+    first_new = len(score.tracks)
+
+    if mode == "new_tracks":
+        for idx_offset, track in enumerate(kept):
+            track_index = first_new + idx_offset
+            batch.add(
+                "add_track",
+                value={"name": track.name or f"track {track_index + 1}", "unique": True},
+            )
+            batch.add(
+                "set_instrument",
+                track=track_index,
+                value={"program": track.instrument.program},
+            )
+            if abs(float(track.instrument.volume) - 1.0) > 1e-9:
+                batch.add(
+                    "set_track_mix",
+                    track=track_index,
+                    value={"volume": float(track.instrument.volume)},
+                )
+            shifted = _shift_import_notes(track.notes, offset)
+            _set_notes_command(batch, track_index, shifted)
+    else:
+        if args.get("target_track") is None:
+            raise ValueError("mode=merge_into 时 target_track 必填")
+        target_index = _resolve_track(score, args["target_track"])
+        target = score.tracks[target_index]
+        part_ref = args.get("part")
+        _part_gate(target, part_ref, "import_midi")
+        part = _resolve_part(target, part_ref) if part_ref is not None else None
+        part_start = float(part.start) if part is not None else 0.0
+        existing = list(part.notes) if part is not None else list(target.notes)
+        merged_notes = [
+            note
+            for track in kept
+            for note in _shift_import_notes(track.notes, offset, part_start)
+        ]
+        merged_notes = [*existing, *merged_notes]
+        merged_notes.sort(key=lambda note: (note.start, note.pitch_midi))
+        _set_notes_command(batch, target_index, merged_notes, part_ref)
+
+    if adopted:
+        batch.add(
+            "set_tempo",
+            value={
+                "tempo": float(parsed.tempo),
+                "time_signature": str(parsed.time_signature),
+            },
+        )
+
+    score, out = _commit_batch(args, score, batch)
+    after_tempo = float(score.tempo)
+    after_signature = str(score.time_signature)
+    tempo_changed = (
+        abs(before_tempo - after_tempo) > 1e-9 or before_signature != after_signature
+    )
+    tempo_text = (
+        f"速度/拍号 {before_tempo:g} {before_signature} → "
+        f"{after_tempo:g} {after_signature}"
+        if tempo_changed
+        else f"速度/拍号保持 {after_tempo:g} {after_signature}"
+    )
+    adopted_text = "已采纳 MIDI 元数据" if adopted else "保留工程速度/拍号"
+    if mode == "new_tracks":
+        names = [score.tracks[index].name for index in range(first_new, len(score.tracks))]
+        route_text = f"新增轨 {names}"
+    else:
+        target = score.tracks[target_index]
+        part_text = f"，Part {args.get('part')!r}" if args.get("part") is not None else ""
+        route_text = f"合并到 track[{target_index}] {target.name}{part_text}"
+    return (
+        f"已导入 MIDI {midi_path}：{route_text}；来源轨 {source_tracks}；"
+        f"导入 {imported_notes} 音；自第 {start_bar} 小节起（+{offset:.3f}s）；"
+        f"{tempo_text}（{adopted_text}）｜ 写回：{out}"
+    )
 
 
 def tool_list_sources(args: dict) -> str:
@@ -1002,11 +1563,45 @@ _DRUM_PATTERNS: dict[str, list[tuple[int, int, int, float]]] = {
         (1, 2, 51, 0.74), (3, 2, 51, 0.66), (5, 2, 51, 0.70), (7, 2, 51, 0.74), (9, 2, 51, 0.66), (11, 2, 51, 0.70),
         (7, 1, 53, 0.80),
     ],
+    # 4/4 常用鼓型（16 分格 1..16）
+    "pop_4_4_base": [
+        (1, 2, 36, 0.95), (9, 2, 36, 0.90),
+        (5, 2, 38, 0.88), (13, 2, 38, 0.88),
+        (1, 1, 42, 0.62), (3, 1, 42, 0.55), (5, 1, 42, 0.62), (7, 1, 42, 0.55),
+        (9, 1, 42, 0.62), (11, 1, 42, 0.55), (13, 1, 42, 0.62), (15, 1, 42, 0.55),
+    ],
+    "pop_4_4_energy": [
+        (1, 3, 36, 0.98), (7, 2, 36, 0.90), (9, 3, 36, 0.98), (15, 1, 36, 0.86),
+        (5, 2, 38, 0.95), (13, 2, 38, 0.95), (5, 2, 39, 0.72), (13, 2, 39, 0.72),
+        (1, 1, 42, 0.78), (3, 1, 42, 0.62), (5, 1, 42, 0.72), (7, 1, 42, 0.62),
+        (9, 1, 42, 0.78), (11, 1, 42, 0.62), (13, 1, 42, 0.72), (15, 1, 46, 0.72),
+    ],
+    "rock_4_4_drive": [
+        (1, 2, 36, 0.98), (7, 2, 36, 0.92), (9, 2, 36, 0.95), (15, 1, 36, 0.88),
+        (5, 2, 38, 0.95), (13, 2, 38, 0.95),
+        (1, 1, 42, 0.76), (3, 1, 42, 0.64), (5, 1, 42, 0.74), (7, 1, 42, 0.64),
+        (9, 1, 42, 0.76), (11, 1, 42, 0.64), (13, 1, 42, 0.74), (15, 1, 42, 0.64),
+        (1, 1, 49, 0.72),
+    ],
+    "edm_4_4_four_on_floor": [
+        (1, 1, 36, 0.98), (5, 1, 36, 0.96), (9, 1, 36, 0.98), (13, 1, 36, 0.96),
+        (5, 1, 39, 0.82), (13, 1, 39, 0.82),
+        (3, 1, 42, 0.62), (7, 1, 42, 0.62), (11, 1, 42, 0.62), (15, 1, 42, 0.62),
+    ],
+}
+
+_DRUM_PATTERN_METERS = {
+    "wotaiko_drums_base": "6/8",
+    "wotaiko_drums_energy": "6/8",
+    "pop_4_4_base": "4/4",
+    "pop_4_4_energy": "4/4",
+    "rock_4_4_drive": "4/4",
+    "edm_4_4_four_on_floor": "4/4",
 }
 
 
 def tool_apply_pattern(args: dict) -> str:
-    """往鼓轨按内置 6/8 高速鼓型模板落 N 小节（base=主歌 / energy=副歌）。"""
+    """往鼓轨按内置 6/8 或 4/4 鼓型模板落 N 小节。"""
     score = _load(args["score_path"])
     ti = _resolve_track(score, args.get("track", 0))
     pattern = str(args.get("pattern", "wotaiko_drums_base"))
@@ -1017,22 +1612,39 @@ def tool_apply_pattern(args: dict) -> str:
         raise ValueError("start_bar / bars 需 ≥1")
     crash = bool(args.get("crash", False))
     bar_sec, gpb, grid_sec = _bar_grid_sec(score)
-    if gpb != 12:
-        raise ValueError(f"本模板面向 6/8（12 格/小节）；当前工程为 {score.time_signature!r}（{gpb} 格）")
+    expected_meter = _DRUM_PATTERN_METERS[pattern]
+    if score.time_signature != expected_meter:
+        raise ValueError(
+            f"pattern {pattern!r} 面向 {expected_meter}；当前工程为 {score.time_signature!r}"
+        )
     tr = score.tracks[ti]
+    part_ref = args.get("part")
+    _part_gate(tr, part_ref, "apply_pattern")
+    part = _resolve_part(tr, part_ref) if part_ref is not None else None
+    part_start = float(part.start) if part is not None else 0.0
     tpl = list(_DRUM_PATTERNS[pattern])
     if crash:
-        tpl.append((1, 2, 49, 0.9))
+        tpl.append((1, 4 if expected_meter == "4/4" else 2, 49, 0.9))
+    source_notes = list(part.notes) if part is not None else list(tr.notes)
+    updated = list(source_notes)
     n = 0
     for b in range(start_bar, start_bar + bars):
         for grid, ln, pitch, vel in tpl:
-            start = (b - 1) * bar_sec + (grid - 1) * grid_sec
-            tr.notes.append(_make_note(pitch, start, start + ln * grid_sec, vel))
+            abs_start = (b - 1) * bar_sec + (grid - 1) * grid_sec
+            local_start = abs_start - part_start
+            if local_start < -1e-9:
+                raise ValueError("鼓型落点位于 Part 起点之前")
+            updated.append(_make_note(pitch, local_start, local_start + ln * grid_sec, vel))
             n += 1
-    tr.notes.sort(key=lambda x: (x.start, x.pitch_midi))
-    tr.sync_default_part_length()
-    out = _save(score, _out_path(args, args["score_path"]))
-    return f"已按 {pattern} 落 小节 {start_bar}-{start_bar + bars - 1}（{n} 击）→ track[{ti}] {tr.name} ｜ 写回：{out}"
+    updated.sort(key=lambda x: (x.start, x.pitch_midi))
+    batch = EditBatch(label="apply_pattern")
+    _set_notes_command(batch, ti, updated, part_ref)
+    score, out = _commit_batch(args, score, batch)
+    part_note = f"，Part {part_ref!r}" if part_ref is not None else ""
+    return (
+        f"已按 {pattern} 落 小节 {start_bar}-{start_bar + bars - 1}"
+        f"（{n} 击）→ track[{ti}] {score.tracks[ti].name}{part_note} ｜ 写回：{out}"
+    )
 
 
 def tool_analyze_levels(args: dict) -> str:
@@ -1465,6 +2077,8 @@ def register_compose_tools(registry: ToolRegistry) -> None:
             "name": {"type": "string"},
             "program": {"type": "string"},
             "volume": {"type": "number"},
+            "bus": {"type": "string", "description": "目标总线名（缺省 master）"},
+            "folder": {"type": "string", "description": "文件夹归属（可选）"},
         }, "required": ["score_path", "program"]},
         handler=tool_create_track))
 
@@ -1472,15 +2086,17 @@ def register_compose_tools(registry: ToolRegistry) -> None:
         name="write_notes",
         description=("按「小节+16分格」写音符：notes=[{bar,grid,len,note|pitch_midi,velocity?}] 或 compact='bar,grid,len,pitch[,vel];…'（大批量推荐，更省 token）；"
                      "重复段落优先用 duplicate_bars。velocity 默认 0.8（支持 0.0–1.0；若批内含 >1.0 自动按 MIDI 0–127 除以 127 归一化）；"
-                     "6/8 每小节 12 格（八分格 n = 16分格 2n-1），4/4 每小节 16 格；"
+                     "支持跨小节长音、subdiv=16/8T/16T；多 Part 轨须显式传 part；"
                      "音名 C4=60（如 E4 / f#3）；mode=append 追加｜replace 覆盖写入"
                      "（只重写本次涉及的小节范围、范围外保留；无「清空」模式）"),
         parameters={"type": "object", "properties": {
             "score_path": {"type": "string"},
             "track": {"description": "轨索引或轨名"},
+            "part": {"description": "Part id 或索引；多 Part/偏移 Part 轨必填"},
             "notes": {"type": "array", "items": {"type": "object"}},
             "compact": {"type": "string", "description": "大批量简写：分号或换行分隔的 'bar,grid,len,pitch[,velocity];…'，如 '1,1,1,36,104;1,5,2,E4,110'"},
             "mode": {"type": "string", "enum": ["append", "replace"]},
+            "subdiv": {"type": "string", "enum": ["16", "8T", "16T"], "description": "网格：16=十六分音符；8T/16T=八分/十六分三连音"},
         }, "required": ["score_path"]},
         handler=tool_write_notes))
 
@@ -1493,12 +2109,13 @@ def register_compose_tools(registry: ToolRegistry) -> None:
             "src_end_bar": {"type": "integer"},
             "dest_start_bar": {"type": "integer"},
             "track": {"description": "轨索引或轨名（缺省=全轨）"},
+            "part": {"description": "Part id 或索引（仅指定 track 时可用）"},
         }, "required": ["score_path", "src_start_bar", "src_end_bar", "dest_start_bar"]},
         handler=tool_duplicate_bars))
 
     registry.register(ToolSpec(
         name="set_track_mix",
-        description="调轨音量（Instrument.volume 0-2）、声像（pan -1..1，负左正右）与静音/独奏（mute/solo）",
+        description="调轨音量、声像、静音/独奏、目标总线与 Send 支路（全部经命令层）",
         parameters={"type": "object", "properties": {
             "score_path": {"type": "string"},
             "track": {"description": "轨索引或轨名"},
@@ -1506,8 +2123,108 @@ def register_compose_tools(registry: ToolRegistry) -> None:
             "pan": {"type": "number"},
             "mute": {"type": "boolean"},
             "solo": {"type": "boolean"},
+            "bus": {"type": "string", "description": "目标总线名或 master"},
+            "sends": {"type": "object", "description": "{总线名: 发送量 0..1}；整体替换该轨 Send 表"},
         }, "required": ["score_path"]},
         handler=tool_set_track_mix))
+
+    registry.register(ToolSpec(
+        name="manage_routing",
+        description="管理总线、文件夹混音与轨道文件夹归属；全部通过 EditBatch 命令层执行",
+        parameters={"type": "object", "properties": {
+            "score_path": {"type": "string"},
+            "action": {
+                "type": "string",
+                "enum": ["add_bus", "remove_bus", "set_bus_mix", "set_folder_mix", "set_track_folder"],
+            },
+            "name": {"type": "string", "description": "总线名（add_bus 可省略以自动编号）"},
+            "folder": {"type": "string", "description": "文件夹名；set_track_folder 传空串表示移出"},
+            "track": {"description": "set_track_folder 用：轨索引或轨名"},
+            "volume": {"type": "number"},
+            "pan": {"type": "number"},
+            "mute": {"type": "boolean"},
+            "solo": {"type": "boolean"},
+            "output": {"type": "string"},
+        }, "required": ["score_path", "action"]},
+        handler=tool_manage_routing))
+
+    registry.register(ToolSpec(
+        name="set_automation",
+        description=(
+            "写 track/bus/master 自动化曲线（volume/pan/bend/cc1/cc11/cc64）。"
+            "支持秒点与 bar/grid/beat 音乐坐标，默认 upsert；物化 lanes 时自动补道。"
+        ),
+        parameters={"type": "object", "properties": {
+            "score_path": {"type": "string"},
+            "target": {"type": "string", "enum": ["track", "bus", "master"]},
+            "track": {"description": "target=track 时用：轨索引或轨名"},
+            "ref": {"type": "string", "description": "target=bus 时用：总线名"},
+            "param": {"type": "string", "enum": ["volume", "pan", "bend", "cc1", "cc11", "cc64"]},
+            "mode": {"type": "string", "enum": ["upsert", "replace", "delete_range", "clear"]},
+            "points": {
+                "type": "array",
+                "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+            },
+            "bar_points": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "bar": {"type": "integer"},
+                        "grid": {"type": "number"},
+                        "beat": {"type": "number"},
+                        "value": {"type": "number"},
+                    },
+                    "required": ["bar", "value"],
+                },
+            },
+            "range_start": {"type": "number"},
+            "range_end": {"type": "number"},
+            "bar_range": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "minItems": 2,
+                "maxItems": 2,
+            },
+            "output": {"type": "string"},
+        }, "required": ["score_path", "param"]},
+        handler=tool_set_automation))
+
+    registry.register(ToolSpec(
+        name="import_midi",
+        description=(
+            "导入仓库内 .mid/.midi：new_tracks 新建声部轨，或 merge_into 合并到目标轨/Part；"
+            "按 start_bar 对齐并可选采纳 MIDI 速度/拍号；全部经 EditBatch 落定。"
+        ),
+        parameters={"type": "object", "properties": {
+            "score_path": {"type": "string"},
+            "midi_path": {
+                "type": "string",
+                "description": "仓库根相对路径或仓库内绝对路径（.mid/.midi，≤8MB）",
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["new_tracks", "merge_into"],
+                "description": "new_tracks=新增轨（默认）；merge_into=并入已有轨",
+            },
+            "target_track": {
+                "description": "mode=merge_into 时必填：轨索引或轨名",
+            },
+            "part": {
+                "description": "merge_into 可选：Part id 或索引；多 Part/偏移 Part 轨必填",
+            },
+            "start_bar": {
+                "type": "integer",
+                "description": "导入起点小节（1 起，默认 1）",
+            },
+            "tempo_policy": {
+                "type": "string",
+                "enum": ["adopt_if_empty", "keep_project", "adopt_midi"],
+                "description": "空工程采纳 / 保留工程 / 总是采纳 MIDI 的速度与拍号",
+            },
+            "output": {"type": "string"},
+        }, "required": ["score_path", "midi_path"]},
+        handler=tool_import_midi))
 
     registry.register(ToolSpec(
         name="list_sources",
@@ -1641,10 +2358,12 @@ def register_compose_tools(registry: ToolRegistry) -> None:
 
     registry.register(ToolSpec(
         name="apply_pattern",
-        description="往鼓轨落内置 6/8 高速鼓型：wotaiko_drums_base（主歌）/ wotaiko_drums_energy（副歌）；crash=true 加段头镲",
+        description=("往鼓轨落内置鼓型：2 套 6/8 术力口型 + 4 套 4/4 常用型；"
+                     "多 Part 轨须显式传 part；crash=true 加段头镲"),
         parameters={"type": "object", "properties": {
             "score_path": {"type": "string"},
             "track": {"description": "轨索引或轨名（缺省 0）"},
+            "part": {"description": "Part id 或索引；多 Part/偏移 Part 轨必填"},
             "pattern": {"type": "string", "enum": list(_DRUM_PATTERNS)},
             "start_bar": {"type": "integer"},
             "bars": {"type": "integer"},

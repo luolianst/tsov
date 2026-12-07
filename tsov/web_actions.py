@@ -32,6 +32,9 @@ TOOL_LABELS: dict[str, str] = {
     "write_notes": "写音符",
     "duplicate_bars": "复制小节",
     "set_track_mix": "调音量/声像",
+    "set_automation": "写自动化",
+    "manage_routing": "管理路由",
+    "import_midi": "导入 MIDI",
     "list_sources": "查音源库",
     "mount_source": "挂载音源",
     "freeze_track": "冻结轨",
@@ -61,7 +64,8 @@ READ_TOOLS: frozenset[str] = frozenset({
 # 会写 score（产生新 JSON 落盘）的工具——动作级撤销的适用范围
 SCORE_WRITING_TOOLS: frozenset[str] = frozenset({
     "edit_score", "set_tempo", "voice_to_score", "create_track", "write_notes",
-    "duplicate_bars", "set_track_mix", "mount_source", "remove_track", "rename_track", "apply_effect", "fx", "apply_pattern",
+    "duplicate_bars", "set_track_mix", "set_automation", "manage_routing", "import_midi",
+    "mount_source", "remove_track", "rename_track", "apply_effect", "fx", "apply_pattern",
     "freeze_track", "unfreeze_track",
     "set_instrument_param", "load_instrument_preset",
 })
@@ -112,6 +116,34 @@ def summarize_args(tool: str, args: dict | None) -> str:
                 bits.append(f"音量 {a['volume']}")
             if a.get("pan") is not None:
                 bits.append(f"声像 {a['pan']}")
+            if a.get("bus") is not None:
+                bits.append(f"总线 {a['bus']}")
+            if a.get("sends") is not None:
+                bits.append(f"Send {len(a['sends']) if isinstance(a['sends'], dict) else '?'} 路")
+            return " · ".join(bits)
+        if tool == "set_automation":
+            target = a.get("target") or "track"
+            who = (
+                f"轨 {a.get('track', 0)}"
+                if target == "track"
+                else (f"总线 {a.get('ref', '?')}" if target == "bus" else "master")
+            )
+            points = a.get("points")
+            n = len(points) if isinstance(points, list) else len(a.get("bar_points") or [])
+            return f"{who} · {a.get('param', '?')} · {n} 点 · {a.get('mode', 'upsert')}"
+        if tool == "manage_routing":
+            action = a.get("action") or "?"
+            who = a.get("name") or a.get("folder")
+            if action == "set_track_folder":
+                who = f"轨 {a.get('track', 0)} → {a.get('folder', '')!r}"
+            return f"{action}" + (f" · {_short(who, 28)}" if who is not None else "")
+        if tool == "import_midi":
+            bits = [_base(a.get("midi_path")) or "?", a.get("mode") or "new_tracks"]
+            if a.get("target_track") is not None:
+                bits.append(f"轨 {a['target_track']}")
+            if a.get("part") is not None:
+                bits.append(f"Part {a['part']}")
+            bits.append(f"自 {a.get('start_bar', 1)} 小节")
             return " · ".join(bits)
         if tool == "mount_source":
             return f"轨 {a.get('track', 0)} · {_short(a.get('source_id'), 32)}"
