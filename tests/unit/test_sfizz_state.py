@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import uuid
 from pathlib import Path
 
 import pytest
 
 from tsov.core.notes import Note
 from tsov.core.score import Instrument, Score, Track
+from tsov.host import sfizz_state as sfizz_mod
 from tsov.host.sfizz_state import (
     build_sfizz_state,
     ensure_sfizz_state,
+    find_sfizz_vst3,
     juce_b64_decode,
     juce_b64_encode,
     parse_sfizz_state_path,
@@ -16,6 +19,8 @@ from tsov.host.sfizz_state import (
 from tsov.webapp import live_transport as lt
 from tsov.webapp.live_transport import LiveTransport, LiveUnsupported
 from tsov.webapp.state import EventBus
+
+from unit._cleanup import rmtree_force
 
 
 class _Project:
@@ -45,6 +50,67 @@ def test_build_and_parse_sfizz_state_with_spaces():
 def test_build_sfizz_state_rejects_non_ascii():
     with pytest.raises(ValueError, match="ASCII"):
         build_sfizz_state(r"D:\音色库\大提琴.sfz")
+
+
+def _make_vst3_bundle(root: Path) -> Path:
+    bundle = root / "sfizz.vst3"
+    inner = bundle / "Contents" / "x86_64-win" / "sfizz.vst3"
+    inner.parent.mkdir(parents=True, exist_ok=True)
+    inner.write_bytes(b"fake-vst3")
+    return bundle
+
+
+def test_find_sfizz_vst3_env_override_bundle_and_builtin_switch(monkeypatch):
+    """环境变量覆盖接受单文件/bundle；TSOV_SFZ_BUILTIN=1 无条件强制回退。"""
+    d = Path("output") / f"sfztest-{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        override = d / "override.vst3"
+        override.write_bytes(b"fake-vst3")
+        bundle = _make_vst3_bundle(d / "bundle-root")
+        monkeypatch.setattr(sfizz_mod, "_DEFAULT_SFIZZ_CANDIDATES", ())
+        monkeypatch.delenv("TSOV_SFZ_BUILTIN", raising=False)
+
+        monkeypatch.setenv("TSOV_SFIZZ_VST3", str(override))
+        assert find_sfizz_vst3() == override.resolve()
+
+        monkeypatch.setenv("TSOV_SFIZZ_VST3", str(bundle))
+        assert find_sfizz_vst3() == bundle.resolve()
+
+        monkeypatch.setenv("TSOV_SFZ_BUILTIN", "1")
+        assert find_sfizz_vst3() is None
+    finally:
+        rmtree_force(d)
+
+
+def test_find_sfizz_vst3_default_order_skips_invalid_bundle(monkeypatch):
+    """默认候选按顺序探测；无效 bundle/环境覆盖会跳过，不遮蔽后续有效插件。"""
+    d = Path("output") / f"sfztest-{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        invalid_bundle = d / "invalid.vst3"
+        invalid_bundle.mkdir()
+        first_file = d / "first.vst3"
+        first_file.write_bytes(b"fake-vst3")
+        valid_bundle = _make_vst3_bundle(d / "bundle-root")
+
+        monkeypatch.delenv("TSOV_SFZ_BUILTIN", raising=False)
+        monkeypatch.setenv("TSOV_SFIZZ_VST3", str(invalid_bundle))
+        monkeypatch.setattr(
+            sfizz_mod,
+            "_DEFAULT_SFIZZ_CANDIDATES",
+            (invalid_bundle, first_file, valid_bundle),
+        )
+        assert find_sfizz_vst3() == first_file.resolve()
+
+        monkeypatch.setattr(
+            sfizz_mod,
+            "_DEFAULT_SFIZZ_CANDIDATES",
+            (invalid_bundle, valid_bundle),
+        )
+        assert find_sfizz_vst3() == valid_bundle.resolve()
+    finally:
+        rmtree_force(d)
 
 
 def test_ensure_sfizz_state_idempotent_and_isolated(tmp_path):

@@ -125,6 +125,8 @@ class HostSession:
                         "preset": getattr(track.instrument, "preset", None),
                         "base_dir": base_dir,
                     }
+                elif str(track.instrument.program or "").startswith("sfz:"):
+                    extra = {"base_dir": base_dir}
                 factory = partial(make_source, track.instrument.program,
                                   soundfont=getattr(track.instrument, "soundfont", "") or soundfont,
                                   samplerate=samplerate, **extra)

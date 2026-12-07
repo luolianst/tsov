@@ -16,8 +16,10 @@ import pytest
 
 from tsov.core.notes import Note
 from tsov.core.score import Instrument, Score, Track
+from tsov.host.engine import HostEngine
 from tsov.host.instrument import SF2Source, SFZSource, VST3Source, _parse_sfz, _sfz_key, make_source
 from tsov.host.session import HostSession
+from tsov.host.sfizz_state import find_sfizz_vst3
 
 from unit._cleanup import rmtree_force
 from unit._vst_helpers import assert_onset_stable
@@ -29,6 +31,8 @@ try:
     _HAS_DAWDREAMER = True
 except ImportError:  # pragma: no cover
     _HAS_DAWDREAMER = False
+
+_REAL_SFIZZ = find_sfizz_vst3()
 
 
 def _note(start, end, pitch, vel=0.8):
@@ -160,6 +164,236 @@ def test_sfz_note_name_keys_and_bad_region_skipped():
         rmtree_force(d)
 
 
+def test_sfz_source_one_shot_keeps_full_sample_tail():
+    """one_shot 不按短 MIDI 音符截断：0.05s 音符仍保留 0.4s 采样的后半段。"""
+    import soundfile as sf
+
+    d = Path("output") / f"sfztest-{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        sr = 44100
+        t = np.arange(int(sr * 0.4)) / sr
+        tone = (0.5 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32)
+        sf.write(str(d / "one-shot.wav"), tone, sr, subtype="PCM_16")
+        (d / "one-shot.sfz").write_text(
+            "<region> sample=one-shot.wav key=60 loop_mode=one_shot\n",
+            encoding="utf-8",
+        )
+
+        src = SFZSource(str(d / "one-shot.sfz"))
+        out = src.render([_note(0.05, 0.10, 60, 1.0)], sr, int(sr * 0.5))
+        tail = out[int(sr * 0.15): int(sr * 0.35)]
+        assert tail.size > 0
+        assert float(np.sqrt(np.mean(np.square(tail)))) > 0.05
+    finally:
+        rmtree_force(d)
+
+
+def test_make_source_sfz_routes_to_sfizz_state(monkeypatch):
+    """sfizz + dawdreamer 可用：生成每轨 state，交给 VST3Source 而非内置 SFZSource。"""
+    d = Path("output") / f"sfztest-{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        sfz = d / "kit.sfz"
+        sfz.write_text("<region> sample=missing.wav key=36\n", encoding="utf-8")
+        sfizz = d / "sfizz.vst3"
+        sfizz.write_bytes(b"fake-vst3")
+        state = d / "kit.state"
+        state.write_bytes(b"fake-state")
+        seen = {}
+
+        class _FakeVST3Source:
+            def __init__(self, plugin_path, *, preset=None, samplerate=44100, **kwargs):
+                seen.update(
+                    plugin_path=plugin_path,
+                    preset=preset,
+                    samplerate=samplerate,
+                    kwargs=kwargs,
+                )
+
+        class _UnexpectedSFZSource:
+            def __init__(self, *_args, **_kwargs):
+                raise AssertionError("可用 sfizz 时不应进入内置 SFZSource")
+
+        monkeypatch.setattr("tsov.host.instrument.find_sfizz_vst3", lambda: sfizz)
+        monkeypatch.setattr(
+            "tsov.host.instrument.importlib.util.find_spec",
+            lambda name: object() if name == "dawdreamer" else None,
+        )
+        monkeypatch.setattr("tsov.host.instrument.ensure_sfizz_state", lambda _path: state)
+        monkeypatch.setattr("tsov.host.instrument.VST3Source", _FakeVST3Source)
+        monkeypatch.setattr("tsov.host.instrument.SFZSource", _UnexpectedSFZSource)
+
+        src = make_source(f"sfz:{sfz}", samplerate=48000)
+        assert isinstance(src, _FakeVST3Source)
+        assert seen == {
+            "plugin_path": str(sfizz),
+            "preset": {"kind": "state", "path": str(state)},
+            "samplerate": 48000,
+            "kwargs": {},
+        }
+    finally:
+        rmtree_force(d)
+
+
+def test_make_source_sfz_non_ascii_state_falls_back(monkeypatch, caplog):
+    """sfizz state 不支持非 ASCII 路径时，warning 后回退内置 SFZSource。"""
+    d = Path("output") / f"sfztest-{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        sfz = d / "音色.sfz"
+        sfz.write_text("<region> sample=missing.wav key=60\n", encoding="utf-8")
+        sfizz = d / "sfizz.vst3"
+        sfizz.write_bytes(b"fake-vst3")
+        seen = {}
+
+        def _raise_non_ascii(_path):
+            raise ValueError("ASCII only")
+
+        class _FakeSFZSource:
+            def __init__(self, sfz_path, **params):
+                seen.update(sfz_path=sfz_path, params=params)
+
+        class _UnexpectedVST3Source:
+            def __init__(self, *_args, **_kwargs):
+                raise AssertionError("state 生成失败时不应进入 VST3Source")
+
+        monkeypatch.setattr("tsov.host.instrument.find_sfizz_vst3", lambda: sfizz)
+        monkeypatch.setattr(
+            "tsov.host.instrument.importlib.util.find_spec",
+            lambda _name: object(),
+        )
+        monkeypatch.setattr("tsov.host.instrument.ensure_sfizz_state", _raise_non_ascii)
+        monkeypatch.setattr("tsov.host.instrument.SFZSource", _FakeSFZSource)
+        monkeypatch.setattr("tsov.host.instrument.VST3Source", _UnexpectedVST3Source)
+
+        with caplog.at_level("WARNING", logger="tsov.host.instrument"):
+            src = make_source(f"sfz:{sfz.name}", base_dir=d, samplerate=32000)
+        assert isinstance(src, _FakeSFZSource)
+        assert seen == {"sfz_path": str(sfz), "params": {"samplerate": 32000}}
+        assert "回退内置 SFZSource" in caplog.text
+    finally:
+        rmtree_force(d)
+
+
+@pytest.mark.parametrize("mode", ["builtin", "no-sfizz", "no-dawdreamer"])
+def test_make_source_sfz_falls_back_when_backend_unavailable(monkeypatch, mode):
+    """TSOV_SFZ_BUILTIN=1、无 sfizz 或无 dawdreamer 时均安全走内置 SFZSource。"""
+    d = Path("output") / f"sfztest-{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        sfz = d / "kit.sfz"
+        sfz.write_text("<region> sample=missing.wav key=36\n", encoding="utf-8")
+        sfizz = d / "sfizz.vst3"
+        sfizz.write_bytes(b"fake-vst3")
+        seen = {}
+
+        class _FakeSFZSource:
+            def __init__(self, sfz_path, **params):
+                seen.update(sfz_path=sfz_path, params=params)
+
+        def _unexpected_state(_path):
+            raise AssertionError("后端不可用时不应生成 sfizz state")
+
+        monkeypatch.delenv("TSOV_SFZ_BUILTIN", raising=False)
+        if mode == "builtin":
+            monkeypatch.setenv("TSOV_SFZ_BUILTIN", "1")
+        elif mode == "no-sfizz":
+            monkeypatch.setattr("tsov.host.instrument.find_sfizz_vst3", lambda: None)
+        else:
+            monkeypatch.setattr("tsov.host.instrument.find_sfizz_vst3", lambda: sfizz)
+            monkeypatch.setattr("tsov.host.instrument.importlib.util.find_spec", lambda _name: None)
+        monkeypatch.setattr("tsov.host.instrument.ensure_sfizz_state", _unexpected_state)
+        monkeypatch.setattr("tsov.host.instrument.SFZSource", _FakeSFZSource)
+
+        src = make_source(f"sfz:{sfz}", samplerate=22050)
+        assert isinstance(src, _FakeSFZSource)
+        assert seen == {"sfz_path": str(sfz), "params": {"samplerate": 22050}}
+    finally:
+        rmtree_force(d)
+
+
+def test_host_session_sfz_passes_base_dir_without_vst_params(monkeypatch):
+    """HostSession 对相对 sfz: 轨传 base_dir，但不透传 VST3 专用 params/preset。"""
+    d = Path("output") / f"sfztest-{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        calls = []
+
+        class _FakeSource:
+            def close(self):
+                pass
+
+        def _fake_make_source(program, **kwargs):
+            calls.append((program, kwargs))
+            return _FakeSource()
+
+        monkeypatch.setattr("tsov.host.session.make_source", _fake_make_source)
+        score = Score(tracks=[
+            Track(
+                name="kit",
+                instrument=Instrument(program="sfz:drums/kit.sfz", params={"Cutoff": 0.5},
+                                      preset={"kind": "state", "path": "ignored.state"}),
+            ),
+        ])
+        sess = HostSession.from_score(
+            score,
+            soundfont="/unused.sf2",
+            samplerate=48000,
+            base_dir=d,
+            lazy=False,
+        )
+        assert len(sess.tracks) == 1
+        program, kwargs = calls[0]
+        assert program == "sfz:drums/kit.sfz"
+        assert kwargs["base_dir"] == d
+        assert "params" not in kwargs and "preset" not in kwargs
+    finally:
+        rmtree_force(d)
+
+
+@pytest.mark.skipif(
+    _REAL_SFIZZ is None or not _HAS_DAWDREAMER,
+    reason="宿主机未就位 sfizz.vst3 或 dawdreamer",
+)
+def test_real_sfizz_make_source_host_engine_keeps_one_shot_tail(monkeypatch):
+    """真实 sfizz：make_source + HostEngine 离线渲染仍遵守 one_shot 完整尾音。"""
+    import soundfile as sf
+
+    d = Path("output") / f"sfztest-{uuid.uuid4().hex[:8]}"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        sr = 44100
+        t = np.arange(int(sr * 0.4)) / sr
+        tone = (0.5 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32)
+        sf.write(str(d / "one-shot.wav"), tone, sr, subtype="PCM_16")
+        sfz = d / "one-shot.sfz"
+        sfz.write_text(
+            "<region> sample=one-shot.wav key=60 loop_mode=one_shot\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr("tsov.host.sfizz_state._DEFAULT_STATE_DIR", d / ".tsov-editor")
+        score = Score(tracks=[
+            Track(
+                name="kick",
+                instrument=Instrument(backend="sfz", program=f"sfz:{sfz}"),
+                notes=[_note(0.05, 0.10, 60, 1.0)],
+            ),
+        ])
+        engine = HostEngine(soundfont=str(d / "unused.sf2"), samplerate=sr)
+        session = engine.load(score, base_dir=d, lazy=False)
+        try:
+            assert isinstance(session.tracks[0].source, VST3Source)
+            out = engine.render(session, stereo=False)
+        finally:
+            session.close()
+
+        tail = np.asarray(out[int(sr * 0.15): int(sr * 0.35)], dtype=np.float32)
+        assert float(np.sqrt(np.mean(np.square(tail)))) > 0.01
+    finally:
+        rmtree_force(d)
+
+
 # ---------------------------------------------------------------------------
 # SF2（FluidSynth）——关键回归：打击乐仓库位
 # ---------------------------------------------------------------------------
@@ -281,5 +515,7 @@ def test_make_source_dispatch():
         src.close()
     with pytest.raises(RuntimeError):
         make_source("piano")  # 无 soundfont
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="SFZ 路径不能为空"):
+        make_source("sfz:   ")
+    with pytest.raises(RuntimeError, match="SFZ 文件不存在"):
         make_source("sfz:no-such-file.sfz")

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -18,6 +19,8 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+
+from .sfizz_state import find_sfizz_vst3
 
 CACHE_VERSION = 2          # 手动口径版本（语义变更时 +1；自动失效见 CODE_FP）
 DIRNAME = ".stem-cache"
@@ -58,6 +61,24 @@ def _vst_plugin_epoch(program: str) -> int:
         return 0
 
 
+def _sfz_backend_id(program: str) -> dict[str, object] | None:
+    """SFZ 渲染后端轻量指纹；不实例化 source、不拉起 VST worker。"""
+    if not program.startswith("sfz:"):
+        return None
+    try:
+        sfizz_bin = find_sfizz_vst3()
+    except Exception:  # noqa: BLE001 —— 缓存键永不因探测面异常而炸
+        sfizz_bin = None
+    try:
+        has_dawdreamer = importlib.util.find_spec("dawdreamer") is not None
+    except (ImportError, ValueError):
+        has_dawdreamer = False
+    return {
+        "sfizz": str(sfizz_bin) if sfizz_bin is not None else "",
+        "dawdreamer": has_dawdreamer,
+    }
+
+
 def track_key(track, samplerate: int) -> str:
     """轨道内容指纹（ADR-0018）：只含影响「音源+效果」输出的字段。
 
@@ -65,6 +86,7 @@ def track_key(track, samplerate: int) -> str:
     否则 freeze 缓存会静默回放旧音色。
     P62b 增补：**插件编辑器代际（instance）入键**——过桥解锁（关窗）后必须失效重渲，
     否则会命中断桥前的静默 stem（假静音）。
+    SFZ 增补：**sfizz/dawdreamer 后端可用性入键**——插件启停会切换 VST3/内置采样器。
     """
     inst = track.instrument
     payload = {
@@ -91,6 +113,9 @@ def track_key(track, samplerate: int) -> str:
             for n in track.notes
         ],
     }
+    sfz_backend = _sfz_backend_id(str(inst.program))
+    if sfz_backend is not None:
+        payload["sfz_backend"] = sfz_backend
     blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()[:24]
 

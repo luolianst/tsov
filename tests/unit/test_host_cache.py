@@ -89,6 +89,24 @@ def test_track_key_includes_code_fingerprint(monkeypatch):
     assert track_key(t, SR) != k0
 
 
+def test_track_key_includes_sfz_backend_availability(monkeypatch):
+    """同一 SFZ 轨在 sfizz/dawdreamer 启停后必须换 stem 键（不拉起 worker）。"""
+    from tsov.host import cache as cache_mod
+
+    t = _track(program="sfz:D:/sfz/kit.sfz")
+    monkeypatch.setattr(cache_mod, "find_sfizz_vst3", lambda: None)
+    monkeypatch.setattr(cache_mod.importlib.util, "find_spec", lambda _name: None)
+    builtin = track_key(t, SR)
+
+    monkeypatch.setattr(cache_mod, "find_sfizz_vst3", lambda: Path("D:/VST3/sfizz.vst3"))
+    no_dawdreamer = track_key(t, SR)
+
+    monkeypatch.setattr(cache_mod.importlib.util, "find_spec", lambda _name: object())
+    sfizz = track_key(t, SR)
+
+    assert len({builtin, no_dawdreamer, sfizz}) == 3
+
+
 def test_stem_store_roundtrip_and_gc():
     """stem 库：float32 无声损往返；GC 保留引用、清理孤儿与退役目录。"""
     ws = _ws()

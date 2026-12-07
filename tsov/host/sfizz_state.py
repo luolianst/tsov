@@ -18,19 +18,53 @@ import struct
 import tempfile
 from pathlib import Path
 
-_JUCE_B64 = ".0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+"
+_JUCE_B64 = ".ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"
 _JUCE_DEC = {ch: idx for idx, ch in enumerate(_JUCE_B64)}
 
 # 从 D:\VST3\sfizz.vst3 默认 save_state() 提取的 77 字节默认参数尾
 _SFIZZ_DEFAULT_TAIL = bytes.fromhex(
-    "000000006800000000000000004800a00100000080de00000000809e68000000"
-    "80040000a00100000014000080050000000000f2ffffff0300000011a04e1dec"
-    "6714000000a067150000004064"
+    "0000000040000000000000000020000001000000003c0000000000dc43000000"
+    "0002000000010000000a000000030000000000ffffffff030000000700269349"
+    "3f0a000000003f0b000000803f"
 )
 
 _ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_STATE_DIR = _ROOT / "output" / ".tsov-editor"
+_DEFAULT_SFIZZ_CANDIDATES = (
+    Path("D:/VST3/sfizz.vst3"),
+    Path("C:/Program Files/Common Files/VST3/sfizz.vst3"),
+    _ROOT / "vendor" / "vst3" / "sfizz.vst3",
+)
 _ICOMP_RE = re.compile(r"<IComponent>([^<]+)</IComponent>")
+
+
+def _valid_sfizz_vst3(path: str | Path) -> Path | None:
+    """校验 VST3 单文件或 bundle；bundle 内必须存在 Windows VST3 二进制。"""
+    candidate = Path(path).expanduser()
+    if candidate.is_file() and candidate.suffix.lower() == ".vst3":
+        return candidate.resolve()
+    if candidate.is_dir() and candidate.suffix.lower() == ".vst3":
+        if any(inner.is_file() for inner in candidate.glob("Contents/*/*.vst3")):
+            return candidate.resolve()
+    return None
+
+
+def find_sfizz_vst3() -> Path | None:
+    """定位可用的 sfizz.vst3；环境变量覆盖优先，默认路径按固定顺序探测。"""
+    if os.environ.get("TSOV_SFZ_BUILTIN") == "1":
+        return None
+
+    override = os.environ.get("TSOV_SFIZZ_VST3", "").strip()
+    if override:
+        found = _valid_sfizz_vst3(override)
+        if found is not None:
+            return found
+
+    for candidate in _DEFAULT_SFIZZ_CANDIDATES:
+        found = _valid_sfizz_vst3(candidate)
+        if found is not None:
+            return found
+    return None
 
 
 def juce_b64_encode(data: bytes) -> str:

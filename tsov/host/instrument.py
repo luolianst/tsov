@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import abc
+import importlib.util
+import logging
 import os
 import re
 import threading
@@ -23,7 +25,11 @@ import numpy as np
 
 from ..core.notes import Note
 from ..midi.export import DRUM_BANK, GM_PROGRAMS, is_drum_track, program_number  # noqa: F401  约定即文档
+from .sfizz_state import ensure_sfizz_state, find_sfizz_vst3
 from .vst_worker import VST_BLOCK, apply_params, events_from_notes, finish_audio, get_worker
+
+
+logger = logging.getLogger(__name__)
 
 
 class SoundSource(abc.ABC):
@@ -360,8 +366,8 @@ class SFZSource(SoundSource):
     支持的 SFZ 子集（原型级，够用即止）：
     - `<global>` / `<group>` 段落默认值（被 `<region>` 继承）
     - region：`sample`（必填，相对 sfz 文件解析）、`lokey`/`hikey`、`pitch_keycenter`、`key`、
-      `lovel`/`hivel`、`volume`（dB）、`offset`（采样偏移，Samples）
-    - 渲染：线性插值变调（ratio = 2^((note-keycenter)/12)）、力度平方映射、单发（不循环）
+      `lovel`/`hivel`、`volume`（dB）、`offset`（采样偏移，Samples）、`loop_mode=one_shot`
+    - 渲染：线性插值变调（ratio = 2^((note-keycenter)/12)）、力度平方映射；one_shot 保留完整尾音
     - 未命中任何 region 的音符 → 静音跳过（不报错）
 
     更完整语义（loop/滤波器/包络/多区域交叉淡入）留给 sfizz VST3 插件接 VST3Source 走。
@@ -410,16 +416,25 @@ class SFZSource(SoundSource):
                 sample = sample[int(reg["offset"]):]
             ratio = 2.0 ** ((int(n.pitch_midi) - _sfz_key(reg.get("pitch_keycenter", 60))) / 12.0)
             start = max(0.0, float(n.start))
-            dur = max(0.01, float(n.end) - start)
-            out_len = int(round(dur * samplerate))
+            i0 = int(round(start * samplerate))
+            one_shot = str(reg.get("loop_mode") or "").strip().lower() == "one_shot"
+            if one_shot:
+                full_len = int(np.floor((sample.size - 1) / ratio)) + 1 if sample.size else 0
+                out_len = min(max(0, n_frames - i0), full_len)
+            else:
+                dur = max(0.01, float(n.end) - start)
+                out_len = int(round(dur * samplerate))
+            if out_len <= 0:
+                continue
             src_idx = np.arange(out_len, dtype=np.float64) * ratio
-            take = sample[: int(min(len(sample), np.ceil(src_idx[-1] + 2)))] if out_len else sample[:0]
+            if one_shot:
+                src_idx = np.minimum(src_idx, float(sample.size - 1))
+            take = sample[: int(min(len(sample), np.ceil(src_idx[-1] + 2)))]
             if take.size < 2:
                 continue
             vals = np.interp(src_idx, np.arange(take.size), take).astype(np.float32)
             gain = (min(1.0, max(0.0, float(n.velocity))) ** 2) * (10.0 ** (float(reg.get("volume", 0.0)) / 20.0))
             vals = vals * gain
-            i0 = int(round(start * samplerate))
             i1 = min(n_frames, i0 + out_len)
             if i1 > i0:
                 out[i0:i1] += vals[: i1 - i0]
@@ -571,13 +586,42 @@ def _pick_region(regions: list[dict], pitch: int, velocity: float) -> dict | Non
 def make_source(program: str, soundfont: str | None = None, **params) -> SoundSource:
     """按 Instrument.program 构造音源（工厂）。
 
-    program 形如 "vst3:<path>" / "sfz:<path>" 时走对应音源（DawDreamer / 内置采样器）；
-    其余按 SF2（fluidsynth）处理。
+    program 形如 "vst3:<path>" / "sfz:<path>" 时走对应音源；SFZ 优先 sfizz VST3，
+    插件或 dawdreamer 不可用时回退内置采样器；其余按 SF2（fluidsynth）处理。
     """
+    base_dir = params.pop("base_dir", None)
     if program.startswith("vst3:"):
-        return VST3Source(program[len("vst3:") :], **params)
+        return VST3Source(program[len("vst3:") :], base_dir=base_dir, **params)
     if program.startswith("sfz:"):
-        return SFZSource(program[len("sfz:") :], **params)
+        raw_sfz = program[len("sfz:") :].strip()
+        if not raw_sfz:
+            raise RuntimeError("SFZ 路径不能为空")
+        sfz_path = Path(raw_sfz)
+        if not sfz_path.is_absolute() and base_dir is not None:
+            cand = Path(base_dir) / sfz_path
+            if cand.is_file() or not sfz_path.is_file():
+                sfz_path = cand
+        if not sfz_path.is_file():
+            raise RuntimeError(f"SFZ 文件不存在：{sfz_path}")
+
+        sfizz_bin = find_sfizz_vst3()
+        try:
+            has_dawdreamer = importlib.util.find_spec("dawdreamer") is not None
+        except (ImportError, ValueError):
+            has_dawdreamer = False
+        if sfizz_bin is not None and has_dawdreamer:
+            try:
+                state_path = ensure_sfizz_state(sfz_path)
+            except ValueError as exc:
+                logger.warning("sfizz state 生成失败，回退内置 SFZSource：%s（%s）", sfz_path, exc)
+            else:
+                samplerate = int(params.get("samplerate", 44100) or 44100)
+                return VST3Source(
+                    str(sfizz_bin),
+                    preset={"kind": "state", "path": str(state_path)},
+                    samplerate=samplerate,
+                )
+        return SFZSource(str(sfz_path), **params)
     if not soundfont:
         raise RuntimeError("SF2 音源需要 soundfont 路径（make_source(soundfont=...) 或 HostEngine(soundfont=...)）")
     return SF2Source(soundfont, program=program, **params)
