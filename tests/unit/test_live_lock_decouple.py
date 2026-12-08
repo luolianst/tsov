@@ -403,3 +403,108 @@ def test_state_and_batch_routes_pass_live_sync_through(monkeypatch):
         "state": "syncing",
         "project_rev": 4,
     }
+
+
+def test_inline_sync_after_worker_updates_worker_and_does_not_timeout(monkeypatch):
+    """Regression: inline sync_live_state after a prior worker job must not leave
+    worker._synced_rev stale and cause _ensure_latest_live_sync to time out.
+    """
+    monkeypatch.setenv("TSOV_LIVE_SYNC_TIMEOUT", "0.3")
+    transport = LiveTransport(EventBus())
+    project = _memory_project()
+
+    class _Client:
+        info = {"sampleRate": 44100.0}
+        revision = 1
+
+        def set_metronome(self, *_args, **_kwargs):
+            return {"ok": True}
+
+    client = _Client()
+    synced_revs: list[int] = []
+
+    def _sync_now(proj, rev):
+        synced_revs.append(int(rev))
+        with transport._session_lock:
+            transport._client = client
+            transport._project_name = proj.name
+            transport._project_structure_signature = transport._score_structure_signature(proj)
+            transport._synced_rev = max(transport._synced_rev, int(rev))
+            transport._pending_rev = 0
+
+    transport._sync_project_now = _sync_now
+    try:
+        # 1. Cold sync creates and runs LiveControlWorker up to rev=1
+        project._rev = 1
+        queued = transport.sync_live_state(project)
+        assert queued["queued"] is True
+        worker = transport._worker_for("p", create=False)
+        assert worker is not None
+        worker.wait_for(1, timeout=2.0)
+
+        # 2. Subsequent edit runs inline (client is attached, worker is idle)
+        project._rev = 2
+        inline = transport.sync_live_state(project)
+        assert inline == {"ok": True, "mode": "live"}
+
+        # 3. Play/prewarm readiness check must succeed immediately without timeout
+        t0 = time.perf_counter()
+        transport._ensure_latest_live_sync(project)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.15
+        assert synced_revs == [1, 2]
+    finally:
+        transport.close()
+
+
+def test_ensure_latest_live_sync_does_not_hang_on_idle_stale_worker(monkeypatch):
+    """Regression: if an idle worker lags behind project._rev (e.g. after client
+    reset/switch), _ensure_latest_live_sync must sync directly instead of waiting
+    for TSOV_LIVE_SYNC_TIMEOUT.
+    """
+    monkeypatch.setenv("TSOV_LIVE_SYNC_TIMEOUT", "0.5")
+    transport = LiveTransport(EventBus())
+    project = _memory_project()
+
+    class _Client:
+        info = {"sampleRate": 44100.0}
+        revision = 1
+
+    client = _Client()
+    synced_revs: list[int] = []
+
+    def _fake_ensure(proj):
+        with transport._session_lock:
+            transport._client = client
+            transport._project_name = proj.name
+        return client
+
+    def _sync_now(proj, rev):
+        synced_revs.append(int(rev))
+        _fake_ensure(proj)
+        with transport._session_lock:
+            transport._synced_rev = max(transport._synced_rev, int(rev))
+            transport._pending_rev = 0
+
+    transport._sync_project_now = _sync_now
+    try:
+        project._rev = 1
+        transport.sync_live_state(project)
+        worker = transport._worker_for("p", create=False)
+        assert worker is not None
+        worker.wait_for(1, timeout=2.0)
+
+        # Simulate sidecar cleared while project._rev advances elsewhere
+        with transport._session_lock:
+            transport._client = None
+            transport._project_name = ""
+            transport._synced_rev = 0
+        project._rev = 5
+
+        t0 = time.perf_counter()
+        transport._ensure_latest_live_sync(project)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.2
+        assert synced_revs[-1] == 5
+    finally:
+        transport.close()

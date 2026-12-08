@@ -106,6 +106,41 @@ class LiveControlWorker:
             "project_rev": rev,
         }
 
+    def mark_synced(self, project_rev: int) -> None:
+        rev = int(project_rev)
+        with self._cond:
+            if self._closed:
+                return
+            self._synced_rev = max(self._synced_rev, rev)
+            self._target_rev = max(self._target_rev, self._synced_rev)
+            if self._running_rev == 0 and self._project is None:
+                self._failed_rev = 0
+                self._error = ""
+                self._state = "ready"
+            self._cond.notify_all()
+
+    def mark_degraded(self, project_rev: int, error: str) -> None:
+        rev = int(project_rev)
+        with self._cond:
+            if self._closed:
+                return
+            if self._running_rev == 0 and self._project is None and rev >= self._target_rev:
+                self._failed_rev = max(self._failed_rev, rev)
+                self._error = str(error)
+                self._state = "degraded"
+            self._cond.notify_all()
+
+    def cancel_if_idle(self) -> bool:
+        with self._cond:
+            if self._running_rev != 0 or self._project is not None:
+                return False
+            self._closed = True
+            self._target_rev = self._synced_rev
+            self._state = "idle"
+            self._error = ""
+            self._cond.notify_all()
+            return True
+
     def wait_for(self, project_rev: int, timeout: float) -> None:
         rev = int(project_rev)
         deadline = time.monotonic() + max(0.0, float(timeout))
@@ -123,6 +158,40 @@ class LiveControlWorker:
                     raise LiveSyncError(
                         self._error or f"live sync failed at project_rev={self._failed_rev}"
                     )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LiveSyncError(
+                        f"live sync timeout: waiting project_rev={rev}, "
+                        f"pending={max(0, self._target_rev - self._synced_rev)}"
+                    )
+                self._cond.wait(timeout=remaining)
+
+    def wait_for_pending(self, project_rev: int, timeout: float) -> None:
+        """Wait for queued/running work up to `project_rev`, without hanging if idle."""
+        rev = int(project_rev)
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._cond:
+            while True:
+                if self._closed:
+                    return
+                if self._running_rev == 0 and self._synced_rev >= rev:
+                    return
+                if (
+                    self._running_rev == 0
+                    and self._failed_rev >= rev
+                    and self._state == "degraded"
+                ):
+                    raise LiveSyncError(
+                        self._error or f"live sync failed at project_rev={self._failed_rev}"
+                    )
+                # No active or queued job on this worker can reach `rev`
+                # (e.g. inline sync already ran or sidecar was shut down).
+                if (
+                    self._running_rev == 0
+                    and self._project is None
+                    and self._target_rev < rev
+                ):
+                    return
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise LiveSyncError(
@@ -339,6 +408,8 @@ class LiveTransport:
             }
             self._publish_live_sync(project.name, status)
             self._sync_project_now(project, project_rev)
+            if worker is not None:
+                worker.mark_synced(project_rev)
             ready = {
                 "state": "ready",
                 "pending_rev": 0,
@@ -348,13 +419,16 @@ class LiveTransport:
             self._publish_live_sync(project.name, ready)
             return {"ok": True, "mode": "live"}
         except Exception as exc:  # noqa: BLE001 — 编辑已落盘；同步失败只报 degraded
+            err_msg = f"{type(exc).__name__}: {exc}"
+            if worker is not None:
+                worker.mark_degraded(project_rev, err_msg)
             self._publish_live_sync(project.name, {
                 "state": "degraded",
                 "pending_rev": project_rev,
                 "synced_rev": self.live_sync_status(project.name).get("synced_rev", 0),
-                "error": f"{type(exc).__name__}: {exc}",
+                "error": err_msg,
             })
-            return {"ok": False, "state": "degraded", "error": f"{type(exc).__name__}: {exc}"}
+            return {"ok": False, "state": "degraded", "error": err_msg}
         finally:
             self._lifecycle_lock.release()
 
@@ -482,6 +556,9 @@ class LiveTransport:
                 self._project_structure_signature = self._score_structure_signature(project)
                 self._synced_rev = max(self._synced_rev, int(project_rev))
                 self._pending_rev = 0
+            worker = self._worker_for(project.name, create=False)
+            if worker is not None:
+                worker.mark_synced(project_rev)
 
     def _ensure_latest_live_sync(self, project) -> None:
         project_rev = int(getattr(project, "_rev", 0) or 0)
@@ -491,7 +568,7 @@ class LiveTransport:
                 timeout = float(os.environ.get("TSOV_LIVE_SYNC_TIMEOUT", "30"))
             except ValueError:
                 timeout = 30.0
-            worker.wait_for(project_rev, timeout)
+            worker.wait_for_pending(project_rev, timeout)
         elif project_rev <= 0:
             return
         with self._session_lock:
@@ -2447,6 +2524,11 @@ class LiveTransport:
                 self._synced_rev = 0
                 if old_name:
                     self._sync_status_by_project[old_name] = dict(self._live_sync_status)
+                    worker = self._worker_for(old_name, create=False)
+                    if worker is not None and worker.cancel_if_idle():
+                        with self._workers_lock:
+                            if self._workers.get(old_name) is worker:
+                                self._workers.pop(old_name, None)
             self._loop = None
             self._stop.set()
             if self._thread is not None and self._thread.is_alive():
