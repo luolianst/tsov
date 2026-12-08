@@ -376,7 +376,9 @@ class Score:
     folders: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        data["tracks"] = [track.to_dict() for track in self.tracks]
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "Score":

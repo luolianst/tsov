@@ -207,3 +207,77 @@ def test_resize_part_trim_in_keeps_notes_near_right_edge():
     # 展开视图（绝对时间）跟着走
     flat = [(round(n.start, 3), n.pitch_midi) for n in trimmed.tracks[0].notes]
     assert (9.4, 62) in flat and (9.6, 64) in flat
+
+
+def test_note_ops_on_nonzero_start_part_persist_roundtrip():
+    """左缘裁剪使 part.start != 0 后，手绘 add/set_time/set_pitch/split/remove 必须回写 Part。"""
+    score = _score(_track(parts=[Part(
+        id="pA",
+        start=0.714286,
+        length=4.0,
+        notes=[_note(0.2, 0.5, 64), _note(1.0, 1.4, 67)],
+    )]))
+    loaded = Score.from_dict(score.to_dict())
+
+    # 1. 在 Part 区间内手绘添加新音符（绝对时间 1.25..1.429）
+    s1, r1 = EditBatch(label="add").add(
+        "add", track=0, value={"pitch_midi": 64, "start": 1.25, "end": 1.429}
+    ).apply(loaded)
+    assert r1.ok, r1.errors
+    reloaded = Score.from_dict(s1.to_dict())
+    tr = reloaded.tracks[0]
+    assert len(tr.notes) == 3
+    assert len(tr.parts[0].notes) == 3
+    assert any(
+        abs(n.start - 1.25) < 1e-5 and abs(n.end - 1.429) < 1e-5 and n.pitch_midi == 64
+        for n in tr.notes
+    )
+
+    # 2. 移动/改音高（index=2）与切分（index=0）并再次重载
+    s2, r2 = (
+        EditBatch(label="edit")
+        .add("set_time", track=0, index=2, value={"start": 1.5, "end": 1.75})
+        .add("set_pitch", track=0, index=2, value=69)
+        .add("split_note", track=0, index=0, value={"at": 1.05})
+        .apply(reloaded)
+    )
+    assert r2.ok, r2.errors
+    reloaded2 = Score.from_dict(s2.to_dict())
+    tr2 = reloaded2.tracks[0]
+    assert len(tr2.notes) == 4
+    assert len(tr2.parts[0].notes) == 4
+    assert any(abs(n.start - 1.5) < 1e-5 and n.pitch_midi == 69 for n in tr2.notes)
+
+    # 3. 若在 part.start 之前手绘音符，Part 左缘自动扩展且既有音符绝对时间不变
+    s3, r3 = EditBatch(label="add-before").add(
+        "add", track=0, value={"pitch_midi": 60, "start": 0.25, "end": 0.5}
+    ).apply(reloaded2)
+    assert r3.ok, r3.errors
+    reloaded3 = Score.from_dict(s3.to_dict())
+    tr3 = reloaded3.tracks[0]
+    assert abs(tr3.parts[0].start - 0.25) < 1e-5
+    assert len(tr3.notes) == 5
+    assert any(abs(n.start - 1.5) < 1e-5 and n.pitch_midi == 69 for n in tr3.notes)
+
+
+def test_note_ops_on_multi_part_track_update_owning_parts():
+    """多 Part 轨道上单音符编辑与手绘 add 应落入对应归属 Part，不串改其它 Part。"""
+    score = _score(_track(parts=[
+        Part(id="pA", start=0.0, length=2.0, notes=[_note(0.2, 0.6, 60)]),
+        Part(id="pB", start=4.0, length=2.0, notes=[_note(0.5, 1.0, 67)]),
+    ]))
+    loaded = Score.from_dict(score.to_dict())
+
+    # 改 pB 内音符（flat index=1）+ 在 pB 区间内手绘音符（4.2..4.4）+ 在 pA 内手绘（1.0..1.2）
+    out, res = (
+        EditBatch(label="multi")
+        .add("set_pitch", track=0, index=1, value=72)
+        .add("add", track=0, value={"pitch_midi": 69, "start": 4.2, "end": 4.4})
+        .add("add", track=0, value={"pitch_midi": 62, "start": 1.0, "end": 1.2})
+        .apply(loaded)
+    )
+    assert res.ok, res.errors
+    reloaded = Score.from_dict(out.to_dict())
+    p_a, p_b = reloaded.tracks[0].parts
+    assert [(round(n.start, 3), n.pitch_midi) for n in p_a.notes] == [(0.2, 60), (1.0, 62)]
+    assert [(round(n.start, 3), n.pitch_midi) for n in p_b.notes] == [(0.5, 72), (0.2, 69)]

@@ -32,12 +32,126 @@ def _parse_note_indices(raw: Any, count: int) -> tuple[list[int] | None, str | N
 
 
 
+def _pick_part_for_new_note(parts: list, start: float):
+    """为绝对时间新音符选择归属 Part：优先包含起点的 Part，否则取最近 Part。"""
+    containing = [
+        p for p in parts
+        if float(p.start) - 1e-9 <= start <= float(p.start) + float(p.length) + 1e-9
+    ]
+    if containing:
+        return max(containing, key=lambda p: (float(p.start), p.id))
+    return min(parts, key=lambda p: (
+        0.0 if float(p.start) <= start <= float(p.start) + float(p.length)
+        else min(abs(start - float(p.start)), abs(start - (float(p.start) + float(p.length)))),
+        float(p.start),
+        p.id,
+    ))
+
+
+def _sync_notes_into_part(part, abs_notes: list[Note]) -> None:
+    """将绝对时间音符列表回写为指定 Part 的 local 音符，必要时向左/向右扩展边界。"""
+    if not abs_notes:
+        part.notes = []
+        return
+    min_start = min(float(n.start) for n in abs_notes)
+    part_start = float(part.start)
+    if min_start < part_start:
+        shift = part_start - min_start
+        part_start = round(min_start, 6)
+        part.start = part_start
+        part.length = round(float(part.length) + shift, 6)
+    local_notes: list[Note] = []
+    max_end = 0.0
+    for n in abs_notes:
+        ls = round(max(0.0, float(n.start) - part_start), 6)
+        le = round(max(ls + 1e-6, float(n.end) - part_start), 6)
+        max_end = max(max_end, le)
+        local_notes.append(replace(n, start=ls, end=le))
+    part.notes = local_notes
+    if max_end > float(part.length):
+        part.length = round(max_end, 6)
+
+
 def _apply_note_op(score: Score, track: Track, c: EditCommand) -> str | None:
     """单音符与轨级批量音符编辑命令（add/remove/set_*/split/merge/transpose/quantize/snap/shift）。"""
+    if track.parts is None:
+        return _apply_note_op_impl(score, track, c)
+
+    if len(track.parts) == 1 and float(track.parts[0].start) == 0.0:
+        err = _apply_note_op_impl(score, track, c)
+        if err is None:
+            track.sync_default_part_length()
+        return err
+
+    if len(track.parts) == 0:
+        err = _apply_note_op_impl(score, track, c)
+        if err is None and track.notes:
+            from ...core.score import Part
+
+            part = Part(
+                id=_new_part_id(track),
+                start=0.0,
+                length=round(max(float(n.end) for n in track.notes), 6),
+                notes=track.notes,
+            )
+            track.parts = [part]
+        return err
+
+    # 非零起点单 Part 或多 Part：维护每个展开音符的归属 Part，并在命令后回写 local 音符
+    flat_notes: list[Note] = []
+    note_owners: dict[int, Any] = {}
+    pre_owner_list: list[Any] = []
+    for part in track.parts:
+        p_start = float(part.start)
+        for ln in part.notes:
+            fn = ln if p_start == 0.0 else replace(
+                ln,
+                start=round(float(ln.start) + p_start, 6),
+                end=round(float(ln.end) + p_start, 6),
+            )
+            flat_notes.append(fn)
+            note_owners[id(fn)] = part
+            pre_owner_list.append(part)
+
+    track.notes = flat_notes
+    split_owner = (
+        pre_owner_list[c.index]
+        if c.op == "split_note" and c.index is not None and 0 <= c.index < len(pre_owner_list)
+        else None
+    )
+
     err = _apply_note_op_impl(score, track, c)
-    if err is None:
-        track.sync_default_part_length()
-    return err
+    if err is not None:
+        track.notes = track.flat_notes()
+        return err
+
+    if c.op == "snap_scale":
+        for j, n in enumerate(track.notes):
+            if j < len(pre_owner_list):
+                note_owners[id(n)] = pre_owner_list[j]
+    elif c.op == "split_note" and split_owner is not None:
+        for n in track.notes:
+            if id(n) not in note_owners:
+                note_owners[id(n)] = split_owner
+    elif c.op == "add":
+        for n in track.notes:
+            if id(n) not in note_owners:
+                if c.index is not None and 0 <= c.index < len(pre_owner_list):
+                    note_owners[id(n)] = pre_owner_list[c.index]
+                else:
+                    note_owners[id(n)] = _pick_part_for_new_note(track.parts, float(n.start))
+
+    grouped: dict[int, list[Note]] = {id(p): [] for p in track.parts}
+    for n in track.notes:
+        owner = note_owners.get(id(n))
+        if owner is None:
+            owner = _pick_part_for_new_note(track.parts, float(n.start))
+        grouped[id(owner)].append(n)
+
+    for part in track.parts:
+        _sync_notes_into_part(part, grouped[id(part)])
+    _sync_parts(track)
+    return None
 
 
 def _apply_note_op_impl(score: Score, track: Track, c: EditCommand) -> str | None:
