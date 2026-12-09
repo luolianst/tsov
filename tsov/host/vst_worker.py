@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import atexit
+import contextvars
 import hashlib
 import json
 import os
@@ -66,6 +67,19 @@ class VstWorkerCrashed(VstWorkerError):
 
 class VstWorkerTimeout(VstWorkerError):
     """worker 响应超时（已杀进程；下次请求自动重启）。"""
+
+
+class VstWorkerCancelled(VstWorkerError):
+    """调用方在请求等待/执行期间取消（已杀进程；下次请求自动重启）。"""
+
+
+def check_request_abort(cancel_event=None, deadline: float | None = None,
+                        operation: str = "request") -> None:
+    """在请求/渲染边界检查取消位与绝对 monotonic 截止时间。"""
+    if cancel_event is not None and cancel_event.is_set():
+        raise VstWorkerCancelled(f"{operation} 已取消")
+    if deadline is not None and time.monotonic() >= float(deadline):
+        raise VstWorkerTimeout(f"{operation} 已超过截止时间")
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +216,7 @@ class VstWorker:
         self._editor_open: str | None = None   # P62b：编辑器窗口打开中的插件路径（关窗事件清除）
         self._editor_epochs: dict[str, int] = {}  # P62b：插件「编辑器代际」（关窗 +1——解锁可能改变渲染输出）
         self._editor_state_paths: dict[str, str] = {}  # G1：关窗 state 路径（插件路径→文件）
+        self._editor_saved_state_paths: dict[str, str] = {}  # P114：本进程活实例刚保存出的 state
         self._editor_last_plugin: str | None = None
         self._noise: list[str] = []            # 子进程 stdout 非协议行 / 事件（诊断）
         self._log_path = _SCRATCH / "worker.log"
@@ -406,17 +421,55 @@ class VstWorker:
             self._editor_epochs[plugin] = self._editor_epochs.get(plugin, 0) + 1
             self._editor_last_plugin = plugin
             if state_path:
-                self._editor_state_paths[plugin] = state_path
+                try:
+                    saved = str(Path(state_path).resolve())
+                except OSError:
+                    saved = state_path
+                self._editor_state_paths[plugin] = saved
+                self._editor_saved_state_paths[plugin] = saved
         if not plugin or plugin == self._editor_open:
             self._editor_open = None
+        if plugin:
+            with _EDITOR_CLOSED_CALLBACKS_LOCK:
+                callbacks = list(_EDITOR_CLOSED_CALLBACKS)
+            for cb in callbacks:
+                try:
+                    cb(plugin, state_path)
+                except Exception as exc:  # noqa: BLE001 观察者失败不影响 worker 事件处理
+                    self._noise = (
+                        self._noise + [f"editor_closed callback 异常: {type(exc).__name__}: {exc}"]
+                    )[-50:]
 
-    def _request(self, cmd: str, timeout: float | None = None, **payload) -> dict:
-        with self._lock:
-            return self._request_locked(cmd, timeout, payload)
+    def _request(self, cmd: str, timeout: float | None = None,
+                 cancel_event=None, deadline: float | None = None, **payload) -> dict:
+        t = self.request_timeout if timeout is None else float(timeout)
+        request_deadline = time.monotonic() + max(0.0, t)
+        if deadline is not None:
+            request_deadline = min(request_deadline, float(deadline))
+        check_request_abort(cancel_event, request_deadline, f"{cmd} 获取 worker 锁")
+        acquired = False
+        try:
+            while True:
+                check_request_abort(cancel_event, request_deadline, f"{cmd} 等待 worker 锁")
+                if self._lock.acquire(timeout=0.1):
+                    acquired = True
+                    break
+            check_request_abort(cancel_event, request_deadline, f"{cmd} 开始请求")
+            return self._request_locked(
+                cmd, timeout, payload, cancel_event=cancel_event, deadline=request_deadline)
+        finally:
+            if acquired:
+                self._lock.release()
 
-    def _request_locked(self, cmd: str, timeout: float | None, payload: dict) -> dict:
+    def _request_locked(self, cmd: str, timeout: float | None, payload: dict, *,
+                        cancel_event=None, deadline: float | None = None) -> dict:
+        if deadline is None:
+            t = self.request_timeout if timeout is None else float(timeout)
+            deadline = time.monotonic() + max(0.0, t)
+        check_request_abort(cancel_event, deadline, f"{cmd} 启动 worker")
         if not self._alive():          # 崩溃/未启动 → 自动重启
             self.start()
+        check_request_abort(cancel_event, deadline, f"{cmd} 等待 worker 就绪")
         rid = self._next_id
         self._next_id += 1
         q: queue.Queue = queue.Queue()
@@ -429,15 +482,24 @@ class VstWorker:
         except OSError as exc:
             self._pending.pop(rid, None)
             raise VstWorkerCrashed(f"worker 写入失败：{exc}；{self._dead_reason or '进程已退出'}") from exc
-        t = self.request_timeout if timeout is None else float(timeout)
-        try:
-            msg = q.get(timeout=t)
-        except queue.Empty:
-            self._pending.pop(rid, None)
-            self._kill()
-            raise VstWorkerTimeout(
-                f"worker 响应超时（{t:.1f}s，cmd={cmd}）；已终止进程，下次请求自动重启"
-            ) from None
+        while True:
+            try:
+                check_request_abort(cancel_event, deadline, f"{cmd} 等待 worker 响应")
+            except (VstWorkerCancelled, VstWorkerTimeout):
+                self._pending.pop(rid, None)
+                self._kill()
+                raise
+            remaining = max(0.0, float(deadline) - time.monotonic())
+            try:
+                msg = q.get(timeout=min(0.2, remaining))
+                break
+            except queue.Empty:
+                if remaining <= 0.0:
+                    self._pending.pop(rid, None)
+                    self._kill()
+                    raise VstWorkerTimeout(
+                        f"worker 响应超时（cmd={cmd}）；已终止进程，下次请求自动重启"
+                    ) from None
         if msg is _CRASH:
             raise VstWorkerCrashed(
                 f"{self._dead_reason or 'worker 崩溃'}\nlog 尾部：\n{self._log_tail()}"
@@ -449,12 +511,15 @@ class VstWorker:
 
     # ---------------- 公开 API ----------------
 
-    def load(self, path: str, sr: int = 44100) -> dict:
+    def load(self, path: str, sr: int = 44100, *,
+             cancel_event=None, deadline: float | None = None) -> dict:
         """加载（或复用）插件实例；失败抛 RuntimeError（同进程内模式文案风格）。"""
+        check_request_abort(cancel_event, deadline, "加载 VST3")
         apath = str(Path(path).resolve())
         if apath in self._loaded and self._alive():
             return self._loaded[apath]
-        info = self._request("load", timeout=LOAD_TIMEOUT, path=apath, sr=int(sr))
+        info = self._request("load", timeout=LOAD_TIMEOUT, cancel_event=cancel_event,
+                             deadline=deadline, path=apath, sr=int(sr))
         self._loaded[apath] = info
         return info
 
@@ -464,21 +529,27 @@ class VstWorker:
         return self._request("params", path=apath, sr=int(sr))
 
     def render(self, path: str, events: list, sr: int, n_frames: int,
-               *, params: dict | None = None, preset: dict | None = None) -> np.ndarray:
+               *, params: dict | None = None, preset: dict | None = None,
+               timeout: float | None = None, cancel_event=None,
+               deadline: float | None = None) -> np.ndarray:
         """渲染一个插件（events 用 ``events_from_notes`` 生成）→ mono float32。"""
+        if timeout is not None:
+            timeout_deadline = time.monotonic() + max(0.0, float(timeout))
+            deadline = timeout_deadline if deadline is None else min(float(deadline), timeout_deadline)
         apath = str(Path(path).resolve())
         if preset and preset.get("path"):
             pp = Path(str(preset["path"]))
             if not pp.is_absolute():
                 preset = {**preset, "path": str(pp.resolve())}
         if apath not in self._loaded:
-            self.load(apath, sr=sr)
+            self.load(apath, sr=sr, cancel_event=cancel_event, deadline=deadline)
         out = _SCRATCH / f"render-{os.getpid()}-{time.time_ns()}.npy"
         try:
             self._request(
                 "render", path=apath, sr=int(sr), n=int(n_frames),
                 events=[list(e) for e in events], params=dict(params or {}),
-                preset=preset, out=str(out),
+                preset=preset, out=str(out), timeout=timeout,
+                cancel_event=cancel_event, deadline=deadline,
             )
             arr = np.load(str(out), allow_pickle=False)
         finally:
@@ -490,6 +561,22 @@ class VstWorker:
         if arr.shape[0] < n_frames:
             arr = np.pad(arr, (0, n_frames - arr.shape[0]))
         return arr[:n_frames]
+
+    def saved_editor_state(self, plugin_path: str) -> str | None:
+        """P114：返回本 worker 活实例最近一次关窗保存的 state 路径。"""
+        try:
+            apath = str(Path(plugin_path).resolve())
+        except OSError:
+            apath = str(plugin_path)
+        return self._editor_saved_state_paths.get(apath)
+
+    def clear_saved_editor_state(self, plugin_path: str) -> None:
+        """P114：消费/失效某插件刚保存的活实例 state 记录。"""
+        try:
+            apath = str(Path(plugin_path).resolve())
+        except OSError:
+            apath = str(plugin_path)
+        self._editor_saved_state_paths.pop(apath, None)
 
     def status(self) -> dict:
         """worker 侧状态 + 管理器记账（诊断 / 验收证据用）。"""
@@ -548,6 +635,8 @@ class VstWorker:
 _GLOBAL: VstWorker | None = None
 _GLOBAL_LOCK = threading.Lock()
 _EDITOR_EPOCHS_FALLBACK: dict[str, int] = {}
+_EDITOR_CLOSED_CALLBACKS: list = []
+_EDITOR_CLOSED_CALLBACKS_LOCK = threading.Lock()
 
 
 def get_worker() -> VstWorker | None:
@@ -605,6 +694,15 @@ def editor_status() -> dict:
     return out
 
 
+def add_editor_closed_callback(cb) -> None:
+    """注册关窗观察者 ``cb(plugin_path, state_path_or_none)``（P114 上层落盘编排用）。"""
+    if not callable(cb):
+        raise TypeError("editor_closed callback 必须可调用")
+    with _EDITOR_CLOSED_CALLBACKS_LOCK:
+        if cb not in _EDITOR_CLOSED_CALLBACKS:
+            _EDITOR_CLOSED_CALLBACKS.append(cb)
+
+
 def plugin_epoch(plugin_path: str) -> int:
     """插件「编辑器代际」（P62b）：关窗一次 +1——供 stem 缓存键失效（解锁改变输出）。
 
@@ -618,7 +716,7 @@ def plugin_epoch(plugin_path: str) -> int:
     if w is None:
         with _GLOBAL_LOCK:
             return int(_EDITOR_EPOCHS_FALLBACK.get(apath, 0))
-    return int(w._editor_epochs.get(apath, 0))
+    return int(getattr(w, "_editor_epochs", {}).get(apath, 0))
 
 
 def note_editor_saved(plugin_path: str, state_path: str | None = None) -> int:
@@ -647,6 +745,177 @@ def note_editor_saved(plugin_path: str, state_path: str | None = None) -> int:
     return epoch
 
 
+def saved_editor_state(plugin_path: str) -> str | None:
+    """P114：轻量读取常驻 worker 最近保存的活实例 state（不拉起 worker）。"""
+    w = _GLOBAL
+    return w.saved_editor_state(plugin_path) if w is not None else None
+
+
+def clear_saved_editor_state(plugin_path: str) -> None:
+    """P114：清掉常驻 worker 的 saved-state 记录（不拉起 worker）。"""
+    w = _GLOBAL
+    if w is not None:
+        w.clear_saved_editor_state(plugin_path)
+
+
+_ACTIVE_VST_WORKER: contextvars.ContextVar[VstWorker | None] = contextvars.ContextVar(
+    "tsov_active_vst_worker", default=None)
+_ACTIVE_VST_ABORT: contextvars.ContextVar[tuple[object, float | None]] = contextvars.ContextVar(
+    "tsov_active_vst_abort", default=(None, None))
+_HEAVY_SAMPLER_SLOTS = threading.Semaphore(2)
+
+
+def current_vst_worker() -> VstWorker | None:
+    """当前线程任务路由到的 worker（池任务上下文；普通调用为 None）。"""
+    return _ACTIVE_VST_WORKER.get()
+
+
+def current_vst_request_abort():
+    """当前池任务的 ``(cancel_event, deadline)``（懒实例首次 load 也需可取消）。"""
+    return _ACTIVE_VST_ABORT.get()
+
+
+def _same_plugin_path(left: str | None, right: str | None) -> bool:
+    if not left or not right:
+        return False
+    try:
+        a = os.path.normcase(str(Path(left).resolve()))
+        b = os.path.normcase(str(Path(right).resolve()))
+    except (OSError, ValueError):
+        a = os.path.normcase(str(left))
+        b = os.path.normcase(str(right))
+    return a == b
+
+
+def _is_heavy_streaming_plugin(plugin_path: str | None) -> bool:
+    if not plugin_path:
+        return False
+    try:
+        text = str(Path(plugin_path).resolve()).casefold()
+    except (OSError, ValueError):
+        text = str(plugin_path).casefold()
+    return "kontakt" in text or "bbc" in text
+
+
+class VstWorkerPool:
+    """冷轨并行用的有界临时 worker 池。
+
+    编辑器实例仍独占进程级 ``_GLOBAL``；无编辑器代际的普通轨才使用临时
+    worker。重采样器（Kontakt/BBC）另受 2 路信号量限制。
+    """
+
+    def __init__(self, max_workers: int) -> None:
+        requested = min(4, int(max_workers))
+        env_value = os.environ.get("TSOV_VST_WORKERS", "").strip()
+        if env_value:
+            try:
+                requested = int(env_value)
+            except ValueError:
+                pass
+        self.max_workers = max(1, min(int(max_workers), max(1, requested)))
+        timeout = float(os.environ.get("TSOV_VST_WORKER_TIMEOUT", "") or DEFAULT_TIMEOUT)
+        self._workers = [VstWorker(request_timeout=timeout) for _ in range(self.max_workers)]
+        self._idle: queue.Queue[VstWorker] = queue.Queue()
+        for worker in self._workers:
+            self._idle.put(worker)
+        self._heavy_slots = _HEAVY_SAMPLER_SLOTS
+        self._closed = False
+        self._aborted = False
+
+    def __enter__(self) -> "VstWorkerPool":
+        if self._closed:
+            raise VstWorkerError("VstWorkerPool 已关闭")
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._closed = True
+        if self._aborted or (exc is not None and issubclass(exc_type, VstWorkerCancelled)):
+            for worker in self._workers:
+                try:
+                    worker.kill()
+                except Exception:  # noqa: BLE001 收尾：shutdown 仍会兜底
+                    pass
+        for worker in self._workers:
+            try:
+                worker.shutdown()
+            except Exception:  # noqa: BLE001 尽力收掉其余 worker
+                pass
+
+    def _acquire_idle(self, cancel_event=None, deadline: float | None = None) -> VstWorker:
+        while True:
+            check_request_abort(cancel_event, deadline, "等待 VST 冷渲 worker")
+            if self._closed:
+                raise VstWorkerError("VstWorkerPool 已关闭")
+            try:
+                return self._idle.get(timeout=0.1)
+            except queue.Empty:
+                continue
+
+    def _acquire_heavy(self, cancel_event=None, deadline: float | None = None) -> None:
+        while True:
+            check_request_abort(cancel_event, deadline, "等待重采样器并行槽")
+            if self._heavy_slots.acquire(timeout=0.1):
+                return
+
+    def _global_for(self, plugin_path: str | None) -> VstWorker | None:
+        if not plugin_path:
+            return None
+        worker = _GLOBAL
+        if worker is not None and _same_plugin_path(
+                getattr(worker, "_editor_open", None), plugin_path):
+            return worker
+        if plugin_epoch(plugin_path) > 0:
+            if worker is None:
+                worker = get_worker()
+            return worker
+        return None
+
+    def run(self, plugin_path: str | None, fn, *, use_worker: bool = True,
+            cancel_event=None, deadline: float | None = None):
+        """在正确路由的 worker 上下文中执行一次轨道渲染函数。"""
+        check_request_abort(cancel_event, deadline, "开始 VST 冷渲")
+        if os.environ.get("TSOV_VST_INPROC", "").strip().lower() in ("1", "true", "yes", "on"):
+            use_worker = False
+        worker: VstWorker | None = None
+        pooled = False
+        heavy_acquired = False
+        attempted = False
+        token = None
+        abort_token = None
+        try:
+            if use_worker:
+                worker = self._global_for(plugin_path)
+                if worker is None:
+                    worker = self._acquire_idle(cancel_event, deadline)
+                    pooled = True
+            if worker is not None:
+                token = _ACTIVE_VST_WORKER.set(worker)
+            abort_token = _ACTIVE_VST_ABORT.set((cancel_event, deadline))
+            if _is_heavy_streaming_plugin(plugin_path):
+                self._acquire_heavy(cancel_event, deadline)
+                heavy_acquired = True
+            check_request_abort(cancel_event, deadline, "开始冷轨渲染")
+            attempted = True
+            return fn()
+        except (VstWorkerCancelled, VstWorkerTimeout):
+            self._aborted = True
+            if worker is not None and (pooled or attempted):
+                try:
+                    worker.kill()
+                except Exception:  # noqa: BLE001 原始取消/超时优先
+                    pass
+            raise
+        finally:
+            if heavy_acquired:
+                self._heavy_slots.release()
+            if token is not None:
+                _ACTIVE_VST_WORKER.reset(token)
+            if abort_token is not None:
+                _ACTIVE_VST_ABORT.reset(abort_token)
+            if pooled and worker is not None:
+                self._idle.put(worker)
+
+
 # ---------------------------------------------------------------------------
 # 子进程侧（python -m tsov.host.vst_worker --serve）
 # ---------------------------------------------------------------------------
@@ -661,11 +930,10 @@ def _emit(obj: dict) -> None:
 
 
 class _ChildState:
-    """子进程内状态：一个 RenderEngine（按采样率重建）+ 按路径缓存的插件实例。"""
+    """子进程内状态：按插件路径隔离 RenderEngine，并缓存各自插件实例。"""
 
     def __init__(self, daw) -> None:
         self._daw = daw
-        self._engine = None
         self._sr: int | None = None
         self._plugins: dict[str, dict] = {}
         self._seq = 0
@@ -692,34 +960,48 @@ class _ChildState:
             return self._editor_path is not None
 
     def _ensure_engine(self, sr: int) -> None:
-        if self._engine is None or self._sr != int(sr):
-            self._engine = self._daw.RenderEngine(int(sr), VST_BLOCK)
-            self._sr = int(sr)
-            self._plugins.clear()  # 引擎重建：旧插件实例全部失效（极端场景：采样率变化）
+        sr = int(sr)
+        if self._sr is not None and self._sr != sr:
+            self._plugins.clear()  # 采样率变化：旧插件/引擎整体失效
+        self._sr = sr
 
     def _plugin(self, path: str) -> dict:
         ent = self._plugins.get(path)
         if ent is not None:
             return ent
-        self._seq += 1
-        try:
-            proc = self._fresh_processor(path)
-        except Exception as exc:
-            raise RuntimeError(f"VST3 加载失败：{path}（{exc}）") from exc
-        # 同 instrument.py：输入通道数不作拒绝依据（Surge XT 2/2 合成器反例）
+        sr = int(self._sr or 44100)
         ent = {
-            "proc": proc,
-            "latency": int(proc.get_latency_samples()),
+            "engine": self._daw.RenderEngine(sr, VST_BLOCK),
+            "sr": sr,
+            "proc": None,
+            "proc_name": None,
+            "latency": 0,
             "names": None,
             "applied_key": None,
         }
+        try:
+            proc = self._fresh_processor(path, ent)
+        except Exception as exc:
+            raise RuntimeError(f"VST3 加载失败：{path}（{exc}）") from exc
+        # 同 instrument.py：输入通道数不作拒绝依据（Surge XT 2/2 合成器反例）
+        ent["proc"] = proc
+        ent["latency"] = int(proc.get_latency_samples())
         self._plugins[path] = ent
         return ent
 
-    def _fresh_processor(self, path: str):
+    def _fresh_processor(self, path: str, ent: dict):
         """新建一个插件实例（fresh 默认状态；回确定起点用）。"""
+        old_proc_name = ent.get("proc_name")
+        if old_proc_name:
+            remove_processor = getattr(ent["engine"], "remove_processor", None)
+            if callable(remove_processor):
+                remove_processor(str(old_proc_name))
+            ent["proc_name"] = None
         self._seq += 1
-        return self._engine.make_plugin_processor(f"p{self._seq}", path)
+        proc_name = f"p{self._seq}"
+        proc = ent["engine"].make_plugin_processor(proc_name, path)
+        ent["proc_name"] = proc_name
+        return proc
 
     def _apply_preset(self, proc, spec: dict) -> None:
         kind = str(spec.get("kind") or "")
@@ -824,6 +1106,8 @@ class _ChildState:
                 target = Path(state_path)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 ent["proc"].save_state(str(target))   # G1：整包 state → sidecar/离线重载
+                ent["editor_saved_state"] = str(target.resolve())
+                ent["editor_saved_params"] = dict(ent.get("last_params") or {})
                 _emit({"event": "editor_state_saved", "plugin": path,
                        "state_path": str(target)})
         except Exception as exc:  # noqa: BLE001 窗口异常不许杀 worker
@@ -837,6 +1121,19 @@ class _ChildState:
                 _emit({"event": "editor_error", "plugin": path, "error": err})
             _emit({"event": "editor_closed", "plugin": path,
                    "state_path": state_path if err is None else None})
+
+    @staticmethod
+    def _can_reuse_editor_saved_state(ent: dict, spec, params: dict) -> bool:
+        if not isinstance(spec, dict) or str(spec.get("kind") or "") != "state":
+            return False
+        saved = ent.get("editor_saved_state")
+        if not saved or not spec.get("path"):
+            return False
+        try:
+            same_state = Path(str(spec.get("path"))).resolve() == Path(str(saved)).resolve()
+        except OSError:
+            return False
+        return same_state and dict(params) == dict(ent.get("editor_saved_params") or {})
 
     def _render(self, msg: dict) -> dict:
         path = str(msg["path"])
@@ -876,9 +1173,15 @@ class _ChildState:
                 ent["names"] = apply_params(ent["proc"], params, names_hint, strict=True)
                 if ent["names"] is not None:
                     self._names_cache[path] = ent["names"]
+                ent["last_params"] = dict(params)
+                ent["applied_key"] = key
+            elif self._can_reuse_editor_saved_state(ent, spec, params):
+                # P114 × P110：刚由同一活实例保存出的 state 只是落盘镜像。
+                # 就地认账，保住 MT-PowerDrumKit 等插件的内存解锁态。
+                ent["last_params"] = dict(params)
                 ent["applied_key"] = key
             else:
-                proc = ent["proc"] = self._fresh_processor(path)
+                proc = ent["proc"] = self._fresh_processor(path, ent)
                 ent["names"] = None
                 ent["applied_key"] = None  # 先失效：中途失败（坏预设/坏参数）不留下"已应用"标记
                 ent["latency"] = int(proc.get_latency_samples())
@@ -894,17 +1197,19 @@ class _ChildState:
                 ent["names"] = apply_params(proc, params, names_hint, strict=True)
                 if ent["names"] is not None:
                     self._names_cache[path] = ent["names"]
+                ent["last_params"] = dict(params)
                 ent["applied_key"] = key
                 ent["warmed"] = False
         proc = ent["proc"]
+        engine = ent["engine"]
         if not ent.get("warmed"):
             from . import plugin_maps
 
             warmup_sec = plugin_maps.warmup_seconds_for(path)
             if warmup_sec > 0.0:
                 proc.clear_midi()
-                self._engine.load_graph([(proc, [])])
-                self._engine.render(float(warmup_sec))
+                engine.load_graph([(proc, [])])
+                engine.render(float(warmup_sec))
             ent["warmed"] = True
         proc.clear_midi()
         for e in msg.get("events") or []:
@@ -913,9 +1218,9 @@ class _ChildState:
         latency = int(ent["latency"])
         duration = max(0.05, (n + latency) / float(sr))
         _emit({"id": msg.get("id"), "event": "stage", "stage": "render"})
-        self._engine.load_graph([(proc, [])])
-        self._engine.render(float(duration))
-        arr = finish_audio(self._engine.get_audio(), n, latency)
+        engine.load_graph([(proc, [])])
+        engine.render(float(duration))
+        arr = finish_audio(engine.get_audio(), n, latency)
         out = str(msg["out"])
         np.save(out, arr)
         return {"file": out, "frames": int(arr.shape[0]),

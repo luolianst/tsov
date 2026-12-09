@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import abc
 import importlib.util
+import inspect
 import logging
 import os
 import re
@@ -26,10 +27,35 @@ import numpy as np
 from ..core.notes import Note
 from ..midi.export import DRUM_BANK, GM_PROGRAMS, is_drum_track, program_number  # noqa: F401  约定即文档
 from .sfizz_state import ensure_sfizz_state, find_sfizz_vst3
-from .vst_worker import VST_BLOCK, apply_params, events_from_notes, finish_audio, get_worker
+from .vst_worker import (
+    VST_BLOCK,
+    apply_params,
+    check_request_abort,
+    current_vst_request_abort,
+    current_vst_worker,
+    events_from_notes,
+    finish_audio,
+    get_worker,
+)
 
 
 logger = logging.getLogger(__name__)
+
+
+def _worker_load(worker, plugin_path: str, samplerate: int, *,
+                 cancel_event=None, deadline: float | None = None):
+    """加载可取消；兼容测试中只实现 ``load(path, sr=...)`` 的轻量 worker。"""
+    try:
+        params = inspect.signature(worker.load).parameters.values()
+    except (TypeError, ValueError):
+        params = ()
+    names = {p.name for p in params}
+    accepts = {"cancel_event", "deadline"} <= names or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+    if accepts:
+        return worker.load(plugin_path, sr=samplerate,
+                           cancel_event=cancel_event, deadline=deadline)
+    return worker.load(plugin_path, sr=samplerate)
 
 
 class SoundSource(abc.ABC):
@@ -280,9 +306,15 @@ class VST3Source(SoundSource):
         self._engine = self._proc = self._daw = None
         self._param_names = None
         self._latency = 0
-        self._worker = get_worker()  # None = 进程内直载（TSOV_VST_INPROC=1）
+        # 冷渲池任务以 ContextVar 注入临时 worker；优先于此，避免首次懒实例化
+        # 误落到编辑器权威实例 _GLOBAL。
+        self._worker = current_vst_worker() or get_worker()
         if self._worker is not None:
-            self._worker.load(self.plugin_path, sr=self._samplerate)  # 失败 → RuntimeError
+            cancel_event, deadline = current_vst_request_abort()
+            _worker_load(
+                self._worker, self.plugin_path, self._samplerate,
+                cancel_event=cancel_event, deadline=deadline,
+            )  # 失败 → RuntimeError
             return
         import dawdreamer as daw  # 懒加载：没装 dawdreamer 时其他音源不受影响
 
@@ -329,12 +361,21 @@ class VST3Source(SoundSource):
         else:
             proc.load_state(path)
 
-    def render(self, notes: Iterable[Note], samplerate: int, n_frames: int) -> np.ndarray:
+    def render(self, notes: Iterable[Note], samplerate: int, n_frames: int, *,
+               cancel_event=None, deadline: float | None = None) -> np.ndarray:
         samplerate = int(samplerate)
-        if self._worker is not None:
-            return self._worker.render(
+        check_request_abort(cancel_event, deadline, "VST3 渲染")
+        worker = current_vst_worker() or self._worker
+        if worker is not None:
+            if worker is not self._worker:
+                _worker_load(
+                    worker, self.plugin_path, samplerate,
+                    cancel_event=cancel_event, deadline=deadline,
+                )
+            return worker.render(
                 self.plugin_path, events_from_notes(notes), samplerate, n_frames,
                 params=self._params, preset=self._preset,
+                cancel_event=cancel_event, deadline=deadline,
             )
         if self._engine is None or samplerate != self._samplerate:
             self._load(samplerate)  # 采样率变化 → 重建引擎（插件重载）
@@ -349,6 +390,7 @@ class VST3Source(SoundSource):
             audio = self._engine.get_audio()
         except Exception as exc:
             raise RuntimeError(f"VST3 渲染失败：{self.plugin_path}（{exc}）") from exc
+        check_request_abort(cancel_event, deadline, "VST3 渲染")
         return finish_audio(audio, n_frames, self._latency)
 
     def close(self) -> None:

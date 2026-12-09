@@ -18,6 +18,9 @@
 
 from __future__ import annotations
 
+import inspect
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 import numpy as np
 
 from ..core.score import Bus
@@ -25,6 +28,7 @@ from .audio_source import AudioClipSource
 from .cache import StemStore
 from .effect import apply_effect_chain, effect_tail_seconds
 from .session import HostSession
+from .vst_worker import VstWorkerPool, check_request_abort
 
 
 def _num(x, default: float) -> float:
@@ -58,6 +62,44 @@ def _pan_matrix(lg, rg) -> np.ndarray:
     return np.array([lg, rg], dtype=np.float32)
 
 
+def _accepts_render_abort(render_fn) -> bool:
+    try:
+        params = inspect.signature(render_fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    names = {p.name for p in params}
+    return {"cancel_event", "deadline"} <= names or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
+def _render_source(ht, samplerate: int, n_frames: int, *,
+                   cancel_event=None, deadline: float | None = None) -> np.ndarray:
+    """调用 SoundSource；自定义测试子类仍是三参数签名时自动兼容。"""
+    check_request_abort(cancel_event, deadline, "轨道音源渲染")
+    source = ht.source
+    if source.__class__.__name__ == "_LazySource":
+        getter = getattr(source, "_get", None)
+        if callable(getter):
+            source = getter()
+    if cancel_event is None and deadline is None:
+        return source.render(ht.notes, samplerate, n_frames)
+    if _accepts_render_abort(source.render):
+        return source.render(ht.notes, samplerate, n_frames,
+                             cancel_event=cancel_event, deadline=deadline)
+    return source.render(ht.notes, samplerate, n_frames)
+
+
+def _call_render_track_source(ht, samplerate: int, n_frames: int, *,
+                              cancel_event=None, deadline: float | None = None) -> np.ndarray:
+    """始终按模块全局名取函数，保证测试 monkeypatch(mix.render_track_source) 生效。"""
+    if cancel_event is None and deadline is None:
+        return render_track_source(ht, samplerate, n_frames)
+    if _accepts_render_abort(render_track_source):
+        return render_track_source(ht, samplerate, n_frames,
+                                   cancel_event=cancel_event, deadline=deadline)
+    return render_track_source(ht, samplerate, n_frames)
+
+
 # ---- v0.2 批C2（F5）求值分域（设计件 §3.2）----
 # mix 域 = **乘性级联**：底值 × 各层曲线值（v1 层序：轨道道 ×〔F6 接入文件夹层〕…）；
 # perf 域（预留：CC/弯音等）= 按 kind 合并表——缺省 "last_continue"（末值延续，= Replace2 语义）；
@@ -81,7 +123,8 @@ def active_automation(tr) -> dict:
     return {k: v for k, v in auto.items() if str(k) in allowed}
 
 
-def render_track_source(ht, samplerate: int, n_frames: int) -> np.ndarray:
+def render_track_source(ht, samplerate: int, n_frames: int, *,
+                        cancel_event=None, deadline: float | None = None) -> np.ndarray:
     """轨内**前段**（可缓存，ADR-0018）：音源合成 → 效果链（居中双单声道输入）。
 
     返回 (n_frames, 2) float32；不含推子/自动化/声像（这些由 `apply_track_mix` 在混音期应用）。
@@ -89,7 +132,11 @@ def render_track_source(ht, samplerate: int, n_frames: int) -> np.ndarray:
     M-V8 E6：音源返回 (n,) mono 时按既有口径复制双声道；返回 (n,2)（如音频轨，
     立体声保真）时直接用其 L/R（>2 声道取前两路）。
     """
-    buf = np.asarray(ht.source.render(ht.notes, samplerate, n_frames), dtype=np.float32)
+    buf = np.asarray(
+        _render_source(ht, samplerate, n_frames,
+                       cancel_event=cancel_event, deadline=deadline),
+        dtype=np.float32,
+    )
     if buf.ndim == 1:
         stereo = np.stack([buf, buf], axis=1).astype(np.float32)
     elif buf.shape[1] == 1:
@@ -131,6 +178,8 @@ def render_buses(
     cache: StemStore | None = None,
     stats: dict | None = None,
     on_progress=None,
+    cancel_event=None,
+    deadline: float | None = None,
 ) -> np.ndarray:
     """总线化混音渲染。
 
@@ -140,8 +189,10 @@ def render_buses(
     - `auto_scale`：峰值 >1 整体缩放（full mix 缺省行为；导出矩阵用 False + 统一缩放）
     - `cache`（ADR-0018）：轨道级 freeze 库——前段命中即读、未命中渲后入库
     - `stats` / `on_progress`：缓存统计与逐轨进度回调（web 层用于 SSE 进度）
+    - `cancel_event` / `deadline`：取消位与绝对 monotonic 截止时间；逐轨及冷渲池任务内轮询
     - 返回 (n, 2) stereo；`stereo=False` 折叠为 mono (L+R)/2（与旧 mix_graph 数值一致）
     """
+    check_request_abort(cancel_event, deadline, "总线混音")
     samplerate = int(samplerate or session.samplerate)
     bus_defs: dict[str, Bus] = {b.name: b for b in (getattr(session.score, "buses", None) or [])}
     mdef = getattr(session.score, "master", None) or Bus(name="master")
@@ -171,10 +222,11 @@ def render_buses(
         any(bool(m.get("solo")) for m in folders_def.values() if isinstance(m, dict))
 
     send_on = include_bus_processing and only_track is None   # stems（单轨）不含 send 支路
-    for idx, ht in enumerate(session.tracks):
+
+    def _track_plan(idx: int, ht):
         tr = ht.track
         if only_track is not None and idx != only_track:
-            continue
+            return None
         target = getattr(tr, "bus", "master") or "master"
         # M-V8 E5：send 支路集合（量>0；only_bus 导出时也检查汇入本总线的 send）
         sends_here: dict[str, float] = {}
@@ -184,14 +236,97 @@ def render_buses(
                 if a > 0:
                     sends_here[str(sname)] = a
         if only_bus is not None and target != only_bus and only_bus not in sends_here:
-            continue
+            return None
         fmod = _folder_mod(tr)
         f_mute = bool(fmod and fmod.get("mute"))
         f_solo = bool(fmod and fmod.get("solo"))
         if bool(getattr(tr, "mute", False)) or f_mute or (any_solo and not (bool(getattr(tr, "solo", False)) or f_solo)):
-            continue
+            return None
+        return {
+            "idx": idx,
+            "ht": ht,
+            "tr": tr,
+            "target": target,
+            "sends_here": sends_here,
+            "fmod": fmod,
+            "name": tr.name or f"track-{idx}",
+        }
 
-        name = tr.name or f"track-{idx}"
+    track_plans = [
+        plan for idx, ht in enumerate(session.tracks)
+        if (plan := _track_plan(idx, ht)) is not None
+    ]
+
+    prerendered: dict[int, tuple[str, np.ndarray]] = {}
+    if cache is not None and only_track is None:
+        hits: dict[int, tuple[str, np.ndarray]] = {}
+        cold: list[tuple[int, object, str]] = []
+        for plan in track_plans:
+            tr = plan["tr"]
+            if getattr(tr, "freeze", None):
+                continue
+            if isinstance(plan["ht"].source, AudioClipSource):
+                continue
+            program = str(getattr(tr.instrument, "program", "") or "")
+            if not program.startswith(("vst3:", "sfz:")):
+                continue
+            key = cache.key_for(tr, samplerate)
+            buf = cache.load(key)
+            if buf is None:
+                cold.append((plan["idx"], plan["ht"], key))
+            else:
+                hits[plan["idx"]] = ("cached", buf)
+
+        if len(cold) >= 2:
+            prerendered.update(hits)
+            for idx, _ht, _key in cold:
+                if on_progress:
+                    name = next(p["name"] for p in track_plans if p["idx"] == idx)
+                    on_progress({"idx": idx, "name": name, "state": "render"})
+            with VstWorkerPool(len(cold)) as pool:
+                with ThreadPoolExecutor(
+                    max_workers=pool.max_workers,
+                    thread_name_prefix="tsov-stem",
+                ) as executor:
+                    futures = {}
+                    for idx, ht, key in cold:
+                        program = str(getattr(ht.track.instrument, "program", "") or "")
+                        plugin_path = program[len("vst3:"):] if program.startswith("vst3:") else None
+
+                        def _task(ht=ht, key=key, plugin_path=plugin_path):
+                            def _invoke():
+                                buf = _call_render_track_source(
+                                    ht, samplerate, n_frames,
+                                    cancel_event=cancel_event, deadline=deadline,
+                                )
+                                cache.save(key, buf, samplerate)
+                                return buf
+
+                            return pool.run(
+                                plugin_path, _invoke, use_worker=True,
+                                cancel_event=cancel_event, deadline=deadline,
+                            )
+
+                        futures[executor.submit(_task)] = idx
+                    try:
+                        for future in as_completed(futures):
+                            idx = futures[future]
+                            prerendered[idx] = ("rendered", future.result())
+                    except Exception:
+                        for future in futures:
+                            future.cancel()
+                        raise
+
+    for plan in track_plans:
+        idx = plan["idx"]
+        ht = plan["ht"]
+        tr = plan["tr"]
+        target = plan["target"]
+        sends_here = plan["sends_here"]
+        fmod = plan["fmod"]
+        name = plan["name"]
+        check_request_abort(cancel_event, deadline, f"混音轨道 {name}")
+
         # P83：冻结轨直接读 BK1 资产，不实例化插件；资产缺失/过期一律显式失败。
         if getattr(tr, "freeze", None):
             if cache is None:
@@ -216,26 +351,39 @@ def render_buses(
         # E2：音频轨不走 stem 缓存（文件直读——入库素材不变；轨道级缓存留后续）
         elif cache is not None and not isinstance(ht.source, AudioClipSource):
             key = cache.key_for(tr, samplerate)
-            buf = cache.load(key)
-            if buf is None:
-                if on_progress:
-                    on_progress({"idx": idx, "name": name, "state": "render"})
-                buf = render_track_source(ht, samplerate, n_frames)
-                cache.save(key, buf, samplerate)
+            if idx in prerendered:
+                state, buf = prerendered[idx]
                 if stats is not None:
-                    stats.setdefault("rendered", []).append(name)
-            else:
-                if stats is not None:
-                    stats.setdefault("cached", []).append(name)
-                if on_progress:
+                    stats.setdefault(state, []).append(name)
+                if state == "cached" and on_progress:
                     on_progress({"idx": idx, "name": name, "state": "cached"})
+            else:
+                buf = cache.load(key)
+                if buf is None:
+                    if on_progress:
+                        on_progress({"idx": idx, "name": name, "state": "render"})
+                    buf = _call_render_track_source(
+                        ht, samplerate, n_frames,
+                        cancel_event=cancel_event, deadline=deadline,
+                    )
+                    cache.save(key, buf, samplerate)
+                    if stats is not None:
+                        stats.setdefault("rendered", []).append(name)
+                else:
+                    if stats is not None:
+                        stats.setdefault("cached", []).append(name)
+                    if on_progress:
+                        on_progress({"idx": idx, "name": name, "state": "cached"})
             if buf.shape[0] != n_frames:   # 工程时长变化 → 补齐/裁剪（零填充：该轨内容未变形）
                 if buf.shape[0] < n_frames:
                     buf = np.pad(buf, ((0, n_frames - buf.shape[0]), (0, 0)))
                 else:
                     buf = buf[:n_frames]
         else:
-            buf = render_track_source(ht, samplerate, n_frames)
+            buf = _call_render_track_source(
+                ht, samplerate, n_frames,
+                cancel_event=cancel_event, deadline=deadline,
+            )
 
         # P62a（10-14）：stem 峰值采集（静音体检用；缓冲区已在手，零额外渲染成本）
         if stats is not None:
@@ -274,6 +422,7 @@ def render_buses(
 
     # 总线处理（效果 → 音量/automation → 声像，与轨内同构）→ master
     for name, bb in bus_bufs.items():
+        check_request_abort(cancel_event, deadline, f"总线处理 {name}")
         bdef = bus_defs.get(name)
         if bdef is not None:
             if bool(getattr(bdef, "mute", False)):
@@ -291,6 +440,7 @@ def render_buses(
         master += bb
 
     # master 处理（效果 → 音量/automation → 声像）
+    check_request_abort(cancel_event, deadline, "master 处理")
     if include_master_processing:
         if bool(getattr(mdef, "mute", False)):
             master.fill(0.0)
