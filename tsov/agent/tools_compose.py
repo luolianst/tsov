@@ -16,11 +16,17 @@ list_instrument_params / set_instrument_param / load_instrument_preset（批L VS
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -53,6 +59,388 @@ def _save(score: Score, out_path: str) -> str:
 
 def _out_path(args: dict, score_path: str) -> str:
     return args.get("output") or str(Path(score_path).parent / "agent-edited-score.json")
+
+
+def _check_render_control(args: dict, stage: str) -> None:
+    """尊重 MCP 的取消位与总预算（worker 线程可在工具边界尽快退出）。"""
+    cancel_event = args.get("_cancel_event")
+    is_set = getattr(cancel_event, "is_set", None)
+    if callable(is_set) and is_set():
+        raise RuntimeError(f"MCP 渲染已取消（{stage}）")
+    deadline = args.get("_deadline")
+    if deadline is not None:
+        try:
+            expired = time.monotonic() >= float(deadline)
+        except (TypeError, ValueError):
+            expired = False
+        if expired:
+            if callable(is_set):
+                cancel_event.set()
+            raise TimeoutError(f"MCP 渲染预算耗尽（{stage}）")
+
+
+def _render_control_kwargs(fn, args: dict) -> dict:
+    """只向真正声明了 cancel_event/deadline 的渲染函数传控制参数。"""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    accepts_kwargs = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    out = {}
+    for keyword, arg_key in (("cancel_event", "_cancel_event"), ("deadline", "_deadline")):
+        if (keyword in params or accepts_kwargs) and args.get(arg_key) is not None:
+            out[keyword] = args[arg_key]
+    return out
+
+
+def _render_with_controls(fn, args: dict, *fn_args, **kwargs):
+    """调用渲染函数，并兼容尚未支持取消参数的单测/旧实现。"""
+    kwargs.update(_render_control_kwargs(fn, args))
+    return fn(*fn_args, **kwargs)
+
+
+def _started_vst_worker():
+    """取已存在的全局 worker；真实 get_worker 不会因查询状态而被意外拉起。"""
+    from ..host import vst_worker
+
+    getter = getattr(vst_worker, "get_worker", None)
+    current = getattr(vst_worker, "_GLOBAL", None)
+    if not callable(getter):
+        return current
+    if current is None and getattr(getter, "__module__", "") == vst_worker.__name__:
+        return None
+    try:
+        return getter()
+    except Exception:  # noqa: BLE001 - 诊断/等待路径不得吞掉已完成的打开动作
+        return current
+
+
+def _same_path(left, right) -> bool:
+    if left is None or right is None:
+        return False
+    try:
+        return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(str(Path(right).resolve()))
+    except (OSError, ValueError):
+        return str(left) == str(right)
+
+
+_LIVE_WEB_URL_DEFAULT = "http://127.0.0.1:8790"
+
+
+def _live_proxy_enabled() -> bool:
+    raw = str(os.environ.get("TSOV_MCP_DISABLE_LIVE_PROXY", "") or "").strip().lower()
+    return raw in ("", "0", "false", "no", "off")
+
+
+def _live_web_url(web_url: str | None = None) -> str:
+    return str(
+        web_url
+        or os.environ.get("TSOV_WEB_URL")
+        or _LIVE_WEB_URL_DEFAULT
+    ).strip().rstrip("/")
+
+
+def _live_http_detail(body: str) -> str:
+    text = str(body or "").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return text[:300]
+    if isinstance(parsed, dict):
+        detail = parsed.get("detail") or parsed.get("error") or parsed.get("message")
+        if detail:
+            return str(detail)[:300]
+    return text[:300]
+
+
+def _live_json_request(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: dict | None = None,
+    timeout: float = 0.5,
+) -> dict:
+    """Call the local Web live API without importing Webapp into the agent layer."""
+
+    body = None
+    headers = {"Accept": "application/json"}
+    if payload is not None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(str(url), data=body, headers=headers, method=str(method).upper())
+    host = (urllib.parse.urlsplit(str(url)).hostname or "").lower()
+    handlers = []
+    if host in ("127.0.0.1", "localhost", "::1"):
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(req, timeout=max(0.05, float(timeout))) as resp:
+            status = int(getattr(resp, "status", 0) or 0)
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            raw_error = exc.read().decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 - error body is best effort
+            raw_error = ""
+        detail = _live_http_detail(raw_error)
+        suffix = f": {detail}" if detail else ""
+        raise RuntimeError(f"HTTP {int(exc.code)}{suffix}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"web live unavailable: {exc.reason}") from exc
+    except (OSError, TimeoutError, ValueError) as exc:
+        raise RuntimeError(f"web live unavailable: {type(exc).__name__}: {exc}") from exc
+
+    if status != 200:
+        raise RuntimeError(f"HTTP {status}")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RuntimeError("web live returned non-JSON response") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("web live returned non-object JSON")
+    return data
+
+
+def _probe_live_sidecar(
+    project_name: str,
+    *,
+    web_url: str | None = None,
+) -> tuple[dict | None, str | None]:
+    """Probe the matching Web live sidecar; unavailable/other project stays silent."""
+
+    project = str(project_name or "").strip()
+    if not project or not _live_proxy_enabled():
+        return None, None
+    query = urllib.parse.urlencode({"project": project})
+    url = f"{_live_web_url(web_url)}/api/live/status?{query}"
+    try:
+        status = _live_json_request(url, timeout=0.5)
+    except Exception:  # noqa: BLE001 - normal MCP-only mode has no Web server
+        return None, "web live unavailable"
+    if status.get("running") is not True or str(status.get("project") or "") != project:
+        return None, None
+    if status.get("graph_compatible") is True:
+        return status, None
+    reason = str(status.get("graph_incompatible_reason") or "graph incompatible").strip()
+    return None, reason or "graph incompatible"
+
+
+def _live_fallback_note(reason: str) -> str:
+    text = " ".join(str(reason or "live proxy unavailable").split())
+    return (
+        f"\n\n[offline fallback: {text}]"
+        f"（未复用实时宿主：{text}，已自动回退离线渲染）"
+    )
+
+
+def _live_request_timeout(args: dict, default: float = 180.0) -> float:
+    timeout = max(0.05, float(default))
+    deadline = args.get("_deadline")
+    if deadline is not None:
+        try:
+            timeout = min(timeout, max(0.05, float(deadline) - time.monotonic()))
+        except (TypeError, ValueError):
+            pass
+    return timeout
+
+
+def _live_bounce(
+    project_name: str,
+    *,
+    out_wav: str,
+    stems_dir: str | None = None,
+    start: float = 0.0,
+    duration: float | None = None,
+    bit_depth: int = 16,
+    tracks: list[int] | None = None,
+    timeout: float = 180.0,
+    web_url: str | None = None,
+) -> dict:
+    project = urllib.parse.quote(str(project_name), safe="")
+    url = f"{_live_web_url(web_url)}/api/projects/{project}/live/bounce"
+    result = _live_json_request(
+        url,
+        method="POST",
+        payload={
+            "out_wav": str(out_wav),
+            "stems_dir": None if stems_dir is None else str(stems_dir),
+            "start": float(start),
+            "duration": None if duration is None else float(duration),
+            "bit_depth": int(bit_depth),
+            "tracks": None if tracks is None else [int(track) for track in tracks],
+        },
+        timeout=timeout,
+    )
+    if result.get("ok") is not True:
+        raise RuntimeError(str(result.get("error") or result.get("reason") or "live bounce failed"))
+    return result
+
+
+def _proxy_live_open_editor(
+    project_name: str,
+    track: int,
+    *,
+    wait_close: bool,
+    timeout: float,
+    web_url: str | None = None,
+) -> tuple[dict | None, str | None]:
+    """Open through the Web-owned sidecar. ``None`` means no matching live host."""
+
+    status, reason = _probe_live_sidecar(project_name, web_url=web_url)
+    if status is None:
+        return None, reason
+    project = urllib.parse.quote(str(project_name), safe="")
+    url = f"{_live_web_url(web_url)}/api/projects/{project}/live/open-editor"
+    result = _live_json_request(
+        url,
+        method="POST",
+        payload={
+            "track": int(track),
+            "fx": None,
+            "wait_close": bool(wait_close),
+            "sync_wait": bool(wait_close),
+            "timeout": max(0.0, float(timeout)),
+        },
+        timeout=max(5.0, float(timeout) + 5.0),
+    )
+    if result.get("ok") is False:
+        raise RuntimeError(str(result.get("error") or result.get("reason") or "live editor failed"))
+    return result, None
+
+
+def _live_bounce_parameter_reason(args: dict, status: dict, score: Score) -> str | None:
+    try:
+        bit_depth = int(args.get("bit_depth", 16))
+    except (TypeError, ValueError):
+        return f"unsupported bit depth: {args.get('bit_depth')!r}"
+    if bit_depth not in (16, 24, 32):
+        return f"unsupported bit depth: {bit_depth}"
+
+    requested_sr = args.get("sample_rate")
+    if requested_sr is not None:
+        try:
+            sr = int(requested_sr)
+            live_sr = int(round(float(status.get("sample_rate"))))
+        except (TypeError, ValueError):
+            return f"invalid sample rate: {requested_sr!r}"
+        if sr != live_sr:
+            return f"sample rate {sr} != live {live_sr}"
+
+    channels = args.get("channels")
+    if channels is not None:
+        try:
+            channel_count = int(channels)
+        except (TypeError, ValueError):
+            return f"invalid channel count: {channels!r}"
+        if channel_count != 2:
+            return f"channel count {channel_count} != live stereo"
+
+    raw_tracks = args.get("tracks")
+    if raw_tracks is not None:
+        try:
+            track_filter = [int(track) for track in raw_tracks]
+        except (TypeError, ValueError):
+            return "invalid live track filter"
+        expected = list(range(len(score.tracks)))
+        if track_filter != expected:
+            return "track filter is not the full live graph"
+    return None
+
+
+def _live_output_allowed(path: Path, score_path: str, args: dict) -> bool:
+    try:
+        target = path.resolve()
+        project_root = (
+            Path(str(args["_project_root"]))
+            if args.get("_project_root")
+            else Path(str(score_path)).resolve().parent
+        ).resolve()
+        if target == project_root or project_root in target.parents:
+            return True
+        repo_root = Path(str(args["_repo_root"])).resolve() if args.get("_repo_root") else None
+        output_root = (
+            Path(str(args["_output_root"])).resolve()
+            if args.get("_output_root")
+            else (repo_root / "output" if repo_root is not None else None)
+        )
+        return bool(
+            output_root is not None
+            and (target == output_root or output_root in target.parents)
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _dbfs_to_linear(value) -> float:
+    try:
+        db = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(db) or db <= -144.0:
+        return 0.0
+    return float(10.0 ** (db / 20.0))
+
+
+def _live_warning_stem_peaks(score: Score, result: dict) -> dict[int, float]:
+    any_solo = any(bool(getattr(track, "solo", False)) for track in score.tracks)
+    out: dict[int, float] = {}
+    for item in result.get("stems") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            index = int(item.get("track"))
+        except (TypeError, ValueError):
+            continue
+        if not (0 <= index < len(score.tracks)):
+            continue
+        track = score.tracks[index]
+        if bool(getattr(track, "mute", False)):
+            continue
+        if any_solo and not bool(getattr(track, "solo", False)):
+            continue
+        out[index] = _dbfs_to_linear(item.get("peak_dbfs"))
+    return out
+
+
+def _wav_window_rms_dbfs(path: Path, sample_rate: int, window_sec: float) -> float:
+    import wave
+
+    import numpy as np
+
+    with wave.open(str(path), "rb") as handle:
+        channels = int(handle.getnchannels())
+        width = int(handle.getsampwidth())
+        frame_rate = int(handle.getframerate())
+        frames = int(handle.getnframes())
+        raw = handle.readframes(frames)
+    if channels <= 0 or frames <= 0:
+        raise ValueError(f"live stem has no audio: {path}")
+    if width == 2:
+        samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif width == 3:
+        packed = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+        values = (
+            packed[:, 0].astype(np.int32)
+            | (packed[:, 1].astype(np.int32) << 8)
+            | (packed[:, 2].astype(np.int32) << 16)
+        )
+        values = np.where(values & 0x800000, values - 0x1000000, values)
+        samples = values.astype(np.float32) / 8388608.0
+    elif width == 4:
+        samples = np.frombuffer(raw, dtype="<i4").astype(np.float64) / 2147483648.0
+    else:
+        raise ValueError(f"unsupported live stem bit depth: {width * 8}")
+    audio = samples.reshape(-1, channels).mean(axis=1)
+    rate = frame_rate or int(sample_rate)
+    size = max(1, int(float(window_sec) * rate))
+    count = max(1, len(audio) // size)
+    rms = max(
+        float(np.sqrt(np.mean(audio[index * size:(index + 1) * size] ** 2)))
+        for index in range(count)
+    )
+    return 20.0 * math.log10(max(rms, 1e-12))
 
 
 def _bar_grid_sec(score: Score) -> tuple[float, int, float]:
@@ -1036,7 +1424,7 @@ def tool_freeze_track(args: dict) -> str:
 
     score = _load(args["score_path"])
     ti = _resolve_track(score, args.get("track", 0))
-    root = Path(args["score_path"]).parent
+    root = Path(str(args["_project_root"])) if args.get("_project_root") else Path(args["score_path"]).parent
     fake_project = SimpleNamespace(score=score, root=root)
     meta = render_freeze_asset(fake_project, ti, samplerate=44100)
     batch = EditBatch(label="freeze_track")
@@ -1045,8 +1433,8 @@ def tool_freeze_track(args: dict) -> str:
     if not result.ok:
         raise ValueError("；".join(result.errors))
     out = _save(new_score, _out_path(args, args["score_path"]))
-    return (f"track[{ti}] {new_score.tracks[ti].name}：已冻结（asset={meta['asset_id']}，"
-            f"{meta['length']:.2f}s）｜ 写回：{out}")
+    return (f"track[{ti}] {new_score.tracks[ti].name}：已冻结（asset_id={meta['asset_id']}，"
+            f"{meta['length']:.2f}s）｜ 冻结 WAV 已持久化到工程 .stem-cache ｜ 写回：{out}")
 
 
 def tool_unfreeze_track(args: dict) -> str:
@@ -1647,9 +2035,174 @@ def tool_apply_pattern(args: dict) -> str:
     )
 
 
+def _format_level_report(
+    score: Score,
+    *,
+    window_sec: float,
+    mix_peak: float,
+    rows: list[tuple],
+    live_proxy: bool = False,
+) -> str:
+    any_solo = any(bool(getattr(track, "solo", False)) for track in score.tracks)
+    solo_names = [
+        f"track[{index}] {track.name}"
+        for index, track in enumerate(score.tracks)
+        if bool(getattr(track, "solo", False))
+    ]
+    loud = [row for row in rows if row[2] is not None]
+    ref = max((float(row[2]) for row in loud), default=0.0)
+    prefix = "[live-proxy] " if live_proxy else ""
+    lines = [
+        f"{prefix}电平报告（{len(score.tracks)} 轨；以最响轨为相对 0 dB；窗口 {window_sec:.1f}s）",
+        (
+            f"混音峰值（未缩放，满刻度 1.0）：{mix_peak:.3f}"
+            + ("  ⚠ 超过 1.0（会削波/被整体缩放）" if mix_peak > 1.0 else "  ✓")
+        ),
+    ]
+    if any_solo:
+        lines.append(f"⚠ solo 门控生效中（仅 solo 轨可闻）：{'、'.join(solo_names)}")
+    for index, name, rms_all, rms_win, note_count, reason in rows:
+        if rms_all is not None:
+            relative = float(rms_all) - ref
+            lines.append(
+                f"track[{index}] {name}: 整段 {float(rms_all):.1f} dB / "
+                f"最响窗口 {float(rms_win):.1f} dB "
+                f"（相对主轨 {relative:+.1f} dB；{note_count} 音）"
+            )
+        elif reason == "empty":
+            lines.append(f"track[{index}] {name}: （无音符）")
+        elif reason == "mute":
+            lines.append(
+                f"track[{index}] {name}: （mute 静音——混音中不发声；{note_count} 音）"
+            )
+        elif reason == "solo":
+            lines.append(
+                f"track[{index}] {name}: "
+                f"（被 solo 门控排除——当前仅 solo 轨可闻；{note_count} 音）"
+            )
+        else:
+            lines.append(f"track[{index}] {name}: （静音/无输出；{note_count} 音）")
+    lines.append(
+        "提示：调整音量用 set_track_mix（volume），目标=各轨在「同时发声窗口」"
+        "相对电平接近 0 dB（见配器预设 level_hint）"
+    )
+    return "\n".join(lines)
+
+
 def tool_analyze_levels(args: dict) -> str:
     """渲染各轨 stem 测 RMS（整段 + 最响窗口）+ 混音峰值——多轨音量平衡的判断依据。"""
     import tempfile
+
+    _check_render_control(args, "analyze_levels：启动")
+    score_path = args["score_path"]
+    win = float(args.get("window_sec", 4.0))
+    fallback_reason = None
+    live_project = str(args.get("_live_project") or "").strip()
+    if live_project:
+        web_url = _live_web_url()
+        status, reason = _probe_live_sidecar(live_project, web_url=web_url)
+        if status is not None:
+            try:
+                score = _load(score_path)
+                project_root = (
+                    Path(str(args["_project_root"]))
+                    if args.get("_project_root")
+                    else Path(str(score_path)).resolve().parent
+                ).resolve()
+                cache_root = project_root / ".render-cache"
+                cache_root.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(
+                    prefix="tsov-live-levels-",
+                    dir=cache_root,
+                ) as stems_dir:
+                    result = _live_bounce(
+                        live_project,
+                        out_wav="",
+                        stems_dir=stems_dir,
+                        bit_depth=16,
+                        timeout=_live_request_timeout(args),
+                        web_url=web_url,
+                    )
+                    stem_items = [
+                        item for item in (result.get("stems") or [])
+                        if isinstance(item, dict)
+                    ]
+                    stem_by_track = {}
+                    for item in stem_items:
+                        try:
+                            index = int(item.get("track"))
+                        except (TypeError, ValueError):
+                            continue
+                        stem_by_track[index] = item
+                    missing = [
+                        index for index in range(len(score.tracks))
+                        if index not in stem_by_track
+                    ]
+                    if missing:
+                        raise ValueError(
+                            "live graph missing tracks: "
+                            + ", ".join(str(index) for index in missing)
+                        )
+                    rows = []
+                    for index, track in enumerate(score.tracks):
+                        item = stem_by_track[index]
+                        note_count = len(track.notes)
+                        if note_count == 0:
+                            rows.append((index, track.name, None, None, 0, "empty"))
+                            continue
+                        peak_db = float(item.get("peak_dbfs", -144.0))
+                        if peak_db <= -120.0:
+                            if bool(getattr(track, "mute", False)):
+                                reason = "mute"
+                            elif any(
+                                bool(getattr(other, "solo", False))
+                                for other in score.tracks
+                            ) and not bool(getattr(track, "solo", False)):
+                                reason = "solo"
+                            else:
+                                reason = "silent"
+                            rows.append(
+                                (index, track.name, None, None, note_count, reason)
+                            )
+                            continue
+                        wav_text = str(item.get("wav") or "").strip()
+                        if not wav_text:
+                            raise ValueError(f"live stem missing WAV: track[{index}]")
+                        stem_path = Path(wav_text).resolve()
+                        try:
+                            stem_path.relative_to(Path(stems_dir).resolve())
+                        except ValueError as exc:
+                            raise ValueError(
+                                f"live stem escaped temp dir: track[{index}]"
+                            ) from exc
+                        rms_all = float(item.get("rms_dbfs", -144.0))
+                        rms_win = _wav_window_rms_dbfs(
+                            stem_path,
+                            int(round(float(status.get("sample_rate") or 44100))),
+                            win,
+                        )
+                        rows.append(
+                            (
+                                index,
+                                track.name,
+                                rms_all,
+                                rms_win,
+                                note_count,
+                                None,
+                            )
+                        )
+                    return _format_level_report(
+                        score,
+                        window_sec=win,
+                        mix_peak=_dbfs_to_linear(result.get("master_peak_dbfs")),
+                        rows=rows,
+                        live_proxy=True,
+                    )
+            except Exception as exc:  # noqa: BLE001 - live failures fall back offline
+                _check_render_control(args, "analyze_levels：live 回退")
+                fallback_reason = f"{type(exc).__name__}: {exc}"
+        elif reason and reason != "web live unavailable":
+            fallback_reason = reason
 
     import numpy as np
 
@@ -1657,27 +2210,36 @@ def tool_analyze_levels(args: dict) -> str:
     from ..host.cache import StemStore, project_stem_store
     from ..host.mix import render_buses
 
-    score_path = args["score_path"]
     engine = HostEngine()
     session = engine.load_score(score_path)  # base_dir=score 所在目录（工程根）——
     # 工程内相对路径（音频轨文件 / VST3 preset）须按工程根解析；裸 load(score) 会落到 CWD（假 File-not-found）
     score = session.score
-    win = float(args.get("window_sec", 4.0))
     any_solo = any(bool(getattr(t, "solo", False)) for t in score.tracks)
-    solo_names = [f"track[{i}] {t.name}" for i, t in enumerate(score.tracks) if bool(getattr(t, "solo", False))]
     try:
         sr = session.samplerate
         proj_cache = project_stem_store(score_path)
         with tempfile.TemporaryDirectory(prefix="tsov-levels-") as tmp_dir:
             cache = proj_cache if proj_cache is not None else StemStore(tmp_dir)
-            mix = render_buses(session, stereo=False, auto_scale=False, cache=cache)
+            _check_render_control(args, "analyze_levels：混音")
+            mix = _render_with_controls(
+                render_buses, args, session, stereo=False, auto_scale=False, cache=cache
+            )
             mix_peak = float(np.max(np.abs(mix))) if mix.size else 0.0
-            rows = []   # (i, name, rms_all, rms_win, n, reason)；reason ∈ empty/mute/solo/silent（批A P25b）
+            rows = []
             for i, tr in enumerate(score.tracks):
                 if not tr.notes:
                     rows.append((i, tr.name, None, None, 0, "empty"))
                     continue
-                buf = render_buses(session, stereo=False, only_track=i, auto_scale=False, cache=cache)
+                _check_render_control(args, f"analyze_levels：track[{i}]")
+                buf = _render_with_controls(
+                    render_buses,
+                    args,
+                    session,
+                    stereo=False,
+                    only_track=i,
+                    auto_scale=False,
+                    cache=cache,
+                )
                 if buf.size == 0 or float(np.max(np.abs(buf))) <= 1e-12:
                     if bool(getattr(tr, "mute", False)):
                         reason = "mute"
@@ -1690,34 +2252,32 @@ def tool_analyze_levels(args: dict) -> str:
                 rms_all = float(np.sqrt(np.mean(buf ** 2)))
                 w = max(1, int(win * sr))
                 n_win = max(1, len(buf) // w)
-                rms_win = max(float(np.sqrt(np.mean(buf[k * w:(k + 1) * w] ** 2))) for k in range(n_win))
-                rows.append((i, tr.name, rms_all, rms_win, len(tr.notes), None))
+                rms_win = max(
+                    float(np.sqrt(np.mean(buf[k * w:(k + 1) * w] ** 2)))
+                    for k in range(n_win)
+                )
+                rows.append(
+                    (
+                        i,
+                        tr.name,
+                        20.0 * np.log10(max(rms_all, 1e-9)),
+                        20.0 * np.log10(max(rms_win, 1e-9)),
+                        len(tr.notes),
+                        None,
+                    )
+                )
     finally:
         session.close()
 
-    def db(x):
-        return 20.0 * np.log10(max(x, 1e-9)) if x else -120.0
-
-    loud = [r for r in rows if r[2]]
-    ref = max(r[2] for r in loud) if loud else 0.0
-    lines = [f"电平报告（{len(score.tracks)} 轨；以最响轨为相对 0 dB；窗口 {win:.1f}s）",
-             f"混音峰值（未缩放，满刻度 1.0）：{mix_peak:.3f}" + ("  ⚠ 超过 1.0（会削波/被整体缩放）" if mix_peak > 1.0 else "  ✓")]
-    if any_solo:
-        lines.append(f"⚠ solo 门控生效中（仅 solo 轨可闻）：{'、'.join(solo_names)}")
-    for i, name, rms_all, rms_win, n, reason in rows:
-        if rms_all:
-            lines.append(f"track[{i}] {name}: 整段 {db(rms_all):.1f} dB / 最响窗口 {db(rms_win):.1f} dB "
-                         f"（相对主轨 {db(rms_all) - db(ref):+.1f} dB；{n} 音）")
-        elif reason == "empty":
-            lines.append(f"track[{i}] {name}: （无音符）")
-        elif reason == "mute":
-            lines.append(f"track[{i}] {name}: （mute 静音——混音中不发声；{n} 音）")
-        elif reason == "solo":
-            lines.append(f"track[{i}] {name}: （被 solo 门控排除——当前仅 solo 轨可闻；{n} 音）")
-        else:
-            lines.append(f"track[{i}] {name}: （静音/无输出；{n} 音）")
-    lines.append("提示：调整音量用 set_track_mix（volume），目标=各轨在「同时发声窗口」相对电平接近 0 dB（见配器预设 level_hint）")
-    return "\n".join(lines)
+    text = _format_level_report(
+        score,
+        window_sec=win,
+        mix_peak=mix_peak,
+        rows=rows,
+    )
+    if fallback_reason:
+        text += _live_fallback_note(fallback_reason)
+    return text
 
 
 def tool_export_audio(args: dict) -> str:
@@ -1725,15 +2285,129 @@ def tool_export_audio(args: dict) -> str:
 
     P62a（10-14）：渲染后静音体检——「有音符但无输出」的 VST3 轨以警告附在返回值里。
     """
-    from ..host import HostEngine
-    from ..host.cache import project_stem_store
-    from ..host.diagnostics import format_warnings_text, scan_silent_instruments
-
+    _check_render_control(args, "export_audio：启动")
     score_path = args["score_path"]
     out = Path(args["out"])
     fmt = str(args.get("format", "mp3")).lower()
     if fmt not in ("mp3", "wav"):
         raise ValueError(f"format 只支持 mp3/wav：{fmt!r}")
+
+    fallback_reason = None
+    live_project = str(args.get("_live_project") or "").strip()
+    if live_project:
+        web_url = _live_web_url()
+        status, reason = _probe_live_sidecar(live_project, web_url=web_url)
+        if status is not None:
+            try:
+                score = _load(score_path)
+                reason = _live_bounce_parameter_reason(args, status, score)
+                if reason:
+                    fallback_reason = reason
+                else:
+                    bit_depth = int(args.get("bit_depth", 16))
+                    if fmt == "wav":
+                        wav_path = (
+                            out if out.suffix.lower() == ".wav"
+                            else out.with_suffix(".wav")
+                        )
+                        if not _live_output_allowed(wav_path, score_path, args):
+                            raise ValueError(
+                                "output path is outside the Web live writable roots"
+                            )
+                        wav_path.parent.mkdir(parents=True, exist_ok=True)
+                        result = _live_bounce(
+                            live_project,
+                            out_wav=str(wav_path.resolve()),
+                            bit_depth=bit_depth,
+                            timeout=_live_request_timeout(args),
+                            web_url=web_url,
+                        )
+                        if not wav_path.is_file():
+                            raise RuntimeError("live bounce did not create the WAV")
+                        duration = float(result["duration"])
+                        peak = _dbfs_to_linear(result.get("master_peak_dbfs"))
+                        text = (
+                            f"[live-proxy] 已导出 WAV：{wav_path}"
+                            f"（{duration:.2f}s，峰值 {peak:.3f}）"
+                        )
+                    else:
+                        ffmpeg = shutil.which("ffmpeg")
+                        if not ffmpeg:
+                            raise RuntimeError("找不到 ffmpeg（导出 mp3 需要）")
+                        if not _live_output_allowed(out, score_path, args):
+                            raise ValueError(
+                                "output path is outside the Web live writable roots"
+                            )
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        live_wav = out.with_name(f"{out.stem}_live.wav")
+                        if live_wav.exists():
+                            live_wav = out.with_name(
+                                f"{out.stem}_live_{uuid.uuid4().hex[:8]}.wav"
+                            )
+                        try:
+                            result = _live_bounce(
+                                live_project,
+                                out_wav=str(live_wav.resolve()),
+                                bit_depth=bit_depth,
+                                timeout=_live_request_timeout(args),
+                                web_url=web_url,
+                            )
+                            if not live_wav.is_file():
+                                raise RuntimeError("live bounce did not create the WAV")
+                            _check_render_control(args, "export_audio：ffmpeg")
+                            proc = subprocess.run(
+                                [
+                                    ffmpeg,
+                                    "-y",
+                                    "-i",
+                                    str(live_wav),
+                                    "-codec:a",
+                                    "libmp3lame",
+                                    "-b:a",
+                                    "320k",
+                                    str(out),
+                                ],
+                                capture_output=True,
+                                text=True,
+                                encoding="utf-8",
+                                errors="replace",
+                            )
+                            if proc.returncode != 0:
+                                raise RuntimeError(
+                                    f"ffmpeg 失败：{proc.stderr[-300:]}"
+                                )
+                        finally:
+                            live_wav.unlink(missing_ok=True)
+                        duration = float(result["duration"])
+                        peak = _dbfs_to_linear(result.get("master_peak_dbfs"))
+                        size = out.stat().st_size
+                        text = (
+                            f"[live-proxy] 已导出 MP3：{out}"
+                            f"（{duration:.2f}s，峰值 {peak:.3f}，"
+                            f"{size / 1024:.0f} KB；live 临时 WAV 已清理）"
+                        )
+                    from ..host.diagnostics import (
+                        format_warnings_text,
+                        scan_silent_instruments,
+                    )
+
+                    warns = scan_silent_instruments(
+                        score,
+                        _live_warning_stem_peaks(score, result),
+                    )
+                    if warns:
+                        text += "\n" + format_warnings_text(warns)
+                    return text
+            except Exception as exc:  # noqa: BLE001 - live errors fall back offline
+                _check_render_control(args, "export_audio：live 回退")
+                fallback_reason = f"{type(exc).__name__}: {exc}"
+        elif reason and reason != "web live unavailable":
+            fallback_reason = reason
+
+    from ..host import HostEngine
+    from ..host.cache import project_stem_store
+    from ..host.diagnostics import format_warnings_text, scan_silent_instruments
+
     engine = HostEngine()
     session = engine.load_score(score_path)
     cache = project_stem_store(score_path)
@@ -1741,28 +2415,75 @@ def tool_export_audio(args: dict) -> str:
     try:
         if fmt == "wav":
             wav_path = out if out.suffix.lower() == ".wav" else out.with_suffix(".wav")
-            audio = engine.render(session, out_wav=wav_path, stereo=True, cache=cache, stats=stats)
-            peak = float(max(abs(float(audio.min())), abs(float(audio.max())))) if audio.size else 0.0
-            text = f"已导出 WAV：{wav_path}（{len(audio) / engine.samplerate:.2f}s，峰值 {peak:.3f}）"
+            _check_render_control(args, "export_audio：WAV")
+            audio = _render_with_controls(
+                engine.render,
+                args,
+                session,
+                out_wav=wav_path,
+                stereo=True,
+                cache=cache,
+                stats=stats,
+            )
+            peak = (
+                float(max(abs(float(audio.min())), abs(float(audio.max()))))
+                if audio.size else 0.0
+            )
+            text = (
+                f"已导出 WAV：{wav_path}"
+                f"（{len(audio) / engine.samplerate:.2f}s，峰值 {peak:.3f}）"
+            )
         else:
             ffmpeg = shutil.which("ffmpeg")
             if not ffmpeg:
                 raise RuntimeError("找不到 ffmpeg（导出 mp3 需要）")
             wav_path = out.with_suffix(".wav")
-            audio = engine.render(session, out_wav=wav_path, stereo=True, cache=cache, stats=stats)
-            peak = float(max(abs(float(audio.min())), abs(float(audio.max())))) if audio.size else 0.0
+            _check_render_control(args, "export_audio：MP3 前置 WAV")
+            audio = _render_with_controls(
+                engine.render,
+                args,
+                session,
+                out_wav=wav_path,
+                stereo=True,
+                cache=cache,
+                stats=stats,
+            )
+            peak = (
+                float(max(abs(float(audio.min())), abs(float(audio.max()))))
+                if audio.size else 0.0
+            )
             out.parent.mkdir(parents=True, exist_ok=True)
-            proc = subprocess.run([ffmpeg, "-y", "-i", str(wav_path), "-codec:a", "libmp3lame",
-                                   "-b:a", "320k", str(out)],
-                                  capture_output=True, text=True, encoding="utf-8", errors="replace")
+            _check_render_control(args, "export_audio：ffmpeg")
+            proc = subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-i",
+                    str(wav_path),
+                    "-codec:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "320k",
+                    str(out),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
             if proc.returncode != 0:
                 raise RuntimeError(f"ffmpeg 失败：{proc.stderr[-300:]}")
             size = out.stat().st_size
-            text = (f"已导出 MP3：{out}（{len(audio) / engine.samplerate:.2f}s，峰值 {peak:.3f}，"
-                    f"{size / 1024:.0f} KB；同目录保留 {wav_path.name}）")
+            text = (
+                f"已导出 MP3：{out}（{len(audio) / engine.samplerate:.2f}s，"
+                f"峰值 {peak:.3f}，{size / 1024:.0f} KB；"
+                f"同目录保留 {wav_path.name}）"
+            )
         warns = scan_silent_instruments(session.score, stats.get("stem_peaks") or {})
         if warns:
             text += "\n" + format_warnings_text(warns)
+        if fallback_reason:
+            text += _live_fallback_note(fallback_reason)
         return text
     finally:
         session.close()
@@ -2026,21 +2747,105 @@ def tool_load_instrument_preset(args: dict) -> str:
 
 
 def tool_open_instrument_editor(args: dict) -> str:
-    """打开 VST3 音源轨的插件编辑器窗口（P62b 过桥）——关窗后重渲即可恢复出声。"""
+    """打开 VST3 音源编辑器；worker 模式关窗后自动把 `.state` 写回 preset。"""
     from ..host.command import EditBatch
+    from ..host.live_editor import get_live_editor_provider
 
     score = _load(args["score_path"])
     ti = _resolve_track(score, args.get("track", 0))
-    batch = EditBatch(label="open_instrument_editor")
-    batch.add("open_instrument_editor", track=ti)
-    _new_score, result = batch.apply(score)
-    if not result.ok:
-        raise ValueError("；".join(result.errors))
     tr = score.tracks[ti]
     plugin = str(tr.instrument.program)
+    raw_plugin_path = plugin[len("vst3:"):] if plugin.startswith("vst3:") else plugin
+    apath = str(Path(raw_plugin_path).resolve())
+    live_provider = get_live_editor_provider()
+    batch = EditBatch(label="open_instrument_editor")
+    batch.add("open_instrument_editor", track=ti)
+    new_score, result = batch.apply(score)
+    if not result.ok:
+        raise ValueError("；".join(result.errors))
     pname = Path(plugin[len("vst3:"):]).stem if plugin.startswith("vst3:") else plugin
-    return (f"已打开插件界面：track[{ti}] {tr.name}（{pname}）——实时宿主可用时可直接边播边调；"
-            f"关闭窗口后 state 会回写工程并失效旧缓存。")
+    opened_msg = (
+        f"已打开插件界面：track[{ti}] {tr.name}（{pname}）——实时宿主可用时可直接边播边调；"
+        f"关闭窗口后 state 会回写工程并失效旧缓存。"
+    )
+
+    worker = _started_vst_worker()
+    worker_editor = getattr(worker, "editor_open_path", None)
+    worker_handled = worker is not None and _same_path(worker_editor, apath)
+    if live_provider is not None and not worker_handled:
+        return opened_msg
+    if worker is None:
+        return opened_msg
+
+    wait_close = bool(args.get("wait_close", True))
+    closed = bool(wait_close and worker_editor is None)
+    if wait_close and worker_editor is not None:
+        wait_timeout = float(args.get("wait_timeout") or os.environ.get("TSOV_MCP_EDITOR_WAIT", "150") or 150)
+        wait_fn = getattr(worker, "wait_editor_closed", None)
+        if callable(wait_fn):
+            try:
+                closed = bool(wait_fn(timeout=wait_timeout))
+            except Exception:  # noqa: BLE001 - worker 取消/崩溃转 pending 路径
+                closed = False
+
+    state_path = None
+    if closed:
+        saved_fn = getattr(worker, "saved_editor_state", None)
+        if callable(saved_fn):
+            try:
+                state_path = saved_fn(apath)
+            except Exception:  # noqa: BLE001 - 旧 worker/测试桩可退回映射表
+                state_path = None
+        if not state_path:
+            state_path = (getattr(worker, "_editor_state_paths", {}) or {}).get(apath)
+        state_file = Path(str(state_path)).resolve() if state_path else None
+        if state_file is not None and state_file.is_file() and state_file.stat().st_size > 0:
+            proj_root = (
+                Path(str(args["_project_root"]))
+                if args.get("_project_root")
+                else Path(args["score_path"]).parent
+            ).resolve()
+            try:
+                stored_path = state_file.relative_to(proj_root).as_posix()
+            except ValueError:
+                stored_path = str(state_file)
+            save_batch = EditBatch(label="save_instrument_state")
+            save_batch.add(
+                "save_instrument_state",
+                track=ti,
+                value={"kind": "state", "state_path": stored_path},
+            )
+            saved_score, saved_result = save_batch.apply(new_score)
+            if not saved_result.ok:
+                raise ValueError("；".join(saved_result.errors))
+            out = _save(saved_score, _out_path(args, args["score_path"]))
+            clear_fn = getattr(worker, "clear_saved_editor_state", None)
+            if callable(clear_fn):
+                try:
+                    clear_fn(apath)
+                except Exception:  # noqa: BLE001
+                    pass
+            return (
+                f"track[{ti}] {tr.name}：插件窗口已关闭，`instrument.preset` 已持久化为 "
+                f"state ← {stored_path} ｜ 写回：{out}"
+            )
+
+    pending_cb = args.get("_pending_editor_cb")
+    if callable(pending_cb):
+        try:
+            pending_cb(ti, apath)
+        except Exception:  # noqa: BLE001 - 挂起队列失败不掩盖编辑器已打开
+            pass
+    if not wait_close:
+        reason = "已按 wait_close=false 异步打开"
+    elif worker_editor is None:
+        reason = "窗口已关闭，但未发现有效 .state 文件"
+    else:
+        reason = "等待窗口关闭超时"
+    return (
+        f"已打开插件界面：track[{ti}] {tr.name}（{pname}）——{reason}；"
+        f"本次未写入 work_out，关闭窗口后下次访问工程会自动同步 preset。"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2387,6 +3192,24 @@ def register_compose_tools(registry: ToolRegistry) -> None:
             "score_path": {"type": "string"},
             "out": {"type": "string", "description": "输出路径（mp3 时给 .mp3）"},
             "format": {"type": "string", "enum": ["mp3", "wav"]},
+            "bit_depth": {
+                "type": "integer",
+                "enum": [16, 24, 32],
+                "description": "WAV 位深；live 仅支持 16/24/32",
+            },
+            "sample_rate": {
+                "type": "integer",
+                "description": "期望采样率；与 live sidecar 不一致时自动离线回退",
+            },
+            "channels": {
+                "type": "integer",
+                "description": "声道数；当前 live 复用仅支持立体声（2）",
+            },
+            "tracks": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "可选轨过滤；非完整 live 图时自动离线回退",
+            },
         }, "required": ["score_path", "out"]},
         handler=tool_export_audio))
 
@@ -2457,10 +3280,19 @@ def register_compose_tools(registry: ToolRegistry) -> None:
 
     registry.register(ToolSpec(
         name="open_instrument_editor",
-        description=("打开 vst3: 音源轨的插件编辑器窗口（催捐/授权/界面唤醒类插件的「过桥」入口）——"
-                     "用户在窗口内完成交互后关闭窗口，重新渲染即可恢复出声；worker 级单窗口"),
+        description=("打开 vst3: 音源轨的插件编辑器窗口；默认等待关窗并把 .state 自动保存为 "
+                     "instrument.preset（催捐/授权/界面唤醒类插件的过桥入口；worker 级单窗口）"),
         parameters={"type": "object", "properties": {
             "score_path": {"type": "string"},
             "track": {"description": "轨索引或轨名（缺省 0）"},
+            "wait_close": {
+                "type": "boolean",
+                "default": True,
+                "description": "是否等待窗口关闭并自动保存 .state（默认 true）",
+            },
+            "wait_timeout": {
+                "type": "number",
+                "description": "同步等待预算（秒；缺省读 TSOV_MCP_EDITOR_WAIT 或 150）",
+            },
         }, "required": ["score_path"]},
         handler=tool_open_instrument_editor))

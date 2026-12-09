@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import anyio
@@ -158,6 +161,37 @@ def _read_args_for_store(store, spec, args: dict) -> dict:
     return out
 
 
+def _project_name_for_args(store, args: dict) -> str:
+    """从工程名或 score_path 反推待 flush 的工程名（无上下文 → 空串）。"""
+    nm = str((args or {}).get("project") or (args or {}).get("_live_project") or "").strip()
+    if nm:
+        return nm
+    raw = (args or {}).get("score_path")
+    if not raw:
+        return ""
+    try:
+        score_path = Path(str(raw)).resolve()
+        rel = score_path.parent.relative_to(store.output_dir.resolve())
+    except (OSError, ValueError):
+        return ""
+    return rel.parts[0] if len(rel.parts) == 1 else ""
+
+
+def _live_project_for_args(store, args: dict) -> str:
+    """只给与 score_path 唯一对应的当前 workspace 工程注入 live 上下文。"""
+    name = _project_name_for_args(store, args)
+    if not name:
+        return ""
+    try:
+        root = store.project_root(name).resolve()
+        raw_score = (args or {}).get("score_path")
+        if raw_score and Path(str(raw_score)).resolve().parent != root:
+            return ""
+    except (McpError, OSError, RuntimeError, ValueError):
+        return ""
+    return name
+
+
 def build_server(store: ProjectStore) -> Server:
     """组装 MCP server（按 store 的开关决定注册面）。"""
     from ..agent.tools import build_default_registry
@@ -199,6 +233,8 @@ def build_server(store: ProjectStore) -> Server:
         if name == "list_projects":
             return _dump(store.list_projects())
         nm = str((args or {}).get("project") or (args or {}).get("name") or "").strip()
+        if nm and name != "create_project":
+            store.flush_pending_editors(nm)
 
         if name in ("open_project", "project_status"):
             store.get_project(nm)  # 打开即校验
@@ -240,6 +276,112 @@ def build_server(store: ProjectStore) -> Server:
 
     # ---- 写工具（工程名语义 → 命令层落定） ----
 
+    def _pending_editor_info(score, args: dict) -> tuple[int, str] | None:
+        raw = args.get("track", 0)
+        if isinstance(raw, int) or str(raw).strip().lstrip("+-").isdigit():
+            track = int(raw)
+            if not (0 <= track < len(score.tracks)):
+                return None
+        else:
+            name = str(raw).strip()
+            track = next((i for i, item in enumerate(score.tracks) if item.name == name), -1)
+            if track < 0:
+                return None
+        program = str(getattr(score.tracks[track].instrument, "program", "") or "")
+        if not program.startswith("vst3:"):
+            return None
+        plugin_path = str(Path(program[len("vst3:"):]).resolve())
+        return track, plugin_path
+
+    def _call_live_editor(proj_name: str, args: dict, note: str | None) -> str | None:
+        """Synchronous live editor path: Web owns the EditBatch and the real score."""
+        wait_close = bool(args.get("wait_close", True))
+        if not wait_close:
+            return None
+        proj = store.get_project(proj_name)
+        pending_info = _pending_editor_info(proj.score, args)
+        if pending_info is None:
+            return None
+        track_index = pending_info[0]
+        try:
+            timeout = float(
+                args.get("wait_timeout")
+                or os.environ.get("TSOV_MCP_EDITOR_WAIT", "150")
+                or 150
+            )
+        except (TypeError, ValueError):
+            timeout = 150.0
+        from ..agent.tools_compose import _proxy_live_open_editor
+
+        try:
+            result, _reason = _proxy_live_open_editor(
+                proj_name,
+                track_index,
+                wait_close=True,
+                timeout=timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 - never fall back after an ambiguous POST
+            raise McpError(
+                f"open_instrument_editor live 代理失败（未启动 worker，避免双开）："
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        if result is None:
+            return None
+
+        closed = bool(result.get("closed"))
+        persisted = bool(result.get("persisted"))
+        state_path = str(result.get("state_path") or "").strip() or None
+        preset = None
+        if persisted:
+            refreshed = store.refresh_project(proj_name)
+            if 0 <= track_index < len(refreshed.score.tracks):
+                preset = getattr(
+                    refreshed.score.tracks[track_index].instrument,
+                    "preset",
+                    None,
+                )
+        if persisted:
+            message = (
+                f"[live-proxy] track[{track_index}] 插件窗口已关闭；"
+                f"Web 已通过 EditBatch 写回 state ← {state_path or '（已确认）'}"
+            )
+        elif closed:
+            message = (
+                f"[live-proxy] track[{track_index}] 插件窗口已关闭，"
+                "但 Web 未确认 state 持久化"
+            )
+        else:
+            message = (
+                f"[live-proxy] track[{track_index}] 插件窗口仍打开；"
+                "同步等待已超时，未启动第二个 worker 窗口"
+            )
+        payload = {
+            "project": proj_name,
+            "tool": "open_instrument_editor",
+            "ok": bool(closed and persisted),
+            "applied": 1 if persisted else 0,
+            "errors": (
+                None
+                if persisted
+                else ["Web live 未确认编辑器 state 持久化"]
+            ),
+            "commit": None,
+            "seq": None,
+            "diff": None,
+            "action": "editor",
+            "pending": not closed,
+            "closed": closed,
+            "persisted": persisted,
+            "state_updated": persisted,
+            "live_proxy": True,
+            "live_proxy_persisted": persisted,
+            "state_path": state_path,
+            "preset": preset,
+            "message": message,
+        }
+        text = _dump(payload)
+        return text + ("\n\n" + note if note else "")
+
     def _call_write(name: str, args: dict) -> str:
         spec = registry.get(name)
         args = dict(args)
@@ -250,7 +392,12 @@ def build_server(store: ProjectStore) -> Server:
             proj_name = str(args.pop("name", "") or "").strip()
         if not proj_name:
             raise McpError(f"{name} 需要 project（工程名）")
+        store.flush_pending_editors(proj_name)
         note = store.web_guard_note()
+        if name == "open_instrument_editor":
+            live_text = _call_live_editor(proj_name, args, note)
+            if live_text is not None:
+                return live_text
         with store.write_lock(proj_name):
             proj = store.get_project(proj_name)   # 锁内复核（外部改动 → 重载）
             with tempfile.TemporaryDirectory(prefix="tsov-mcp-") as td:
@@ -263,6 +410,7 @@ def build_server(store: ProjectStore) -> Server:
                     **args,
                     "score_path": str(work_in),
                     "output": str(work_out),
+                    "_project_root": str(proj.root),
                     "_live_project": proj_name,
                     "_repo_root": str(store.repo_root),
                 }
@@ -270,9 +418,20 @@ def build_server(store: ProjectStore) -> Server:
                     hargs.pop("path", None)
                 handler_msg = spec.handler(hargs)
                 fx_action = str(args.get("action") or "").strip().lower() if name == "fx" else ""
-                if name == "open_instrument_editor" or (
-                    name == "fx" and fx_action in ("save_card", "open_editor")
-                ):
+                if name == "open_instrument_editor" and not work_out.is_file():
+                    pending_info = _pending_editor_info(proj.score, args)
+                    if pending_info is not None:
+                        store.register_pending_editor(proj_name, pending_info[0], pending_info[1])
+                    text = _dump({
+                        "project": proj_name,
+                        "tool": name,
+                        "ok": True,
+                        "action": str(args.get("action") or "editor"),
+                        "pending": True,
+                        "message": handler_msg or "插件编辑器已打开；关闭后将在下次访问工程时同步状态",
+                    })
+                    return text + ("\n\n" + note if note else "")
+                if name == "fx" and fx_action in ("save_card", "open_editor"):
                     # 动作型工具（写外部用户目录或开弹窗，不产谱、不判「新旧谱一致」失败）
                     text = _dump({
                         "project": proj_name,
@@ -301,6 +460,17 @@ def build_server(store: ProjectStore) -> Server:
             "seq": res.get("seq"),
             "diff": res.get("diff"),
         }
+        if name == "open_instrument_editor":
+            pending_info = _pending_editor_info(new_score, args)
+            if pending_info is not None:
+                track_idx = pending_info[0]
+                payload["preset"] = getattr(
+                    new_score.tracks[track_idx].instrument,
+                    "preset",
+                    None,
+                )
+            else:
+                payload["preset"] = None
         if isinstance(handler_msg, str) and handler_msg.strip():
             payload["message"] = handler_msg
         text = _dump(payload)
@@ -311,6 +481,16 @@ def build_server(store: ProjectStore) -> Server:
     # ---- 重操作工具（文件路径语义 + 仓库护栏） ----
 
     def _call_heavy(name: str, args: dict) -> str:
+        proj_name = _project_name_for_args(store, args)
+        if proj_name:
+            store.flush_pending_editors(proj_name)
+        if name in ("analyze_levels", "export_audio"):
+            live_project = _live_project_for_args(store, args)
+            if live_project:
+                args = dict(args)
+                args["_live_project"] = live_project
+                args["_output_root"] = str(store.output_dir)
+                args["_repo_root"] = str(store.repo_root)
         repo = store.repo_root
         for key in ("score_path", "output", "audio", "path", "out", "out_wav", "wav"):
             v = (args or {}).get(key)
@@ -343,18 +523,39 @@ def build_server(store: ProjectStore) -> Server:
             if name in HEAVY_REGISTRY_TOOLS and name in enabled:
                 return _call_heavy(name, args)
             if name in READ_REGISTRY_TOOLS:
-                out = registry.get(name).handler(
-                    _read_args_for_store(store, registry.get(name), args)
-                )
+                spec = registry.get(name)
+                read_args = _read_args_for_store(store, spec, args)
+                proj_name = _project_name_for_args(store, read_args)
+                if proj_name:
+                    store.flush_pending_editors(proj_name)
+                out = spec.handler(read_args)
                 return out if isinstance(out, str) else _dump(out)
             raise McpError(f"工具不可用：{name}（未注册——写/重操作需 --allow-write；见契约 §2）")
 
+        heavy = name in HEAVY_REGISTRY_TOOLS and name in enabled
+        cancel_ev = threading.Event() if heavy else None
+        if heavy:
+            try:
+                budget = float(os.environ.get("TSOV_MCP_RENDER_BUDGET", "165") or 165)
+            except (TypeError, ValueError):
+                budget = 165.0
+            deadline = time.monotonic() + budget
+            if name in ("analyze_levels", "export_audio", "render_wav"):
+                args["_cancel_event"] = cancel_ev
+                args["_deadline"] = deadline
+
         try:
             # 释放 anyio 事件循环：重操作（render_wav / analyze_levels）不再卡死其他会话的只读/写调用
-            text = await anyio.to_thread.run_sync(_dispatch)
-        except McpError as e:
-            return types.CallToolResult(content=[types.TextContent(type="text", text=str(e))], is_error=True)
-        except Exception as e:  # noqa: BLE001 工具异常 → isError（保类型与信息）
+            text = await anyio.to_thread.run_sync(_dispatch, abandon_on_cancel=True)
+        except BaseException as e:
+            if cancel_ev is not None:
+                cancel_ev.set()
+            if isinstance(e, anyio.get_cancelled_exc_class()):
+                raise
+            if isinstance(e, McpError):
+                return types.CallToolResult(content=[types.TextContent(type="text", text=str(e))], is_error=True)
+            if not isinstance(e, Exception):
+                raise
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=f"{type(e).__name__}: {e}")], is_error=True
             )

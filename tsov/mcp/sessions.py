@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from ..host import Project
+from ..host import EditBatch, Project
 
 
 def _automation_counts(automation: dict | None) -> dict[str, int]:
@@ -34,6 +34,29 @@ def _effects_data(effects) -> list[dict]:
     ]
 
 
+def _norm_path(value) -> str:
+    try:
+        return os.path.normcase(str(Path(str(value)).resolve()))
+    except (OSError, ValueError):
+        return str(value)
+
+
+def _started_vst_worker():
+    """只观察已有 worker；真实 get_worker 不应因 flush 惰性启动子进程。"""
+    from ..host import vst_worker
+
+    getter = getattr(vst_worker, "get_worker", None)
+    current = getattr(vst_worker, "_GLOBAL", None)
+    if not callable(getter):
+        return current
+    if current is None and getattr(getter, "__module__", "") == vst_worker.__name__:
+        return None
+    try:
+        return getter()
+    except Exception:  # noqa: BLE001 - 待同步状态可留到下轮
+        return current
+
+
 class McpError(Exception):
     """MCP 工具层可读错误（→ isError 文本；不吞信息）。"""
 
@@ -50,6 +73,8 @@ class ProjectStore:
         self._sig: dict[str, tuple[int, int]] = {}   # 工程名 → score.json (mtime_ns, size)
         self._lock = threading.Lock()
         self._proj_locks: dict[str, threading.Lock] = {}
+        self._pending_editors: dict[str, list[dict]] = {}
+        self._pending_lock = threading.Lock()
 
     def _inproc_lock(self, name: str) -> threading.Lock:
         """同进程多线程对同一工程串行化（防止同 PID 线程互相把 .tsov-lock 当陈旧锁删掉）。"""
@@ -119,6 +144,15 @@ class ProjectStore:
                 self._projects[nm] = proj
                 self._sig[nm] = sig
             return proj
+
+    def refresh_project(self, name: str) -> Project:
+        """强制丢弃内存工程并重载；用于 Web live 已提交真实 score.json 后同步。"""
+        nm = str(name or "").strip()
+        self.project_root(nm)
+        with self._lock:
+            self._projects.pop(nm, None)
+            self._sig.pop(nm, None)
+        return self.get_project(nm)
 
     def project_status(self, name: str) -> dict:
         """结构化摘要：速度/调号/轨道清单/音符总数/文件夹（agent 友好）。"""
@@ -190,6 +224,106 @@ class ProjectStore:
             ),
             "root": str(proj.root),
         }
+
+    # ---- 编辑器关窗 state 的延迟落盘 ----
+
+    def register_pending_editor(self, name: str, track: int, plugin_path: str) -> None:
+        """记录未在 MCP 调用内完成关窗的编辑器，供下一次工程访问 flush。"""
+        nm = str(name or "").strip()
+        plugin = str(Path(str(plugin_path)).resolve())
+        entry = {"track": int(track), "plugin_path": plugin, "state_path": None}
+        with self._pending_lock:
+            pending = self._pending_editors.setdefault(nm, [])
+            for old in pending:
+                same_track = int(old.get("track", -1)) == entry["track"]
+                same_plugin = _norm_path(old.get("plugin_path")) == _norm_path(plugin)
+                if same_track and same_plugin:
+                    return
+            pending.append(entry)
+
+    def flush_pending_editors(self, name: str) -> list[dict]:
+        """若已有关窗 state，则经命令层写回 ``instrument.preset``。"""
+        nm = str(name or "").strip()
+        if not nm:
+            return []
+        with self._pending_lock:
+            pending = [dict(item) for item in self._pending_editors.get(nm, [])]
+        if not pending:
+            return []
+        worker = _started_vst_worker()
+        if worker is None:
+            return []
+        editor_open = getattr(worker, "editor_open_path", None)
+        saved_fn = getattr(worker, "saved_editor_state", None)
+        state_map = getattr(worker, "_editor_state_paths", {}) or {}
+        flushed: list[dict] = []
+
+        for item in pending:
+            plugin_path = str(item.get("plugin_path") or "")
+            try:
+                track = int(item.get("track"))
+            except (TypeError, ValueError):
+                continue
+            if editor_open is not None and _norm_path(editor_open) == _norm_path(plugin_path):
+                continue
+            state_path = item.get("state_path")
+            if not state_path and callable(saved_fn):
+                try:
+                    state_path = saved_fn(plugin_path)
+                except Exception:  # noqa: BLE001 - 旧 worker/测试桩可退回映射表
+                    state_path = None
+            if not state_path:
+                state_path = state_map.get(plugin_path)
+                if not state_path:
+                    for apath, candidate in state_map.items():
+                        if _norm_path(apath) == _norm_path(plugin_path):
+                            state_path = candidate
+                            break
+            if not state_path:
+                continue
+            state_file = Path(str(state_path)).resolve()
+            if not state_file.is_file() or state_file.stat().st_size <= 0:
+                continue
+
+            with self.write_lock(nm):
+                proj = self.get_project(nm)
+                try:
+                    stored_path = state_file.relative_to(proj.root.resolve()).as_posix()
+                except ValueError:
+                    stored_path = str(state_file)
+                result = proj.apply_batch(
+                    EditBatch(label="save_instrument_state").add(
+                        "save_instrument_state",
+                        track=track,
+                        value={"kind": "state", "state_path": stored_path},
+                    ),
+                    commit_message=f"MCP：save_instrument_state（{nm}）",
+                    source="agent",
+                )
+            if not result.get("ok") and int(result.get("applied") or 0) == 0:
+                continue
+
+            with self._pending_lock:
+                remaining = [
+                    old
+                    for old in self._pending_editors.get(nm, [])
+                    if not (
+                        int(old.get("track", -1)) == track
+                        and _norm_path(old.get("plugin_path")) == _norm_path(plugin_path)
+                    )
+                ]
+                if remaining:
+                    self._pending_editors[nm] = remaining
+                else:
+                    self._pending_editors.pop(nm, None)
+            clear_fn = getattr(worker, "clear_saved_editor_state", None)
+            if callable(clear_fn):
+                try:
+                    clear_fn(plugin_path)
+                except Exception:  # noqa: BLE001
+                    pass
+            flushed.append({"track": track, "plugin_path": plugin_path, "state_path": stored_path, **result})
+        return flushed
 
     # ---- 建工程（F2；与 Web 壳导入口径同源：source 须在仓库内、Score 校验） ----
 
@@ -350,8 +484,9 @@ class ProjectStore:
             return None
         if not _web_alive():
             return None
-        msg = ("⚠ Web 壳（127.0.0.1:8790）正在运行：若同时有人在网页端编辑同一工程，"
-               "两边可能相互覆盖——建议分开操作（本提示不影响本次执行）。")
+        msg = ("⚠ Web 壳（127.0.0.1:8790）正在运行：实时导出、电平分析与同步编辑器会优先复用 "
+               "live sidecar；其余 MCP 写仍由命令层与写锁串行。若网页端同时编辑同一工程，"
+               "建议分开操作（本提示不影响本次执行）。")
         if self.web_guard == "strict":
             raise McpError(f"Web 壳在运行（--web-guard strict 拒绝写操作）：{msg}")
         return msg
