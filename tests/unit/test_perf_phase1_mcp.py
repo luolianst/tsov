@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import threading
 import time
-import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -20,43 +20,18 @@ from tsov.host import vst_worker
 from tsov.host.live_editor import register_live_editor_provider
 from tsov.mcp.sessions import ProjectStore
 
+from unit._cleanup import rmtree_force
 from unit.test_mcp import _client, _mk_project, _run, _ws
-
-
-class _WorkspaceTempDirectory:
-    """测试沙箱的 tmp_path/mkdtemp ACL 不可写；MCP 临时谱改放仓库 work/。"""
-
-    def __init__(self, prefix: str = "", suffix: str = "", dir=None):  # noqa: ARG002
-        self.prefix = prefix
-
-    def __enter__(self):
-        path = Path("work") / f"{self.prefix}{uuid.uuid4().hex[:12]}"
-        path.mkdir(parents=True, exist_ok=False)
-        self.path = path
-        return str(path)
-
-    def __exit__(self, exc_type, exc, tb):
-        from unit._cleanup import rmtree_force
-
-        rmtree_force(self.path)
-        return False
-
-
-@pytest.fixture(autouse=True)
-def _workspace_tempdir(monkeypatch):
-    monkeypatch.setattr("tsov.mcp.server.tempfile.TemporaryDirectory", _WorkspaceTempDirectory)
 
 
 @contextmanager
 def _scratch():
-    path = Path("work") / f"slice1b-{uuid.uuid4().hex[:12]}"
-    path.mkdir(parents=True, exist_ok=False)
-    try:
-        yield path
-    finally:
-        from unit._cleanup import rmtree_force
-
-        rmtree_force(path)
+    with tempfile.TemporaryDirectory(prefix="tsov-p1-") as raw:
+        path = Path(raw)
+        try:
+            yield path
+        finally:
+            rmtree_force(path)
 
 
 def _write_score(path: Path, score: Score) -> Path:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import tempfile
 import uuid
 import wave
 from contextlib import asynccontextmanager
@@ -22,26 +21,6 @@ from tsov.host.project import Project
 from tsov.mcp.sessions import McpError, ProjectStore
 
 from unit._cleanup import rmtree_force
-
-
-class _WorkspaceTempDirectory:
-    def __init__(self, prefix: str = "", suffix: str = "", dir=None):
-        base = Path(dir) if dir is not None else Path("work")
-        base.mkdir(parents=True, exist_ok=True)
-        self.path = base / f"{prefix}{uuid.uuid4().hex[:12]}{suffix}"
-        self.path.mkdir(parents=True, exist_ok=False)
-
-    def __enter__(self):
-        return str(self.path)
-
-    def __exit__(self, exc_type, exc, tb):
-        rmtree_force(self.path)
-        return False
-
-
-@pytest.fixture(autouse=True)
-def _workspace_tempdir(monkeypatch):
-    monkeypatch.setattr(tempfile, "TemporaryDirectory", _WorkspaceTempDirectory)
 
 
 def _workspace() -> Path:
