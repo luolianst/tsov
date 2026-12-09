@@ -1634,6 +1634,15 @@ int runSelfTest(bool nullDevice)
     }
     line("buses_sends_auto_perf=ok");
 
+    juce::String parallelBounceError;
+    if (! tsov::MixEngine::runParallelRenderAndOfflineBounceSelfTest(
+            parallelBounceError))
+    {
+        line("parallel_render_offline_bounce=failed: " + parallelBounceError);
+        return 1;
+    }
+    line("parallel_render_offline_bounce=ok");
+
     line("selftest=ok");
     return 0;
 }
@@ -2829,6 +2838,36 @@ private:
     juce::String lastSavedStatePath;
     bool lastSavedOk = false;
 };
+
+void syncTrackEditorOpenState(tsov::MixEngine& engine, const juce::var& status)
+{
+    const auto trackCount = engine.trackCount();
+    std::vector<uint8_t> openTracks((size_t) juce::jmax(0, trackCount), 0);
+    auto* statusObject = status.getDynamicObject();
+    const auto windowsValue = statusObject != nullptr
+        ? statusObject->getProperty("windows")
+        : juce::var();
+    auto* windows = windowsValue.getArray();
+    if (windows != nullptr)
+    {
+        for (const auto& window : *windows)
+        {
+            const auto target =
+                window.getProperty("target", {}).toString().toLowerCase();
+            if (target != "track" && target != "instrument")
+                continue;
+            const auto trackIndex = (int) window.getProperty("track", -1);
+            if (trackIndex >= 0
+                && trackIndex < (int) openTracks.size())
+                openTracks[(size_t) trackIndex] = 1;
+        }
+    }
+
+    for (int i = 0; i < trackCount; ++i)
+        engine.setTrackEditorOpen(
+            i,
+            i < (int) openTracks.size() && openTracks[(size_t) i] != 0);
+}
 
 struct MessageThreadCall
 {
@@ -4495,12 +4534,21 @@ int runIpcServer(const juce::String& manifestPath,
                         result->setProperty("revision", revision.load());
                         result->setProperty("graph_rev",
                                             (juce::int64) engine.graphRevision());
+                        result->setProperty("renderLoad",
+                                            (float) engine.renderLoad());
+                        result->setProperty("peakRenderLoad",
+                                            (float) engine.peakRenderLoad());
+                        const auto budgetUs = engine.budgetUs();
+                        result->setProperty("budgetUs", budgetUs);
 
                         const auto snapshot = engine.currentSnapshot();
                         juce::Array<juce::var> tracks;
+                        juce::Array<juce::var> overloadedTracks;
                         for (int i = 0; i < engine.trackCount(); ++i)
                         {
                             const auto info = engine.trackInfo(i);
+                            const auto lastRenderUs =
+                                engine.trackLastRenderUs(i);
                             auto* track = new juce::DynamicObject();
                             if (snapshot != nullptr
                                 && i >= 0
@@ -4533,11 +4581,245 @@ int runIpcServer(const juce::String& manifestPath,
                             track->setProperty("gain", info.gain);
                             track->setProperty("pan", info.pan);
                             track->setProperty("mute", info.mute);
+                            track->setProperty("lastRenderUs", lastRenderUs);
                             tracks.add(juce::var(track));
+                            if (budgetUs > 0.0
+                                && ! info.mute
+                                && lastRenderUs > budgetUs * 0.55)
+                                overloadedTracks.add(i);
                         }
                         result->setProperty("tracks", tracks);
-                        result->setProperty("editor", editorManager.statusObject());
+                        result->setProperty("overloadedTracks", overloadedTracks);
+                        const auto editorStatus = editorManager.statusObject();
+                        syncTrackEditorOpenState(engine, editorStatus);
+                        result->setProperty("editor", editorStatus);
                         response = makeResponse(id, juce::var(result));
+                    }
+                    else if (method == "offline_bounce")
+                    {
+                        const auto outWav =
+                            params.getProperty("out_wav", {}).toString();
+                        const auto stemsDir =
+                            params.getProperty("stems_dir", {}).toString();
+                        const auto durationValue =
+                            params.getProperty("duration", {});
+                        const auto duration = (double) durationValue;
+                        const auto start =
+                            (double) params.getProperty("start", 0.0);
+                        const auto bitDepth =
+                            (int) params.getProperty("bit_depth", 16);
+
+                        juce::String parseError;
+                        if (durationValue.isVoid()
+                            || ! std::isfinite(duration)
+                            || duration <= 0.0)
+                        {
+                            parseError = "duration must be greater than zero";
+                        }
+                        else if (! std::isfinite(start) || start < 0.0)
+                        {
+                            parseError = "start must be finite and non-negative";
+                        }
+                        else if (bitDepth != 16
+                                 && bitDepth != 24
+                                 && bitDepth != 32)
+                        {
+                            parseError = "bit_depth must be 16, 24, or 32";
+                        }
+
+                        std::vector<int> trackFilter;
+                        const auto tracksValue =
+                            params.getProperty("tracks", {});
+                        if (parseError.isEmpty() && ! tracksValue.isVoid())
+                        {
+                            auto* tracksArray = tracksValue.getArray();
+                            if (tracksArray == nullptr)
+                            {
+                                parseError = "tracks must be an array of integers";
+                            }
+                            else
+                            {
+                                for (const auto& item : *tracksArray)
+                                {
+                                    const auto numeric = (double) item;
+                                    if (! std::isfinite(numeric)
+                                        || numeric != std::floor(numeric))
+                                    {
+                                        parseError =
+                                            "tracks must be an array of integers";
+                                        break;
+                                    }
+                                    if (numeric < 0.0
+                                        || numeric >= (double) engine.trackCount())
+                                    {
+                                        parseError =
+                                            "track index out of range: "
+                                            + juce::String(numeric);
+                                        break;
+                                    }
+                                    const auto trackIndex = (int) numeric;
+                                    trackFilter.push_back(trackIndex);
+                                }
+                            }
+                        }
+
+                        if (parseError.isNotEmpty())
+                        {
+                            response = makeError(id, -32602, parseError);
+                        }
+                        else
+                        {
+                            struct OfflineBounceRpcState
+                            {
+                                bool wasDeviceRunning = false;
+                                bool deviceRestored = true;
+                                bool success = false;
+                                juce::String bounceError;
+                                juce::String deviceError;
+                                tsov::MixEngine::OfflineBounceResult bounce;
+                            };
+                            auto state = std::make_shared<OfflineBounceRpcState>();
+                            juce::String releaseError;
+                            const auto released = runOnMessageThread(
+                                [state, &engine]
+                                {
+                                    state->wasDeviceRunning =
+                                        engine.deviceRunning();
+                                    if (state->wasDeviceRunning)
+                                        engine.releaseDevice();
+                                },
+                                releaseError);
+                            if (! released)
+                            {
+                                response = makeError(
+                                    id,
+                                    -32603,
+                                    "message thread release: " + releaseError);
+                            }
+                            else
+                            {
+                                auto restorePending = state->wasDeviceRunning;
+                                auto restoreDevice = [state,
+                                                      &engine,
+                                                      &restorePending]()
+                                {
+                                    if (! restorePending)
+                                        return;
+                                    restorePending = false;
+                                    juce::String restoreThreadError;
+                                    const auto ran = runOnMessageThread(
+                                        [state, &engine]
+                                        {
+                                            state->deviceRestored =
+                                                engine.openDevice(
+                                                    state->deviceError);
+                                        },
+                                        restoreThreadError);
+                                    if (! ran)
+                                    {
+                                        state->deviceRestored = false;
+                                        state->deviceError = restoreThreadError;
+                                    }
+                                    if (! state->deviceRestored)
+                                        std::cerr
+                                            << "offline_bounce device restore failed: "
+                                            << state->deviceError
+                                            << std::endl;
+                                };
+                                auto restoreGuard =
+                                    std::unique_ptr<void,
+                                                    std::function<void(void*)>>(
+                                        (void*) 1,
+                                        [&restoreDevice](void*)
+                                        {
+                                            restoreDevice();
+                                        });
+                                juce::ignoreUnused(restoreGuard);
+
+                                tsov::MixEngine::OfflineBounceRequest request;
+                                request.outWavPath = outWav;
+                                request.stemsDirPath = stemsDir;
+                                request.startSec = start;
+                                request.durationSec = duration;
+                                request.bitDepth = bitDepth;
+                                request.tracksFilter = trackFilter;
+                                try
+                                {
+                                    state->success = engine.offlineBounce(
+                                        request,
+                                        state->bounce,
+                                        state->bounceError);
+                                }
+                                catch (const std::exception& exception)
+                                {
+                                    state->bounceError = exception.what();
+                                }
+                                catch (...)
+                                {
+                                    state->bounceError =
+                                        "unknown offline bounce exception";
+                                }
+                                restoreDevice();
+
+                                if (! state->success)
+                                {
+                                    response = makeError(
+                                        id,
+                                        -32603,
+                                        state->bounceError.isNotEmpty()
+                                            ? state->bounceError
+                                            : "offline bounce failed");
+                                }
+                                else
+                                {
+                                    auto* result = new juce::DynamicObject();
+                                    result->setProperty("ok", true);
+                                    result->setProperty(
+                                        "out_wav",
+                                        state->bounce.outWavPath);
+                                    result->setProperty(
+                                        "stems_dir",
+                                        state->bounce.stemsDirPath);
+                                    juce::Array<juce::var> stems;
+                                    for (const auto& stem : state->bounce.stems)
+                                    {
+                                        auto* stemObject =
+                                            new juce::DynamicObject();
+                                        stemObject->setProperty("track", stem.track);
+                                        stemObject->setProperty("name", stem.name);
+                                        stemObject->setProperty(
+                                            "wav",
+                                            stem.wavPath);
+                                        stemObject->setProperty(
+                                            "peak_dbfs",
+                                            stem.peakDbfs);
+                                        stemObject->setProperty(
+                                            "rms_dbfs",
+                                            stem.rmsDbfs);
+                                        stems.add(juce::var(stemObject));
+                                    }
+                                    result->setProperty("stems", stems);
+                                    result->setProperty(
+                                        "duration",
+                                        state->bounce.durationSec);
+                                    result->setProperty(
+                                        "sample_rate",
+                                        state->bounce.sampleRate);
+                                    result->setProperty(
+                                        "elapsed_ms",
+                                        state->bounce.elapsedMs);
+                                    result->setProperty(
+                                        "master_peak_dbfs",
+                                        state->bounce.masterPeakDbfs);
+                                    result->setProperty(
+                                        "master_rms_dbfs",
+                                        state->bounce.masterRmsDbfs);
+                                    response = makeResponse(
+                                        id,
+                                        juce::var(result));
+                                }
+                            }
+                        }
                     }
                     else if (method == "load_graph")
                     {
@@ -4889,7 +5171,9 @@ int runIpcServer(const juce::String& manifestPath,
                     }
                     else if (method == "open_editor")
                     {
-                        const auto target = params.getProperty("target", {}).toString().toLowerCase();
+                        auto target = params.getProperty("target", {}).toString().toLowerCase();
+                        if (target == "instrument")
+                            target = "track";
                         const auto fxIndex = (int) params.getProperty("fx_index", 0);
                         const auto statePath = params.getProperty("state_path", {}).toString();
                         juce::String targetError;
@@ -4931,6 +5215,8 @@ int runIpcServer(const juce::String& manifestPath,
                             }
                             else
                             {
+                                syncTrackEditorOpenState(
+                                    engine, editorManager.statusObject());
                                 auto* result = new juce::DynamicObject();
                                 result->setProperty("ok", true);
                                 result->setProperty("already_open", state->opened.alreadyOpen);
@@ -4948,7 +5234,9 @@ int runIpcServer(const juce::String& manifestPath,
                     }
                     else if (method == "close_editor")
                     {
-                        const auto target = params.getProperty("target", {}).toString().toLowerCase();
+                        auto target = params.getProperty("target", {}).toString().toLowerCase();
+                        if (target == "instrument")
+                            target = "track";
                         juce::String targetError;
                         const auto trackIndex = target == "bus_effect"
                             ? resolveEffectTargetIndex(params, target, targetError)
@@ -4988,6 +5276,8 @@ int runIpcServer(const juce::String& manifestPath,
                             }
                             else
                             {
+                                syncTrackEditorOpenState(
+                                    engine, editorManager.statusObject());
                                 auto* result = new juce::DynamicObject();
                                 result->setProperty("ok", true);
                                 result->setProperty("closed", state->closed);
@@ -5005,6 +5295,8 @@ int runIpcServer(const juce::String& manifestPath,
                         {
                             *editorStatus = editorManager.statusObject();
                         }, uiError);
+                        if (ran)
+                            syncTrackEditorOpenState(engine, *editorStatus);
                         response = ran
                             ? makeResponse(id, *editorStatus)
                             : makeError(id, -32603, "message thread: " + uiError);

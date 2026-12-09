@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <thread>
@@ -161,12 +162,139 @@ MixEngine::PluginPinGuard::~PluginPinGuard()
 MixEngine::MixEngine()
 {
     activeSnapshot = std::make_shared<const GraphSnapshot>();
+    startRenderWorkerPool();
 }
 
 MixEngine::~MixEngine()
 {
     close();
     drainRetireQueue();
+}
+
+void MixEngine::startRenderWorkerPool()
+{
+    if (renderWorkersStarted.exchange(true, std::memory_order_acq_rel))
+        return;
+
+    stopRenderWorkers.store(false, std::memory_order_release);
+    const auto hardwareThreads = (int) std::thread::hardware_concurrency();
+    const auto workerCount = juce::jlimit(0, 4, hardwareThreads - 1);
+    renderWorkers.reserve((size_t) workerCount);
+    try
+    {
+        for (int i = 0; i < workerCount; ++i)
+            renderWorkers.emplace_back([this]
+            {
+                renderWorkerLoop();
+            });
+    }
+    catch (...)
+    {
+        stopRenderWorkers.store(true, std::memory_order_release);
+        renderWorkerCv.notify_all();
+        for (auto& worker : renderWorkers)
+            if (worker.joinable())
+                worker.join();
+        renderWorkers.clear();
+        stopRenderWorkers.store(false, std::memory_order_release);
+        renderWorkersStarted.store(false, std::memory_order_release);
+        throw;
+    }
+}
+
+void MixEngine::stopRenderWorkerPool()
+{
+    if (! renderWorkersStarted.exchange(false, std::memory_order_acq_rel))
+        return;
+
+    stopRenderWorkers.store(true, std::memory_order_release);
+    renderWorkerCv.notify_all();
+    for (auto& worker : renderWorkers)
+        if (worker.joinable())
+            worker.join();
+    renderWorkers.clear();
+    stopRenderWorkers.store(false, std::memory_order_release);
+}
+
+void MixEngine::renderWorkerLoop()
+{
+    auto observedGeneration =
+        jobGeneration.load(std::memory_order_acquire);
+    for (;;)
+    {
+        {
+            std::unique_lock<std::mutex> lock(renderWorkerMutex);
+            renderWorkerCv.wait(lock, [this, observedGeneration]
+            {
+                return stopRenderWorkers.load(std::memory_order_acquire)
+                    || jobGeneration.load(std::memory_order_acquire) != observedGeneration;
+            });
+            if (stopRenderWorkers.load(std::memory_order_acquire))
+                return;
+            observedGeneration = jobGeneration.load(std::memory_order_acquire);
+        }
+
+        juce::ScopedNoDenormals noDenormals;
+        consumeRenderJob(observedGeneration);
+    }
+}
+
+void MixEngine::consumeRenderJob(uint64_t generation)
+{
+    for (;;)
+    {
+        auto cursor = jobNextTrackIndex.load(std::memory_order_acquire);
+        auto claimed = false;
+        int trackIndex = -1;
+        while ((uint32_t) (cursor >> 32) == (uint32_t) generation)
+        {
+            const auto totalTracks = (int) ((cursor >> 16) & 0xffffu);
+            trackIndex = (int) (cursor & 0xffffu);
+            if (trackIndex >= totalTracks)
+                break;
+
+            const auto nextCursor = ((uint64_t) (uint32_t) generation << 32)
+                                  | ((uint64_t) (uint16_t) totalTracks << 16)
+                                  | (uint16_t) (trackIndex + 1);
+            if (jobNextTrackIndex.compare_exchange_weak(
+                    cursor,
+                    nextCursor,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire))
+            {
+                claimed = true;
+                break;
+            }
+        }
+        if (! claimed)
+            break;
+
+        auto* track = activeJob.snapshot != nullptr
+                    && trackIndex >= 0
+                    && trackIndex < (int) activeJob.snapshot->tracks.size()
+            ? activeJob.snapshot->tracks[(size_t) trackIndex].get()
+            : nullptr;
+        if (track != nullptr)
+        {
+            try
+            {
+                processTrackStage(*track,
+                                  trackIndex,
+                                  activeJob.start,
+                                  activeJob.numSamples,
+                                  activeJob.isPlaying);
+            }
+            catch (...)
+            {
+                track->stageActive = false;
+                if (track->buffer.getNumChannels() > 0)
+                    track->buffer.clear();
+                track->peak.store(0.0f, std::memory_order_relaxed);
+            }
+        }
+
+        jobRemaining.fetch_sub(1, std::memory_order_acq_rel);
+    }
 }
 
 juce::String MixEngine::makeUid(const juce::String& prefix)
@@ -1062,6 +1190,8 @@ bool MixEngine::open(const Config& config, juce::String& error)
 
 bool MixEngine::openDevice(juce::String& error)
 {
+    startRenderWorkerPool();
+
     if (running)
         return true;
 
@@ -1281,7 +1411,9 @@ void MixEngine::releaseDevice()
 
 void MixEngine::close()
 {
+    const std::lock_guard<std::mutex> bounceGuard(bounceMutex);
     releaseDevice();
+    stopRenderWorkerPool();
     releaseTracks();
 }
 
@@ -1474,6 +1606,20 @@ float MixEngine::trackPeak(int index) const
     return track->peak.load();
 }
 
+double MixEngine::trackLastRenderUs(int index) const
+{
+    std::shared_ptr<Track> track;
+    {
+        const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+        if (index < 0 || index >= (int) controlTracks.size())
+            return 0.0;
+        track = controlTracks[(size_t) index];
+    }
+    return track != nullptr
+        ? track->lastRenderUs.load(std::memory_order_acquire)
+        : 0.0;
+}
+
 void MixEngine::setTrackGain(int index, float gain)
 {
     std::shared_ptr<Track> track;
@@ -1508,6 +1654,18 @@ void MixEngine::setTrackMute(int index, bool mute)
     }
     if (track != nullptr)
         track->mute.store(mute);
+}
+
+void MixEngine::setTrackEditorOpen(int trackIndex, bool open)
+{
+    std::shared_ptr<Track> track;
+    {
+        const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+        if (trackIndex >= 0 && trackIndex < (int) controlTracks.size())
+            track = controlTracks[(size_t) trackIndex];
+    }
+    if (track != nullptr)
+        track->editorOpen.store(open, std::memory_order_release);
 }
 
 void MixEngine::setNotes(int index,
@@ -2334,6 +2492,9 @@ std::shared_ptr<MixEngine::Track> MixEngine::cloneTrackForEffectEdit(
                            std::memory_order_release);
     replacement->mute.store(oldTrack->mute.load(std::memory_order_acquire),
                             std::memory_order_release);
+    replacement->editorOpen.store(
+        oldTrack->editorOpen.load(std::memory_order_acquire),
+        std::memory_order_release);
     replacement->testPattern.store(oldTrack->testPattern.load(std::memory_order_acquire),
                                    std::memory_order_release);
     replacement->noteOffset = oldTrack->noteOffset;
@@ -2453,6 +2614,9 @@ void MixEngine::prepareTracks(double sampleRate, int blockSize)
         track->buffer.clear();
         track->effectsScratch.clear();
         track->peak = 0.0f;
+        track->silentBlocks = 0;
+        track->lastBlockPeak = 0.0f;
+        track->stageActive = false;
         track->eventCursor = 0;
         if (track->testPattern)
             buildTestPattern(*track, sampleRate);
@@ -2679,6 +2843,423 @@ void MixEngine::runNull(int blocks)
         playhead += cfg.blockSize;
         callbacks += 1;
     }
+}
+
+bool MixEngine::offlineBounce(const OfflineBounceRequest& req,
+                              OfflineBounceResult& res,
+                              juce::String& error)
+{
+    const std::lock_guard<std::mutex> bounceGuard(bounceMutex);
+    const auto bounceStartTicks = juce::Time::getHighResolutionTicks();
+    res = {};
+    error.clear();
+
+    if (deviceRunning())
+    {
+        error = "audio device must be released before offline bounce";
+        return false;
+    }
+    if (! std::isfinite(req.durationSec) || req.durationSec <= 0.0)
+    {
+        error = "duration must be finite and greater than zero";
+        return false;
+    }
+    if (! std::isfinite(req.startSec) || req.startSec < 0.0)
+    {
+        error = "start must be finite and non-negative";
+        return false;
+    }
+    if (req.bitDepth != 16 && req.bitDepth != 24 && req.bitDepth != 32)
+    {
+        error = "bit depth must be 16, 24, or 32";
+        return false;
+    }
+
+    const juce::CriticalSection::ScopedLockType controlGuard(controlMutationLock);
+    const auto snapshot = currentSnapshot();
+    if (snapshot == nullptr)
+    {
+        error = "no active graph";
+        return false;
+    }
+
+    const auto sampleRateNow = actualSampleRate.load(std::memory_order_acquire) > 0.0
+        ? actualSampleRate.load(std::memory_order_acquire)
+        : cfg.sampleRate;
+    const auto blockSizeNow = actualBlockSize.load(std::memory_order_acquire) > 0
+        ? actualBlockSize.load(std::memory_order_acquire)
+        : cfg.blockSize;
+    if (! std::isfinite(sampleRateNow) || sampleRateNow <= 0.0
+        || blockSizeNow <= 0)
+    {
+        error = "offline sample rate/block size is invalid";
+        return false;
+    }
+
+    const auto totalSamplesDouble = req.durationSec * sampleRateNow;
+    if (! std::isfinite(totalSamplesDouble)
+        || totalSamplesDouble > (double) std::numeric_limits<int64_t>::max())
+    {
+        error = "duration is too large";
+        return false;
+    }
+    const auto totalSamples = (int64_t) std::llround(totalSamplesDouble);
+    if (totalSamples <= 0)
+    {
+        error = "duration produced no samples";
+        return false;
+    }
+
+    const auto startSamplesDouble = req.startSec * sampleRateNow;
+    if (! std::isfinite(startSamplesDouble)
+        || startSamplesDouble > (double) std::numeric_limits<int64_t>::max())
+    {
+        error = "start position is too large";
+        return false;
+    }
+    const auto startSample = (int64_t) std::llround(startSamplesDouble);
+    const auto trackCount = (int) snapshot->tracks.size();
+    std::vector<uint8_t> selectedTracks((size_t) trackCount, 1);
+    if (! req.tracksFilter.empty())
+    {
+        std::fill(selectedTracks.begin(), selectedTracks.end(), (uint8_t) 0);
+        for (const auto trackIndex : req.tracksFilter)
+        {
+            if (trackIndex < 0 || trackIndex >= trackCount)
+            {
+                error = "track filter index out of range: "
+                      + juce::String(trackIndex);
+                return false;
+            }
+            selectedTracks[(size_t) trackIndex] = 1;
+        }
+    }
+
+    auto outputFile = req.outWavPath.isNotEmpty()
+        ? juce::File(req.outWavPath)
+        : juce::File();
+    if (outputFile != juce::File())
+    {
+        if (! outputFile.getParentDirectory().createDirectory())
+        {
+            error = "cannot create output directory: "
+                  + outputFile.getParentDirectory().getFullPathName();
+            return false;
+        }
+    }
+
+    auto stemsDirectory = req.stemsDirPath.isNotEmpty()
+        ? juce::File(req.stemsDirPath)
+        : juce::File();
+    if (stemsDirectory != juce::File())
+    {
+        if (stemsDirectory.existsAsFile()
+            || (! stemsDirectory.isDirectory()
+                && ! stemsDirectory.createDirectory()))
+        {
+            error = "cannot create stems directory: "
+                  + stemsDirectory.getFullPathName();
+            return false;
+        }
+    }
+
+    juce::WavAudioFormat wavFormat;
+    auto createWriter = [&](const juce::File& file)
+        -> std::unique_ptr<juce::AudioFormatWriter>
+    {
+        auto fileStream = file.createOutputStream();
+        if (fileStream == nullptr || fileStream->failedToOpen())
+        {
+            error = "cannot create WAV output: " + file.getFullPathName();
+            return {};
+        }
+
+        std::unique_ptr<juce::OutputStream> stream = std::move(fileStream);
+        const auto options = juce::AudioFormatWriterOptions{}
+            .withSampleRate(sampleRateNow)
+            .withNumChannels(2)
+            .withBitsPerSample(req.bitDepth)
+            .withSampleFormat(
+                juce::AudioFormatWriterOptions::SampleFormat::integral);
+        auto writer = wavFormat.createWriterFor(stream, options);
+        if (writer == nullptr)
+            error = "WAV writer creation failed: " + file.getFullPathName();
+        return writer;
+    };
+
+    std::unique_ptr<juce::AudioFormatWriter> mixWriter;
+    if (outputFile != juce::File())
+    {
+        mixWriter = createWriter(outputFile);
+        if (mixWriter == nullptr)
+            return false;
+        res.outWavPath = outputFile.getFullPathName();
+    }
+    res.stemsDirPath = stemsDirectory != juce::File()
+        ? stemsDirectory.getFullPathName()
+        : juce::String();
+
+    struct StemState
+    {
+        int trackIndex = -1;
+        int resultIndex = -1;
+        std::unique_ptr<juce::AudioFormatWriter> writer;
+        double sumSquares = 0.0;
+        float peak = 0.0f;
+        uint64_t sampleCount = 0;
+    };
+
+    std::vector<StemState> stemStates;
+    for (int i = 0; i < trackCount; ++i)
+    {
+        if (selectedTracks[(size_t) i] == 0)
+            continue;
+
+        OfflineBounceStemResult stem;
+        stem.track = i;
+        if (snapshot->tracks[(size_t) i] != nullptr)
+            stem.name = snapshot->tracks[(size_t) i]->name;
+        res.stems.push_back(std::move(stem));
+
+        StemState state;
+        state.trackIndex = i;
+        state.resultIndex = (int) res.stems.size() - 1;
+        if (stemsDirectory != juce::File())
+        {
+            auto file = stemsDirectory.getChildFile(
+                "track_" + juce::String(i) + ".wav");
+            state.writer = createWriter(file);
+            if (state.writer == nullptr)
+                return false;
+            res.stems[(size_t) state.resultIndex].wavPath =
+                file.getFullPathName();
+        }
+        stemStates.push_back(std::move(state));
+    }
+
+    std::vector<juce::AudioPluginInstance*> offlinePlugins;
+    auto addOfflinePlugin =
+        [&offlinePlugins](juce::AudioPluginInstance* plugin)
+    {
+        if (plugin == nullptr
+            || std::find(offlinePlugins.begin(),
+                         offlinePlugins.end(),
+                         plugin) != offlinePlugins.end())
+            return;
+        offlinePlugins.push_back(plugin);
+    };
+    auto addEffectPlugins =
+        [&addOfflinePlugin](const std::vector<std::shared_ptr<EffectSlot>>& effects)
+    {
+        for (const auto& effect : effects)
+            if (effect != nullptr && effect->plugin != nullptr)
+                addOfflinePlugin(effect->plugin.get());
+    };
+
+    for (const auto& track : snapshot->tracks)
+    {
+        if (track == nullptr)
+            continue;
+        addOfflinePlugin(track->plugin.get());
+        addEffectPlugins(track->effects);
+    }
+    for (const auto& bus : snapshot->buses)
+    {
+        if (bus == nullptr)
+            continue;
+        addEffectPlugins(bus->effects);
+    }
+    addEffectPlugins(snapshot->masterEffects);
+
+    auto restoreRealtime =
+        std::unique_ptr<void, std::function<void(void*)>>(
+            (void*) 1,
+            [&offlinePlugins](void*)
+            {
+                for (auto* plugin : offlinePlugins)
+                    plugin->setNonRealtime(false);
+            });
+    juce::ignoreUnused(restoreRealtime);
+    for (auto* plugin : offlinePlugins)
+        plugin->setNonRealtime(true);
+    for (auto* plugin : offlinePlugins)
+        plugin->reset();
+    for (const auto& track : snapshot->tracks)
+        if (track != nullptr)
+            for (const auto& effect : track->effects)
+                if (effect != nullptr && effect->builtin != nullptr)
+                    effect->builtin->reset();
+    for (const auto& bus : snapshot->buses)
+        if (bus != nullptr)
+            for (const auto& effect : bus->effects)
+                if (effect != nullptr && effect->builtin != nullptr)
+                    effect->builtin->reset();
+    for (const auto& effect : snapshot->masterEffects)
+        if (effect != nullptr && effect->builtin != nullptr)
+            effect->builtin->reset();
+
+    const auto wasPlaying = playing.load(std::memory_order_acquire);
+    juce::ignoreUnused(wasPlaying);
+    const auto savedPlayhead = playhead.load(std::memory_order_acquire);
+    const auto savedLoopStart = loopStart.load(std::memory_order_acquire);
+    const auto savedLoopEnd = loopEnd.load(std::memory_order_acquire);
+    auto restoreTransport =
+        std::unique_ptr<void, std::function<void(void*)>>(
+            (void*) 1,
+            [this, savedPlayhead, savedLoopStart, savedLoopEnd](void*)
+            {
+                loopStart.store(savedLoopStart, std::memory_order_release);
+                loopEnd.store(savedLoopEnd, std::memory_order_release);
+                // Export is an explicit transport pause; keep the saved
+                // playhead/loop but leave the host parked after completion.
+                playing.store(false, std::memory_order_release);
+                seek(savedPlayhead);
+            });
+    juce::ignoreUnused(restoreTransport);
+
+    playing.store(true, std::memory_order_release);
+    loopStart.store(0, std::memory_order_release);
+    loopEnd.store(0, std::memory_order_release);
+    seek(startSample);
+
+    auto masterPeak = 0.0f;
+    double masterSumSquares = 0.0;
+    uint64_t masterSampleCount = 0;
+    auto accumulate =
+        [](const juce::AudioBuffer<float>& buffer,
+           int numSamples,
+           float& peak,
+           double& sumSquares,
+           uint64_t& sampleCount) -> bool
+    {
+        const auto channels = juce::jmin(2, buffer.getNumChannels());
+        for (int channel = 0; channel < channels; ++channel)
+        {
+            const auto* samples = buffer.getReadPointer(channel);
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const auto sample = samples[i];
+                if (! std::isfinite(sample))
+                    return false;
+                peak = juce::jmax(peak, std::abs(sample));
+                sumSquares += (double) sample * (double) sample;
+                ++sampleCount;
+            }
+        }
+        return true;
+    };
+
+    const auto toDbfs = [](double linear)
+    {
+        if (! std::isfinite(linear) || linear <= 0.0)
+            return -144.0;
+        return juce::jmax(-144.0, 20.0 * std::log10(linear));
+    };
+
+    juce::AudioBuffer<float> masterChunk(2, blockSizeNow);
+    juce::AudioBuffer<float> stemChunk(2, blockSizeNow);
+    int64_t renderedSamples = 0;
+    while (renderedSamples < totalSamples)
+    {
+        const auto chunk = (int) juce::jmin<int64_t>(
+            (int64_t) blockSizeNow,
+            totalSamples - renderedSamples);
+        masterChunk.clear();
+        renderBlockInternal(masterChunk, chunk, &selectedTracks);
+        playhead.fetch_add(chunk, std::memory_order_acq_rel);
+        renderedSamples += chunk;
+
+        if (! accumulate(masterChunk,
+                         chunk,
+                         masterPeak,
+                         masterSumSquares,
+                         masterSampleCount))
+        {
+            error = "non-finite master output during offline bounce";
+            return false;
+        }
+        if (mixWriter != nullptr
+            && ! mixWriter->writeFromAudioSampleBuffer(masterChunk, 0, chunk))
+        {
+            error = "failed to write mix WAV";
+            return false;
+        }
+
+        for (auto& stem : stemStates)
+        {
+            stemChunk.clear();
+            if (stem.trackIndex >= 0
+                && stem.trackIndex < (int) snapshot->tracks.size())
+            {
+                const auto& track = snapshot->tracks[(size_t) stem.trackIndex];
+                if (track != nullptr
+                    && track->buffer.getNumChannels() >= 2
+                    && track->buffer.getNumSamples() >= chunk)
+                {
+                    for (int channel = 0; channel < 2; ++channel)
+                        stemChunk.copyFrom(channel,
+                                           0,
+                                           track->buffer,
+                                           channel,
+                                           0,
+                                           chunk);
+                }
+            }
+
+            if (! accumulate(stemChunk,
+                             chunk,
+                             stem.peak,
+                             stem.sumSquares,
+                             stem.sampleCount))
+            {
+                error = "non-finite stem output for track "
+                      + juce::String(stem.trackIndex);
+                return false;
+            }
+            if (stem.writer != nullptr
+                && ! stem.writer->writeFromAudioSampleBuffer(stemChunk,
+                                                             0,
+                                                             chunk))
+            {
+                error = "failed to write stem WAV for track "
+                      + juce::String(stem.trackIndex);
+                return false;
+            }
+        }
+    }
+
+    const auto masterPeakLinear = (double) masterPeak;
+    const auto masterRmsLinear = masterSampleCount > 0
+        ? std::sqrt(masterSumSquares / (double) masterSampleCount)
+        : 0.0;
+    res.durationSec = (double) totalSamples / sampleRateNow;
+    res.sampleRate = sampleRateNow;
+    res.masterPeakDbfs = toDbfs(masterPeakLinear);
+    res.masterRmsDbfs = toDbfs(masterRmsLinear);
+    for (const auto& stem : stemStates)
+    {
+        if (stem.resultIndex < 0
+            || stem.resultIndex >= (int) res.stems.size())
+            continue;
+        auto& resultStem = res.stems[(size_t) stem.resultIndex];
+        const auto rms = stem.sampleCount > 0
+            ? std::sqrt(stem.sumSquares / (double) stem.sampleCount)
+            : 0.0;
+        resultStem.peakDbfs = toDbfs((double) stem.peak);
+        resultStem.rmsDbfs = toDbfs(rms);
+    }
+
+    mixWriter.reset();
+    for (auto& stem : stemStates)
+        stem.writer.reset();
+
+    const auto elapsedTicks =
+        juce::Time::getHighResolutionTicks() - bounceStartTicks;
+    const auto ticksPerSecond = juce::Time::getHighResolutionTicksPerSecond();
+    res.elapsedMs = ticksPerSecond > 0
+        ? (double) elapsedTicks * 1000.0 / (double) ticksPerSecond
+        : 0.0;
+    return true;
 }
 
 bool MixEngine::runTransportNoteReleaseSelfTest(juce::String& error)
@@ -3002,6 +3583,157 @@ bool MixEngine::runMixGraphSelfTest(juce::String& error)
     return true;
 }
 
+bool MixEngine::runParallelRenderAndOfflineBounceSelfTest(juce::String& error)
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int blockSize = 128;
+    MixEngine engine;
+    engine.cfg.sampleRate = sampleRate;
+    engine.cfg.blockSize = blockSize;
+
+    auto makeConstantAudio = [](float value)
+    {
+        auto audio = std::make_unique<juce::AudioBuffer<float>>(2, 8192);
+        for (int i = 0; i < audio->getNumSamples(); ++i)
+        {
+            audio->setSample(0, i, value);
+            audio->setSample(1, i, value);
+        }
+        return audio;
+    };
+
+    if (engine.addAudioTrack(makeConstantAudio(0.25f), "parallel-left") < 0
+        || engine.addAudioTrack(makeConstantAudio(0.25f), "parallel-right") < 0)
+    {
+        error = "could not create parallel render selftest tracks";
+        return false;
+    }
+
+    engine.runNull(1);
+    if (engine.trackPeak(0) <= 0.0f
+        || engine.trackPeak(1) <= 0.0f
+        || engine.masterPeak() < 0.49f
+        || ! std::isfinite(engine.trackLastRenderUs(0))
+        || ! std::isfinite(engine.trackLastRenderUs(1))
+        || ! std::isfinite(engine.renderLoad())
+        || ! std::isfinite(engine.peakRenderLoad())
+        || engine.peakRenderLoad() < 0.0
+        || ! std::isfinite(engine.budgetUs())
+        || engine.budgetUs() <= 0.0)
+    {
+        error = "parallel track render/mix/load measurement failed";
+        return false;
+    }
+
+    engine.stop();
+    engine.seek(0);
+    const auto tempDirectory = juce::File::getCurrentWorkingDirectory()
+        .getChildFile("work")
+        .getChildFile("tsov-host-parallel-bounce-selftest");
+    tempDirectory.deleteRecursively();
+    if (! tempDirectory.createDirectory())
+    {
+        error = "could not create offline bounce selftest directory";
+        return false;
+    }
+    auto cleanup =
+        std::unique_ptr<void, std::function<void(void*)>>(
+            (void*) 1,
+            [tempDirectory](void*)
+            {
+                tempDirectory.deleteRecursively();
+            });
+    juce::ignoreUnused(cleanup);
+
+    OfflineBounceRequest request;
+    request.outWavPath = tempDirectory.getChildFile("mix.wav").getFullPathName();
+    request.stemsDirPath = tempDirectory.getChildFile("stems").getFullPathName();
+    request.durationSec = 0.05;
+    request.bitDepth = 16;
+
+    OfflineBounceResult result;
+    juce::String bounceError;
+    if (! engine.offlineBounce(request, result, bounceError))
+    {
+        error = "offline bounce selftest failed: " + bounceError;
+        return false;
+    }
+
+    const auto expectedSamples =
+        (juce::int64) std::llround(request.durationSec * sampleRate);
+    const auto mixFile = juce::File(request.outWavPath);
+    const auto stemFile = juce::File(result.stemsDirPath).getChildFile("track_0.wav");
+    if (! mixFile.existsAsFile()
+        || mixFile.getSize() <= 44
+        || ! stemFile.existsAsFile()
+        || stemFile.getSize() <= 44
+        || result.stems.size() != 2
+        || result.sampleRate != sampleRate
+        || result.durationSec <= 0.0
+        || ! std::isfinite(result.elapsedMs)
+        || result.elapsedMs <= 0.0
+        || ! std::isfinite(result.masterPeakDbfs)
+        || ! std::isfinite(result.masterRmsDbfs)
+        || result.masterPeakDbfs <= -100.0
+        || result.masterRmsDbfs <= -100.0)
+    {
+        error = "offline bounce output or master statistics invalid";
+        return false;
+    }
+    for (const auto& stem : result.stems)
+    {
+        if (! std::isfinite(stem.peakDbfs)
+            || ! std::isfinite(stem.rmsDbfs)
+            || stem.peakDbfs <= -100.0
+            || stem.rmsDbfs <= -100.0)
+        {
+            error = "offline bounce stem statistics are invalid";
+            return false;
+        }
+    }
+
+    OfflineBounceRequest statsOnlyRequest;
+    statsOnlyRequest.durationSec = 0.01;
+    statsOnlyRequest.bitDepth = 16;
+    OfflineBounceResult statsOnlyResult;
+    if (! engine.offlineBounce(statsOnlyRequest,
+                               statsOnlyResult,
+                               bounceError)
+        || statsOnlyResult.stems.size() != 2
+        || ! std::isfinite(statsOnlyResult.masterPeakDbfs)
+        || ! std::isfinite(statsOnlyResult.masterRmsDbfs)
+        || statsOnlyResult.masterPeakDbfs <= -100.0
+        || statsOnlyResult.stems[0].peakDbfs <= -100.0)
+    {
+        error = "stats-only offline bounce failed: " + bounceError;
+        return false;
+    }
+
+    juce::WavAudioFormat wavFormat;
+    std::unique_ptr<juce::InputStream> input = mixFile.createInputStream();
+    std::unique_ptr<juce::AudioFormatReader> reader(
+        wavFormat.createReaderFor(input.release(), true));
+    if (reader == nullptr
+        || reader->numChannels != 2
+        || reader->bitsPerSample != 16
+        || reader->lengthInSamples != expectedSamples)
+    {
+        error = "offline bounce WAV metadata mismatch";
+        return false;
+    }
+
+    juce::AudioBuffer<float> decoded(2, (int) expectedSamples);
+    if (! reader->read(&decoded, 0, (int) expectedSamples, 0, true, true)
+        || decoded.getMagnitude(0, 0, decoded.getNumSamples()) < 0.49f
+        || decoded.getMagnitude(1, 0, decoded.getNumSamples()) < 0.49f)
+    {
+        error = "offline bounce WAV samples were not mixed correctly";
+        return false;
+    }
+
+    return true;
+}
+
 bool MixEngine::runHotSwapStressSelfTest(juce::String& error)
 {
     constexpr double sampleRate = 48000.0;
@@ -3247,11 +3979,12 @@ void MixEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
     {
         juce::AudioBuffer<float> warmup(2, actualBlockSize.load());
         const auto wasPlaying = playing.load();
+        const auto savedPlayhead = playhead.load(std::memory_order_acquire);
         playing = true;
         renderBlock(warmup, actualBlockSize.load());
         playing = wasPlaying;
-        playhead = 0;
-        resetEventCursorsTo(0);
+        playhead.store(savedPlayhead, std::memory_order_release);
+        resetEventCursorsTo(savedPlayhead);
     }
 }
 
@@ -3418,14 +4151,422 @@ void MixEngine::mixMetronome(juce::AudioBuffer<float>& buffer, int numSamples, b
     }
 }
 
+bool MixEngine::hasActiveNotesOrPedal(const Track& track)
+{
+    for (const auto& channelNotes : track.activeNotes)
+        for (const auto count : channelNotes)
+            if (count > 0)
+                return true;
+    for (const auto held : track.sustainPedal)
+        if (held)
+            return true;
+    return false;
+}
+
+void MixEngine::finishRenderLoad(int64_t startTicks, int numSamples)
+{
+    const auto endTicks = juce::Time::getHighResolutionTicks();
+    const auto ticksPerSecond = juce::Time::getHighResolutionTicksPerSecond();
+    const auto elapsedUs = ticksPerSecond > 0
+        ? (double) (endTicks - startTicks) * 1000000.0 / (double) ticksPerSecond
+        : 0.0;
+    const auto rate = actualSampleRate.load(std::memory_order_relaxed);
+    const auto budget = rate > 0.0
+        ? (double) numSamples * 1000000.0 / rate
+        : 0.0;
+    lastBudgetUs.store(budget, std::memory_order_release);
+
+    if (budget <= 0.0)
+    {
+        smoothedRenderLoad.store(0.0, std::memory_order_release);
+        return;
+    }
+
+    const auto blockLoad = elapsedUs / budget;
+    const auto previous = smoothedRenderLoad.load(std::memory_order_acquire);
+    smoothedRenderLoad.store(0.85 * previous + 0.15 * blockLoad,
+                             std::memory_order_release);
+
+    auto observedPeak = peakRenderLoadValue.load(std::memory_order_acquire);
+    while (blockLoad > observedPeak
+           && ! peakRenderLoadValue.compare_exchange_weak(
+               observedPeak,
+               blockLoad,
+               std::memory_order_acq_rel,
+               std::memory_order_acquire))
+    {
+    }
+}
+
+void MixEngine::processTrackStage(Track& track,
+                                  int trackIndex,
+                                  int64_t start,
+                                  int numSamples,
+                                  bool isPlaying)
+{
+    track.stageActive = false;
+    const auto renderStartTicks = juce::Time::getHighResolutionTicks();
+    struct TrackRenderTimer
+    {
+        Track& track;
+        int64_t startTicks;
+
+        ~TrackRenderTimer()
+        {
+            const auto ticksPerSecond = juce::Time::getHighResolutionTicksPerSecond();
+            const auto elapsedUs = ticksPerSecond > 0
+                ? (double) (juce::Time::getHighResolutionTicks() - startTicks)
+                    * 1000000.0 / (double) ticksPerSecond
+                : 0.0;
+            track.lastRenderUs.store(elapsedUs, std::memory_order_relaxed);
+        }
+    } trackTimer { track, renderStartTicks };
+    juce::ignoreUnused(trackTimer);
+
+    auto clearTrackOutput = [&track]()
+    {
+        if (track.buffer.getNumChannels() > 0)
+            track.buffer.clear();
+        track.peak.store(0.0f, std::memory_order_relaxed);
+        track.lastBlockPeak = 0.0f;
+    };
+
+    if (activeJob.enabledTracks != nullptr
+        && (trackIndex < 0
+            || trackIndex >= (int) activeJob.enabledTracks->size()
+            || (*activeJob.enabledTracks)[(size_t) trackIndex] == 0))
+    {
+        clearTrackOutput();
+        return;
+    }
+
+    SourceInFlightGuard sourceGuard(track);
+    if (! sourceGuard.isSafe())
+    {
+        clearTrackOutput();
+        return;
+    }
+
+    const auto muted = track.mute.load(std::memory_order_acquire);
+    const auto editorOpen = track.editorOpen.load(std::memory_order_acquire);
+    if (isPlaying || editorOpen || track.lastBlockPeak >= 1.0e-6f)
+        track.silentBlocks = 0;
+
+    auto releasePending = false;
+    bool midiHasEvents = false;
+    {
+        // Leave pending set if the control thread is editing; retry next block.
+        const juce::SpinLock::ScopedTryLockType eventLock(track.eventsLock);
+        if (! eventLock.isLocked())
+        {
+            clearTrackOutput();
+            return;
+        }
+
+        track.midi.clear();
+        releasePending = track.pendingAllNotesOff.exchange(false, std::memory_order_acq_rel);
+        if (releasePending)
+        {
+            if (track.plugin != nullptr)
+            {
+                for (int ch = 0; ch < 16; ++ch)
+                {
+                    for (int note = 0; note < 128; ++note)
+                    {
+                        if (track.activeNotes[(size_t) ch][(size_t) note] > 0)
+                        {
+                            track.midi.addEvent(juce::MidiMessage::noteOff(ch + 1, note), 0);
+                            track.activeNotes[(size_t) ch][(size_t) note] = 0;
+                        }
+                    }
+                }
+
+                for (int ch = 0; ch < 16; ++ch)
+                {
+                    if (track.sustainPedal[(size_t) ch])
+                    {
+                        track.midi.addEvent(juce::MidiMessage::controllerEvent(ch + 1, 64, 0), 0);
+                        track.sustainPedal[(size_t) ch] = false;
+                    }
+                }
+
+                track.midi.addEvent(juce::MidiMessage::allNotesOff(1), 0);
+            }
+
+            if (track.sf2 != nullptr)
+                track.sf2->allNotesOff();
+
+            for (auto& channelNotes : track.activeNotes)
+                channelNotes.fill(0);
+            track.sustainPedal.fill(false);
+            track.silentBlocks = 0;
+        }
+
+        if (! muted && isPlaying && playing.load(std::memory_order_acquire))
+        {
+            const auto blockEnd = start + numSamples;
+            while (track.eventCursor < track.events.size()
+                   && track.events[track.eventCursor].sample < blockEnd)
+            {
+                const auto& event = track.events[track.eventCursor];
+                const auto offset = (int) juce::jlimit<int64_t>(
+                    (int64_t) 0,
+                    (int64_t) juce::jmax(0, numSamples - 1),
+                    event.sample - start);
+                const auto& message = event.message;
+                const auto channel = juce::jlimit(0, 15, message.getChannel() - 1);
+
+                if (message.isNoteOn())
+                {
+                    const auto note = juce::jlimit(0, 127, message.getNoteNumber());
+                    auto& count = track.activeNotes[(size_t) channel][(size_t) note];
+                    if (count < 255)
+                        ++count;
+                }
+                else if (message.isNoteOff())
+                {
+                    const auto note = juce::jlimit(0, 127, message.getNoteNumber());
+                    auto& count = track.activeNotes[(size_t) channel][(size_t) note];
+                    if (count > 0)
+                        --count;
+                }
+
+                if (message.isControllerOfType(64))
+                    track.sustainPedal[(size_t) channel] =
+                        message.getControllerValue() >= 64;
+
+                track.midi.addEvent(message, offset);
+                ++track.eventCursor;
+            }
+        }
+
+        midiHasEvents = ! track.midi.isEmpty();
+    }
+
+    const auto pendingNow =
+        track.pendingAllNotesOff.load(std::memory_order_acquire);
+    const auto hasActive = hasActiveNotesOrPedal(track);
+    if (isPlaying || editorOpen || midiHasEvents || releasePending || pendingNow)
+        track.silentBlocks = 0;
+
+    if (! isPlaying
+        && ! editorOpen
+        && ! pendingNow
+        && ! releasePending
+        && ! midiHasEvents
+        && ! hasActive
+        && track.silentBlocks >= 64)
+    {
+        clearTrackOutput();
+        return;
+    }
+
+    if ((track.plugin == nullptr
+         && track.sf2 == nullptr
+         && track.audio == nullptr)
+        || (track.plugin == nullptr && ! isPlaying))
+    {
+        clearTrackOutput();
+        return;
+    }
+
+    // Muted VSTs are only advanced when a panic/release must be delivered.
+    if (muted && ! releasePending)
+    {
+        clearTrackOutput();
+        track.silentBlocks = 0;
+        return;
+    }
+
+    if (track.buffer.getNumChannels() < 2
+        || track.buffer.getNumSamples() < numSamples)
+    {
+        clearTrackOutput();
+        return;
+    }
+
+    track.buffer.clear();
+
+    if (track.audio != nullptr)
+    {
+        const auto* asset = track.audio.get();
+        const auto assetChannels = asset->getNumChannels();
+        const auto assetSamples = asset->getNumSamples();
+        auto* left = track.buffer.getWritePointer(0);
+        auto* right = track.buffer.getWritePointer(1);
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const auto sourceIndex = start + i;
+            if (sourceIndex < 0 || sourceIndex >= assetSamples)
+                continue;
+            const auto l = asset->getSample(0, (int) sourceIndex);
+            left[i] = l;
+            right[i] = assetChannels > 1
+                ? asset->getSample(1, (int) sourceIndex)
+                : l;
+        }
+    }
+    else if (track.sf2 != nullptr)
+    {
+        auto* left = track.buffer.getWritePointer(0);
+        auto* right = track.buffer.getWritePointer(1);
+        int cursor = 0;
+        for (const auto metadata : track.midi)
+        {
+            const auto offset = juce::jlimit(0, numSamples, metadata.samplePosition);
+            if (offset > cursor)
+            {
+                track.sf2->render(left + cursor, right + cursor, offset - cursor);
+                cursor = offset;
+            }
+            const auto message = metadata.getMessage();
+            if (message.isNoteOn())
+                track.sf2->noteOn(message.getNoteNumber(), message.getFloatVelocity());
+            else if (message.isNoteOff())
+                track.sf2->noteOff(message.getNoteNumber());
+            else if (message.isController())
+            {
+                sf2ControlChangeCount.fetch_add(1, std::memory_order_relaxed);
+                track.sf2->controlChange(message.getControllerNumber(),
+                                          message.getControllerValue());
+            }
+            else if (message.isPitchWheel())
+            {
+                sf2PitchBendCount.fetch_add(1, std::memory_order_relaxed);
+                track.sf2->pitchBend(message.getPitchWheelValue());
+            }
+        }
+        if (cursor < numSamples)
+            track.sf2->render(left + cursor, right + cursor, numSamples - cursor);
+    }
+    else if (! track.plugin->isSuspended())
+    {
+        track.plugin->processBlock(track.buffer, track.midi);
+    }
+
+    if (muted)
+    {
+        clearTrackOutput();
+        track.silentBlocks = 0;
+        return;
+    }
+
+    const juce::AudioBuffer<float>* audibleBuffer = &track.buffer;
+    bool hasEnabledEffect = false;
+    for (const auto& effect : track.effects)
+        if (effect != nullptr
+            && (effect->plugin != nullptr || effect->builtin != nullptr)
+            && ! effect->bypass.load())
+        {
+            hasEnabledEffect = true;
+            break;
+        }
+
+    if (hasEnabledEffect
+        && track.effectsScratch.getNumChannels() >= 2
+        && track.effectsScratch.getNumSamples() >= numSamples)
+    {
+        track.effectsScratch.clear();
+        for (int channel = 0; channel < 2; ++channel)
+        {
+            const auto sourceChannel =
+                juce::jmin(channel, track.buffer.getNumChannels() - 1);
+            track.effectsScratch.copyFrom(channel,
+                                          0,
+                                          track.buffer,
+                                          sourceChannel,
+                                          0,
+                                          numSamples);
+        }
+        processEffects(track.effects, track.effectsScratch);
+        audibleBuffer = &track.effectsScratch;
+    }
+
+    float peak = 0.0f;
+    for (int channel = 0; channel < audibleBuffer->getNumChannels(); ++channel)
+        peak = juce::jmax(peak, audibleBuffer->getMagnitude(channel, 0, numSamples));
+    if (peak > track.peak.load(std::memory_order_relaxed))
+        track.peak.store(peak, std::memory_order_relaxed);
+
+    auto mixed = false;
+    {
+        const juce::SpinLock::ScopedTryLockType mixGuard(track.mixLock);
+        if (mixGuard.isLocked())
+        {
+            const auto baseGain = track.gain.load(std::memory_order_relaxed);
+            const auto basePan = track.pan.load(std::memory_order_relaxed);
+            const auto sourceChannels = audibleBuffer->getNumChannels();
+            const auto* sourceLeft = audibleBuffer->getReadPointer(0);
+            const auto* sourceRight = audibleBuffer->getReadPointer(
+                sourceChannels > 1 ? 1 : 0);
+            auto* outputLeft = track.buffer.getWritePointer(0);
+            auto* outputRight = track.buffer.getWritePointer(1);
+
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const auto sample = start + i;
+                const auto volume = baseGain
+                                  * evalCurve(track.automation.volume, sample, 1.0f)
+                                  * track.folderGain
+                                  * evalCurve(track.folderAutomation, sample, 1.0f);
+                const auto pan = juce::jlimit(
+                    -1.0f,
+                    1.0f,
+                    evalCurve(track.automation.pan, sample, basePan));
+                const auto leftPan = juce::jlimit(0.0f, 1.0f, 1.0f - pan);
+                const auto rightPan = juce::jlimit(0.0f, 1.0f, 1.0f + pan);
+                outputLeft[i] = sourceLeft[i] * volume * leftPan;
+                outputRight[i] = sourceRight[i] * volume * rightPan;
+            }
+            mixed = true;
+        }
+    }
+
+    track.lastBlockPeak = peak;
+    if (! mixed)
+    {
+        track.silentBlocks = 0;
+        return;
+    }
+
+    const auto peakIsSilent = peak < 1.0e-6f;
+    if (peakIsSilent
+        && ! isPlaying
+        && ! editorOpen
+        && track.midi.isEmpty()
+        && ! releasePending
+        && ! pendingNow
+        && ! hasActiveNotesOrPedal(track)
+        && track.silentBlocks < 128)
+    {
+        ++track.silentBlocks;
+    }
+    else
+    {
+        track.silentBlocks = 0;
+    }
+
+    track.stageActive = true;
+}
+
 void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
 {
+    juce::ScopedNoDenormals noDenormals;
+    renderBlockInternal(buffer, numSamples, nullptr);
+}
+
+void MixEngine::renderBlockInternal(
+    juce::AudioBuffer<float>& buffer,
+    int numSamples,
+    const std::vector<uint8_t>* enabledTracks)
+{
+    const auto renderStartTicks = juce::Time::getHighResolutionTicks();
     const AudioCallbackGuard callbackGuard(*this);
+    juce::ScopedNoDenormals noDenormals;
     buffer.clear();
     const auto snapshot = currentSnapshot();
-    const auto isPlaying = playing.load();
-    const auto start = isPlaying ? playhead.load() : 0;
-    const auto blockEnd = start + numSamples;
+    const auto isPlaying = playing.load(std::memory_order_acquire);
+    const auto start = isPlaying ? playhead.load(std::memory_order_acquire) : 0;
 
     auto updateMeters = [this, &buffer, numSamples]()
     {
@@ -3451,275 +4592,125 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
     };
 
     if (snapshot == nullptr)
+    {
+        finishRenderLoad(renderStartTicks, numSamples);
         return;
+    }
 
     for (auto& bus : snapshot->buses)
         if (bus != nullptr && bus->buffer.getNumSamples() >= numSamples)
             bus->buffer.clear();
 
-    for (auto& track : snapshot->tracks)
+    activeJob.snapshot = snapshot.get();
+    activeJob.enabledTracks = enabledTracks;
+    activeJob.start = start;
+    activeJob.numSamples = numSamples;
+    activeJob.isPlaying = isPlaying;
+    activeJob.totalTracks = (int) snapshot->tracks.size();
+
+    const auto workerCount = (int) renderWorkers.size();
+    if (snapshot->tracks.size() >= 2
+        && snapshot->tracks.size() <= 65535
+        && workerCount > 0)
     {
-        if (track == nullptr)
-            continue;
+        const auto expectedGeneration =
+            jobGeneration.load(std::memory_order_relaxed) + 1;
+        const auto totalTracks = (int) snapshot->tracks.size();
+        jobNextTrackIndex.store(
+            ((uint64_t) (uint32_t) expectedGeneration << 32)
+                | ((uint64_t) (uint16_t) totalTracks << 16),
+            std::memory_order_release);
+        jobRemaining.store(totalTracks,
+                           std::memory_order_release);
+        const auto generation =
+            jobGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+        jassert(generation == expectedGeneration);
+        renderWorkerCv.notify_all();
 
-        SourceInFlightGuard sourceGuard(*track);
-        if (! sourceGuard.isSafe())
-            continue;
-
-        const auto muted = track->mute.load();
-        auto releasePending = false;
+        consumeRenderJob(generation);
+        while (jobRemaining.load(std::memory_order_acquire) != 0)
+            std::this_thread::yield();
+    }
+    else
+    {
+        for (int i = 0; i < activeJob.totalTracks; ++i)
         {
-            // Leave pending set if the control thread is editing; retry next block.
-            const juce::SpinLock::ScopedTryLockType eventLock(track->eventsLock);
-            if (! eventLock.isLocked())
-                continue;
-
-            track->midi.clear();
-            releasePending = track->pendingAllNotesOff.exchange(false);
-            if (releasePending)
+            auto& track = snapshot->tracks[(size_t) i];
+            if (track != nullptr)
             {
-                if (track->plugin != nullptr)
+                try
                 {
-                    for (int ch = 0; ch < 16; ++ch)
-                    {
-                        for (int note = 0; note < 128; ++note)
-                        {
-                            if (track->activeNotes[(size_t) ch][(size_t) note] > 0)
-                            {
-                                track->midi.addEvent(juce::MidiMessage::noteOff(ch + 1, note), 0);
-                                track->activeNotes[(size_t) ch][(size_t) note] = 0;
-                            }
-                        }
-                    }
-
-                    for (int ch = 0; ch < 16; ++ch)
-                    {
-                        if (track->sustainPedal[(size_t) ch])
-                        {
-                            track->midi.addEvent(juce::MidiMessage::controllerEvent(ch + 1, 64, 0), 0);
-                            track->sustainPedal[(size_t) ch] = false;
-                        }
-                    }
-
-                    track->midi.addEvent(juce::MidiMessage::allNotesOff(1), 0);
+                    processTrackStage(*track, i, start, numSamples, isPlaying);
                 }
-
-                if (track->sf2 != nullptr)
-                    track->sf2->allNotesOff();
-
-                for (auto& channelNotes : track->activeNotes)
-                    channelNotes.fill(0);
-                track->sustainPedal.fill(false);
-            }
-
-            if (! muted && isPlaying && playing.load())
-            {
-                while (track->eventCursor < track->events.size()
-                       && track->events[track->eventCursor].sample < blockEnd)
+                catch (...)
                 {
-                    const auto& event = track->events[track->eventCursor];
-                    const auto offset = (int) juce::jlimit<int64_t>((int64_t) 0, (int64_t) (numSamples - 1), event.sample - start);
-                    const auto& message = event.message;
-                    const auto channel = juce::jlimit(0, 15, message.getChannel() - 1);
-
-                    if (message.isNoteOn())
-                    {
-                        const auto note = juce::jlimit(0, 127, message.getNoteNumber());
-                        auto& count = track->activeNotes[(size_t) channel][(size_t) note];
-                        if (count < 255)
-                            ++count;
-                    }
-                    else if (message.isNoteOff())
-                    {
-                        const auto note = juce::jlimit(0, 127, message.getNoteNumber());
-                        auto& count = track->activeNotes[(size_t) channel][(size_t) note];
-                        if (count > 0)
-                            --count;
-                    }
-
-                    if (message.isControllerOfType(64))
-                        track->sustainPedal[(size_t) channel] = message.getControllerValue() >= 64;
-
-                    track->midi.addEvent(message, offset);
-                    ++track->eventCursor;
+                    track->stageActive = false;
+                    if (track->buffer.getNumChannels() > 0)
+                        track->buffer.clear();
+                    track->peak.store(0.0f, std::memory_order_relaxed);
                 }
             }
         }
+    }
 
-        if ((muted && (track->plugin == nullptr || ! releasePending))
-            || (track->plugin == nullptr && track->sf2 == nullptr && track->audio == nullptr))
-            continue;
-        // Stopped transport still processes live VST3 instruments so GUI keyboard
-        // auditioning and effect tails stay audible while editing plugin windows.
-        if (! isPlaying && track->plugin == nullptr)
-            continue;
-
-        if (track->buffer.getNumChannels() < 2 || track->buffer.getNumSamples() < numSamples)
+    // Stage 2: deterministic audio-thread-only accumulation.
+    for (const auto& trackPtr : snapshot->tracks)
+    {
+        if (trackPtr == nullptr
+            || ! trackPtr->stageActive
+            || trackPtr->mute.load(std::memory_order_acquire))
             continue;
 
-        track->buffer.clear();
-
-        if (track->audio != nullptr)
+        const auto& track = *trackPtr;
+        if (track.targetBusIndex >= 0
+            && track.targetBusIndex < (int) snapshot->buses.size())
         {
-            const auto* asset = track->audio.get();
-            const auto assetChannels = asset->getNumChannels();
-            const auto assetSamples = asset->getNumSamples();
-            auto* left = track->buffer.getWritePointer(0);
-            auto* right = track->buffer.getWritePointer(1);
-            for (int i = 0; i < numSamples; ++i)
-            {
-                const auto sourceIndex = start + i;
-                if (sourceIndex < 0 || sourceIndex >= assetSamples)
-                    continue;
-                const auto l = asset->getSample(0, (int) sourceIndex);
-                left[i] = l;
-                right[i] = assetChannels > 1 ? asset->getSample(1, (int) sourceIndex) : l;
-            }
-        }
-        else if (track->sf2 != nullptr)
-        {
-            auto* left = track->buffer.getWritePointer(0);
-            auto* right = track->buffer.getWritePointer(1);
-            int cursor = 0;
-            for (const auto metadata : track->midi)
-            {
-                const auto offset = juce::jlimit(0, numSamples, metadata.samplePosition);
-                if (offset > cursor)
-                {
-                    track->sf2->render(left + cursor, right + cursor, offset - cursor);
-                    cursor = offset;
-                }
-                const auto message = metadata.getMessage();
-                if (message.isNoteOn())
-                    track->sf2->noteOn(message.getNoteNumber(), message.getFloatVelocity());
-                else if (message.isNoteOff())
-                    track->sf2->noteOff(message.getNoteNumber());
-                else if (message.isController())
-                {
-                    sf2ControlChangeCount.fetch_add(1, std::memory_order_relaxed);
-                    track->sf2->controlChange(message.getControllerNumber(),
-                                              message.getControllerValue());
-                }
-                else if (message.isPitchWheel())
-                {
-                    sf2PitchBendCount.fetch_add(1, std::memory_order_relaxed);
-                    track->sf2->pitchBend(message.getPitchWheelValue());
-                }
-            }
-            if (cursor < numSamples)
-                track->sf2->render(left + cursor, right + cursor, numSamples - cursor);
-        }
-        else
-        {
-            if (! track->plugin->isSuspended())
-                track->plugin->processBlock(track->buffer, track->midi);
-        }
-
-        if (muted)
-            continue;
-
-        const juce::AudioBuffer<float>* audibleBuffer = &track->buffer;
-        bool hasEnabledEffect = false;
-        for (const auto& effect : track->effects)
-            if (effect != nullptr
-                && (effect->plugin != nullptr || effect->builtin != nullptr)
-                && ! effect->bypass.load())
-            {
-                hasEnabledEffect = true;
-                break;
-            }
-
-        if (hasEnabledEffect
-            && track->effectsScratch.getNumChannels() >= 2
-            && track->effectsScratch.getNumSamples() >= numSamples)
-        {
-            track->effectsScratch.clear();
-            for (int channel = 0; channel < 2; ++channel)
-            {
-                const auto sourceChannel = juce::jmin(channel, track->buffer.getNumChannels() - 1);
-                track->effectsScratch.copyFrom(channel, 0, track->buffer, sourceChannel, 0, numSamples);
-            }
-            processEffects(track->effects, track->effectsScratch);
-            audibleBuffer = &track->effectsScratch;
-        }
-
-        float peak = 0.0f;
-        for (int channel = 0; channel < audibleBuffer->getNumChannels(); ++channel)
-            peak = juce::jmax(peak, audibleBuffer->getMagnitude(channel, 0, numSamples));
-        if (peak > track->peak.load())
-            track->peak.store(peak);
-
-        const juce::SpinLock::ScopedTryLockType mixGuard(track->mixLock);
-        if (! mixGuard.isLocked())
-            continue;
-
-        const auto baseGain = track->gain.load();
-        const auto basePan = track->pan.load();
-        const auto sourceChannels = audibleBuffer->getNumChannels();
-        const auto sourceLeft = audibleBuffer->getReadPointer(0);
-        const auto sourceRight = audibleBuffer->getReadPointer(
-            sourceChannels > 1 ? 1 : 0);
-        auto* outputLeft = track->buffer.getWritePointer(0);
-        auto* outputRight = track->buffer.getWritePointer(1);
-
-        for (int i = 0; i < numSamples; ++i)
-        {
-            const auto sample = start + i;
-            const auto volume = baseGain
-                              * evalCurve(track->automation.volume, sample, 1.0f)
-                              * track->folderGain
-                              * evalCurve(track->folderAutomation, sample, 1.0f);
-            const auto pan = juce::jlimit(-1.0f, 1.0f,
-                                          evalCurve(track->automation.pan, sample, basePan));
-            const auto leftPan = juce::jlimit(0.0f, 1.0f, 1.0f - pan);
-            const auto rightPan = juce::jlimit(0.0f, 1.0f, 1.0f + pan);
-            outputLeft[i] = sourceLeft[i] * volume * leftPan;
-            outputRight[i] = sourceRight[i] * volume * rightPan;
-        }
-
-        if (track->targetBusIndex >= 0
-            && track->targetBusIndex < (int) snapshot->buses.size())
-        {
-            auto& target = *snapshot->buses[(size_t) track->targetBusIndex];
+            auto& target = *snapshot->buses[(size_t) track.targetBusIndex];
             if (target.buffer.getNumChannels() >= 2
                 && target.buffer.getNumSamples() >= numSamples)
             {
-                target.buffer.addFrom(0, 0, track->buffer, 0, 0, numSamples);
-                target.buffer.addFrom(1, 0, track->buffer, 1, 0, numSamples);
+                target.buffer.addFrom(0, 0, track.buffer, 0, 0, numSamples);
+                target.buffer.addFrom(1, 0, track.buffer, 1, 0, numSamples);
             }
         }
         else
         {
             if (buffer.getNumChannels() > 0)
-                buffer.addFrom(0, 0, track->buffer, 0, 0, numSamples);
+                buffer.addFrom(0, 0, track.buffer, 0, 0, numSamples);
             if (buffer.getNumChannels() > 1)
-                buffer.addFrom(1, 0, track->buffer, 1, 0, numSamples);
+                buffer.addFrom(1, 0, track.buffer, 1, 0, numSamples);
         }
 
-        for (const auto& send : track->sends)
+        for (const auto& send : track.sends)
         {
             if (send.amount <= 0.0f)
                 continue;
-            if (send.busIndex >= 0 && send.busIndex < (int) snapshot->buses.size())
+            if (send.busIndex >= 0
+                && send.busIndex < (int) snapshot->buses.size())
             {
                 auto& target = *snapshot->buses[(size_t) send.busIndex];
                 if (target.buffer.getNumChannels() >= 2
                     && target.buffer.getNumSamples() >= numSamples)
                 {
-                    target.buffer.addFrom(0, 0, track->buffer, 0, 0, numSamples, send.amount);
-                    target.buffer.addFrom(1, 0, track->buffer, 1, 0, numSamples, send.amount);
+                    target.buffer.addFrom(0, 0, track.buffer, 0, 0,
+                                          numSamples, send.amount);
+                    target.buffer.addFrom(1, 0, track.buffer, 1, 0,
+                                          numSamples, send.amount);
                 }
             }
             else
             {
                 if (buffer.getNumChannels() > 0)
-                    buffer.addFrom(0, 0, track->buffer, 0, 0, numSamples, send.amount);
+                    buffer.addFrom(0, 0, track.buffer, 0, 0,
+                                   numSamples, send.amount);
                 if (buffer.getNumChannels() > 1)
-                    buffer.addFrom(1, 0, track->buffer, 1, 0, numSamples, send.amount);
+                    buffer.addFrom(1, 0, track.buffer, 1, 0,
+                                   numSamples, send.amount);
             }
         }
     }
 
+    // Stage 3: buses -> master, then master effects/gain, remain serial.
     for (auto& bus : snapshot->buses)
     {
         if (bus == nullptr)
@@ -3746,10 +4737,12 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
         {
             bus->effectsScratch.clear();
             for (int channel = 0; channel < 2; ++channel)
-                bus->effectsScratch.copyFrom(channel, 0, bus->buffer, channel, 0, numSamples);
+                bus->effectsScratch.copyFrom(channel, 0, bus->buffer,
+                                             channel, 0, numSamples);
             processEffects(bus->effects, bus->effectsScratch);
             for (int channel = 0; channel < 2; ++channel)
-                bus->buffer.copyFrom(channel, 0, bus->effectsScratch, channel, 0, numSamples);
+                bus->buffer.copyFrom(channel, 0, bus->effectsScratch,
+                                     channel, 0, numSamples);
         }
 
         const juce::SpinLock::ScopedTryLockType mixGuard(bus->mixLock);
@@ -3763,9 +4756,12 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
         for (int i = 0; i < numSamples; ++i)
         {
             const auto sample = start + i;
-            const auto volume = baseGain * evalCurve(bus->automation.volume, sample, 1.0f);
-            const auto pan = juce::jlimit(-1.0f, 1.0f,
-                                          evalCurve(bus->automation.pan, sample, basePan));
+            const auto volume =
+                baseGain * evalCurve(bus->automation.volume, sample, 1.0f);
+            const auto pan = juce::jlimit(
+                -1.0f,
+                1.0f,
+                evalCurve(bus->automation.pan, sample, basePan));
             const auto leftPan = juce::jlimit(0.0f, 1.0f, 1.0f - pan);
             const auto rightPan = juce::jlimit(0.0f, 1.0f, 1.0f + pan);
             if (buffer.getNumChannels() > 0)
@@ -3788,27 +4784,33 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
             }
 
         if (hasEnabledEffect)
-        {
             processEffects(snapshot->masterEffects, buffer);
-        }
     }
 
     {
         const juce::SpinLock::ScopedTryLockType mixGuard(masterMixLock);
-        const MixAutomation* automation = mixGuard.isLocked() ? &masterAutomation : nullptr;
+        const MixAutomation* automation =
+            mixGuard.isLocked() ? &masterAutomation : nullptr;
         const auto baseGain = (float) cfg.masterGain * masterGain.load();
         const auto basePan = masterPan.load();
-        auto* left = buffer.getNumChannels() > 0 ? buffer.getWritePointer(0) : nullptr;
-        auto* right = buffer.getNumChannels() > 1 ? buffer.getWritePointer(1) : nullptr;
+        auto* left =
+            buffer.getNumChannels() > 0 ? buffer.getWritePointer(0) : nullptr;
+        auto* right =
+            buffer.getNumChannels() > 1 ? buffer.getWritePointer(1) : nullptr;
         for (int i = 0; i < numSamples; ++i)
         {
             const auto sample = start + i;
             const auto volume = baseGain * (automation != nullptr
-                                          ? evalCurve(automation->volume, sample, 1.0f)
+                                          ? evalCurve(automation->volume,
+                                                      sample,
+                                                      1.0f)
                                           : 1.0f);
             const auto pan = juce::jlimit(
-                -1.0f, 1.0f,
-                automation != nullptr ? evalCurve(automation->pan, sample, basePan) : basePan);
+                -1.0f,
+                1.0f,
+                automation != nullptr
+                    ? evalCurve(automation->pan, sample, basePan)
+                    : basePan);
             const auto leftPan = juce::jlimit(0.0f, 1.0f, 1.0f - pan);
             const auto rightPan = juce::jlimit(0.0f, 1.0f, 1.0f + pan);
             if (left != nullptr)
@@ -3820,6 +4822,7 @@ void MixEngine::renderBlock(juce::AudioBuffer<float>& buffer, int numSamples)
 
     mixMetronome(buffer, numSamples, isPlaying);
     updateMeters();
+    finishRenderLoad(renderStartTicks, numSamples);
 }
 
 juce::String MixEngine::deviceName() const

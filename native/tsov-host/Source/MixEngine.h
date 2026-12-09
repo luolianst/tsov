@@ -9,8 +9,11 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace tsov
@@ -138,6 +141,11 @@ public:
         std::atomic<bool> sourceExclusive { false };
         std::atomic<int> sourceInFlight { 0 };
         std::atomic<int> externalPins { 0 };
+        int silentBlocks { 0 };
+        float lastBlockPeak { 0.0f };
+        bool stageActive { false };
+        std::atomic<bool> editorOpen { false };
+        std::atomic<double> lastRenderUs { 0.0 };
         juce::String busName { "master" };
         int targetBusIndex = -1;
         std::vector<SendSlot> sends;
@@ -181,6 +189,37 @@ public:
         MixAutomation automation;
         float folderGain = 1.0f;
         std::vector<MixCurvePoint> folderAutomation;
+    };
+
+    struct OfflineBounceStemResult
+    {
+        int track = -1;
+        juce::String name;
+        juce::String wavPath;
+        double peakDbfs = -144.0;
+        double rmsDbfs = -144.0;
+    };
+
+    struct OfflineBounceRequest
+    {
+        juce::String outWavPath;
+        juce::String stemsDirPath;
+        double startSec = 0.0;
+        double durationSec = 0.0;
+        int bitDepth = 16;
+        std::vector<int> tracksFilter;
+    };
+
+    struct OfflineBounceResult
+    {
+        juce::String outWavPath;
+        juce::String stemsDirPath;
+        std::vector<OfflineBounceStemResult> stems;
+        double durationSec = 0.0;
+        double sampleRate = 0.0;
+        double elapsedMs = 0.0;
+        double masterPeakDbfs = -144.0;
+        double masterRmsDbfs = -144.0;
     };
 
     struct Config
@@ -364,6 +403,7 @@ public:
     void setTrackGain(int index, float gain);
     void setTrackPan(int index, float pan);
     void setTrackMute(int index, bool mute);
+    void setTrackEditorOpen(int trackIndex, bool open);
     void setNotes(int index,
                   std::vector<MixNote> notes,
                   std::vector<MixPerfEvent> perfEvents = {});
@@ -500,6 +540,11 @@ public:
     static bool runMetronomeAndMeterSelfTest(juce::String& error);
     static bool runMixGraphSelfTest(juce::String& error);
     static bool runHotSwapStressSelfTest(juce::String& error);
+    static bool runParallelRenderAndOfflineBounceSelfTest(juce::String& error);
+
+    bool offlineBounce(const OfflineBounceRequest& req,
+                       OfflineBounceResult& res,
+                       juce::String& error);
 
     // Records the active input channels to a 24-bit WAV via a background writer.
     bool startRecording(const juce::File& file, int numChannels, juce::String& error);
@@ -525,6 +570,10 @@ public:
     int blockSize() const { return actualBlockSize.load(); }
     int64_t framesRendered() const { return frames.load(); }
     int callbackCount() const { return callbacks.load(); }
+    double renderLoad() const { return smoothedRenderLoad.load(std::memory_order_acquire); }
+    double peakRenderLoad() const { return peakRenderLoadValue.load(std::memory_order_acquire); }
+    double budgetUs() const { return lastBudgetUs.load(std::memory_order_acquire); }
+    double trackLastRenderUs(int index) const;
     int xrunCount() const;
     int outputLatencySamples() const;
     float inputPeak() const { return inputPeakValue.load(); }
@@ -550,6 +599,20 @@ private:
     void releaseTracks();
     void buildTestPattern(Track& track, double sampleRate);
     void renderBlock(juce::AudioBuffer<float>& buffer, int numSamples);
+    void renderBlockInternal(juce::AudioBuffer<float>& buffer,
+                             int numSamples,
+                             const std::vector<uint8_t>* enabledTracks);
+    void processTrackStage(Track& track,
+                           int trackIndex,
+                           int64_t start,
+                           int numSamples,
+                           bool isPlaying);
+    void consumeRenderJob(uint64_t generation);
+    void renderWorkerLoop();
+    void startRenderWorkerPool();
+    void stopRenderWorkerPool();
+    void finishRenderLoad(int64_t startTicks, int numSamples);
+    static bool hasActiveNotesOrPedal(const Track& track);
     void mixMetronome(juce::AudioBuffer<float>& buffer, int numSamples, bool isPlaying);
     void releaseActiveNotes();
     void resetEventCursorsTo(int64_t sample);
@@ -652,5 +715,37 @@ private:
     std::atomic<int64_t> recordFrames { 0 };
     std::atomic<int> recordDropouts { 0 };
     int recordChannels = 0;
+
+    struct RenderJob
+    {
+        const GraphSnapshot* snapshot = nullptr;
+        const std::vector<uint8_t>* enabledTracks = nullptr;
+        int64_t start = 0;
+        int numSamples = 0;
+        bool isPlaying = false;
+        int totalTracks = 0;
+    };
+
+    std::vector<std::thread> renderWorkers;
+    std::mutex renderWorkerMutex;
+    std::condition_variable renderWorkerCv;
+    RenderJob activeJob;
+    // High 32 bits carry the job generation; the low word carries the track
+    // count and the next track index. Packing the count as well means a late
+    // worker can decline a completed previous job without reading activeJob
+    // while the next job is being prepared.
+    // Tagging prevents a worker finishing the previous block from stealing
+    // work from the next block before it has observed the new generation.
+    std::atomic<uint64_t> jobNextTrackIndex { 0 };
+    std::atomic<int> jobRemaining { 0 };
+    std::atomic<uint64_t> jobGeneration { 0 };
+    std::atomic<bool> stopRenderWorkers { false };
+    std::atomic<bool> renderWorkersStarted { false };
+
+    std::atomic<double> lastBudgetUs { 0.0 };
+    std::atomic<double> smoothedRenderLoad { 0.0 };
+    std::atomic<double> peakRenderLoadValue { 0.0 };
+
+    std::mutex bounceMutex;
 };
 } // namespace tsov
