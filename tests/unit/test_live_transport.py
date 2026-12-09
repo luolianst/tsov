@@ -1167,15 +1167,20 @@ def test_stream_playhead_publishes_stereo_master_peaks(monkeypatch):
 
     transport._stream_playhead(_Client(), "p", 44100.0)
 
-    assert events == [(
-        "playhead",
-        {
-            "playhead": 0.5,
-            "playing": True,
-            "xruns": 0,
-            "masterPeak": 0.8,
-            "masterPeakL": 0.25,
-            "masterPeakR": 0.5,
-            "outputLatencySamples": 0,
-        },
-    )]
+    assert len(events) == 1
+    ev_name, ev_data = events[0]
+    assert ev_name == "playhead"
+    assert ev_data == {
+        "playhead": 0.5,
+        "playing": True,
+        "xruns": 0,
+        "masterPeak": 0.8,
+        "masterPeakL": 0.25,
+        "masterPeakR": 0.5,
+        "outputLatencySamples": 0,
+        "render_load": 0.0,
+        "peak_render_load": 0.0,
+        "overloaded_tracks": [],
+        "budget_us": 0.0,
+        "block_size": transport._block_size,
+    }

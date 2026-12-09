@@ -3,7 +3,7 @@
 import { t, initI18n, getLang, setLang } from './i18n.js';
 import { api } from './api.js';
 import { bus, connectEvents } from './events.js';
-import { KEYS_W, store, setState, setError, toast, setLiveSync, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, setSelection, splitPartner, setPartner, clearPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs, tempo, beatsPerBar, cycleFollowMode, setRowHeightPx, setLaneHeightMode, setWheelMode } from './state.js';
+import { KEYS_W, store, setState, setError, toast, setLiveSync, setLiveMetrics, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, setSelection, splitPartner, setPartner, clearPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs, tempo, beatsPerBar, cycleFollowMode, setRowHeightPx, setLaneHeightMode, setWheelMode } from './state.js';
 import { xOf } from './geom.js';
 import { bumpPlayheadMove } from './render/scheduler.js';
 import * as roll from './roll.js';
@@ -139,6 +139,29 @@ function syncEmptyHero() {
   if (hero) hero.hidden = !!store.project;
 }
 
+async function syncLiveSettings(project = store.project) {
+  try {
+    const currentProject = project || store.project;
+    const status = currentProject === store.project
+      ? await api.liveStatus(store.project)
+      : await api.liveStatus(currentProject);
+    const blockSize = [132, 256, 512].includes(Number(status && status.block_size))
+      ? Number(status.block_size)
+      : 256;
+    setLiveMetrics({
+      blockSize,
+      renderLoad: Number(status && status.render_load) || 0,
+      peakRenderLoad: Number(status && status.peak_render_load) || 0,
+      overloadedTracks: Array.isArray(status && status.overloaded_tracks)
+        ? status.overloaded_tracks
+        : [],
+      running: !!(status && status.running),
+    });
+    const select = $('set-live-block-size');
+    if (select) select.value = String(blockSize);
+  } catch (e) { /* status is advisory; playing remains available */ }
+}
+
 async function loadProjects(keep) {
   try {
     const r = await api.listProjects();
@@ -181,6 +204,7 @@ async function openProject(name) {
     chat.switchProject(name);
     /* P86j：后台预热实时宿主（失败静默）。 */
     api.prewarmLive(name).catch(() => {});
+    syncLiveSettings(name);
     /* 修正轮2：切工程 → 回到总谱视图（单轨态不带过去） */
     setViewMode('lanes');
     $('stage-head').hidden = true;
@@ -528,7 +552,7 @@ function boot() {
     pop.hidden = !show;
   }
   $('btn-menu-file').addEventListener('click', (e) => { e.stopPropagation(); toggleMenu(menuFile); });
-  $('btn-menu-set').addEventListener('click', (e) => { e.stopPropagation(); toggleMenu(menuSet); if (!menuSet.hidden) { loadRetentionSet(); loadLlmSet(); } });
+  $('btn-menu-set').addEventListener('click', (e) => { e.stopPropagation(); toggleMenu(menuSet); if (!menuSet.hidden) { loadRetentionSet(); loadLlmSet(); syncLiveSettings(); } });
   document.addEventListener('click', (e) => {
     if (!e.target.closest('.menu-pop') && !e.target.closest('.menu-btn')) closeMenus(null);
   });
@@ -544,7 +568,7 @@ function boot() {
   $('mi-export').addEventListener('click', () => { closeMenus(null); openExport(); });
   $('mi-fav').addEventListener('click', () => { closeMenus(null); doFavorite(); });
   $('mi-fav-restore').addEventListener('click', () => { closeMenus(null); openFavDlg(); });
-  $('mi-settings').addEventListener('click', () => { closeMenus(null); menuSet.hidden = false; loadRetentionSet(); loadLlmSet(); });
+  $('mi-settings').addEventListener('click', () => { closeMenus(null); menuSet.hidden = false; loadRetentionSet(); loadLlmSet(); syncLiveSettings(); });
 
   /* ---- UI v2.1 U5：首屏 Hero (P35) CTA 与音频自检 ---- */
   syncEmptyHero();
@@ -619,6 +643,32 @@ function boot() {
   }
   const setOut = $('set-out');
   if (setOut) setOut.addEventListener('change', () => toast(t('输出：') + setOut.value + t('（ASIO / 低延迟后续迭代）')));
+  const setLiveBlockSize = $('set-live-block-size');
+  if (setLiveBlockSize) {
+    setLiveBlockSize.value = String(store.liveBlockSize || 256);
+    setLiveBlockSize.addEventListener('change', async () => {
+      const val = Number(setLiveBlockSize.value);
+      try {
+        const result = await api.setLiveBlockSize(val);
+        if (result && result.ok === false) {
+          throw new Error(result.error || '');
+        }
+        const applied = Number(result && result.block_size) || val;
+        setLiveMetrics({ blockSize: applied, running: store.liveRunning });
+        store.liveBlockSize = applied;
+        if (result && result.pending_restart) {
+          toast(t('音频缓冲已切换为 {size} 样本（停止播放后生效）', { size: applied }));
+        } else if (result && result.restarted) {
+          toast(t('音频缓冲已切换为 {size} 样本（已重启生效）', { size: applied }));
+        } else {
+          toast(t('音频缓冲已切换为 {size} 样本', { size: applied }));
+        }
+      } catch (e) {
+        setLiveBlockSize.value = String(store.liveBlockSize || 256);
+        setError(t('音频缓冲切换失败：') + ((e && e.message) || e));
+      }
+    });
+  }
   const setWheelSel = $('set-wheel-mode');
   if (setWheelSel) {
     setWheelSel.value = store.wheelMode;
@@ -1735,6 +1785,7 @@ function boot() {
   for (const topic of ['playhead', 'view', 'viewmode', 'playing', 'state']) bus.on(topic, syncPlayheadDom);
 
   initWarnings($('warn-card'));   // P62a（10-14）：插件静音警告卡
+  syncLiveSettings();
 
   /* v0.2 批C 前段（R2 地基件）：拉一次参数注册表快照（前端同源的唯一来源；失败静默 → 回退内置） */
   api.meta().then((r) => { if (r && r.params) setMetaParams(r.params); }).catch(() => {});

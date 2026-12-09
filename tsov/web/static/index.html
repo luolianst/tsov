@@ -77,6 +77,13 @@
         <div class="set-group"><div class="sg-t" data-i18n>音频输出</div>
           <div class="set-row"><label data-i18n>输出</label><select id="set-out"><option data-i18n>系统共享（默认 · 零配置）</option></select></div>
           <div class="set-row"><label data-i18n>设备</label><span class="muted small" id="set-device" data-i18n>系统默认设备</span></div>
+          <div class="set-row"><label data-i18n>实时缓冲</label>
+            <select id="set-live-block-size" title="Live 音频缓冲块长（越小延迟越低，越大越抗过载）" data-i18n-title>
+              <option value="132" data-i18n>132 样本 (3.0 ms · 极限低延迟)</option>
+              <option value="256" data-i18n>256 样本 (5.8 ms · 推荐默认)</option>
+              <option value="512" data-i18n>512 样本 (11.6 ms · 高抗抖动)</option>
+            </select>
+          </div>
           <div class="set-hint" data-i18n>ASIO / 低延迟后续迭代（Q-UI-3）</div>
         </div>
         <div class="set-group"><div class="sg-t" data-i18n>外观</div>

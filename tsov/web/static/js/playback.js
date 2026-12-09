@@ -7,8 +7,9 @@ import { api } from './api.js';
 import { bus } from './events.js';
 import {
   KEYS_W, store, setPlayhead, setPlaying, setLoopOn, setMetronome,
-  setView, toast, setError, setMeter, resumeFollow,
+  setView, toast, setError, setMeter, setLiveMetrics, resumeFollow,
 } from './state.js';
+import { noteLiveLoad } from './warnings.js';
 
 let rafId = 0;
 let liveBase = 0;        // 最近一帧 SSE 播放头（秒）
@@ -333,6 +334,25 @@ export function init(opts) {
     const r = Number(d.masterPeakR);
     if (Number.isFinite(l) || Number.isFinite(r)) {
       updateMeter(Number.isFinite(l) ? l : 0, Number.isFinite(r) ? r : 0);
+    }
+    const renderLoad = Number(d.render_load);
+    const peakRenderLoad = Number(d.peak_render_load);
+    const budgetUs = Number(d.budget_us);
+    const blockSize = Number(d.block_size);
+    setLiveMetrics({
+      renderLoad: Number.isFinite(renderLoad) ? renderLoad : 0,
+      peakRenderLoad: Number.isFinite(peakRenderLoad) ? peakRenderLoad : 0,
+      overloadedTracks: Array.isArray(d.overloaded_tracks) ? d.overloaded_tracks : [],
+      blockSize: Number.isFinite(blockSize) ? blockSize : store.liveBlockSize,
+      running: true,
+    });
+    if (store.playing === 'host' && Number.isFinite(renderLoad)) {
+      noteLiveLoad({
+        project: store.project,
+        renderLoad,
+        overloadedTracks: Array.isArray(d.overloaded_tracks) ? d.overloaded_tracks : [],
+        budgetUs: Number.isFinite(budgetUs) ? budgetUs : 0,
+      });
     }
   });
 

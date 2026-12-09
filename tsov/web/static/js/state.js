@@ -34,6 +34,11 @@ export const store = {
   playhead: 0,
   playing: null,               // null | 'host'
   liveSync: { state: 'idle', pending_rev: 0, synced_rev: 0, error: null },
+  liveBlockSize: 256,
+  renderLoad: 0,
+  peakRenderLoad: 0,
+  overloadedTracks: [],
+  liveRunning: false,
   agentBusy: false,
   error: '',
   toast: '',
@@ -441,6 +446,29 @@ export function paramLabel(pid) {
 /* 高频直写（每帧；不 dispatch——UI 由 playback.js 直接刷 DOM，快照供 CDP 断言） */
 export function setMeter(m) {
   store.meter = m;
+}
+
+/* Live sidecar performance metrics (high frequency; snapshot-only, no UI dispatch). */
+export function setLiveMetrics(patch) {
+  const p = patch && typeof patch === 'object' ? patch : {};
+  if (p.blockSize != null) {
+    const blockSize = Number(p.blockSize);
+    if ([132, 256, 512].includes(blockSize)) store.liveBlockSize = blockSize;
+  }
+  if (p.renderLoad != null) {
+    const value = Number(p.renderLoad);
+    store.renderLoad = Number.isFinite(value) ? value : 0;
+  }
+  if (p.peakRenderLoad != null) {
+    const value = Number(p.peakRenderLoad);
+    store.peakRenderLoad = Number.isFinite(value) ? value : 0;
+  }
+  if (Array.isArray(p.overloadedTracks)) {
+    store.overloadedTracks = p.overloadedTracks
+      .map((track) => Number(track))
+      .filter((track) => Number.isInteger(track) && track >= 0);
+  }
+  if (p.running != null) store.liveRunning = !!p.running;
 }
 
 /* M-V8 E3 段2：处理链状态镜像（批量并入 + 广播；渲染在 chain.js） */
@@ -924,6 +952,13 @@ export function snapshot() {
     agentBusy: store.agentBusy,
     playing: store.playing,
     playhead: store.playhead,
+    live: {
+      blockSize: store.liveBlockSize || 256,
+      renderLoad: store.renderLoad || 0,
+      peakRenderLoad: store.peakRenderLoad || 0,
+      overloadedTracks: (store.overloadedTracks || []).slice(),
+      running: !!store.liveRunning,
+    },
     /* M-V8 E1：定位工具包快照（CDP 断言用） */
     loop: store.loop ? Object.assign({}, store.loop) : null,
     loopOn: store.loopOn,

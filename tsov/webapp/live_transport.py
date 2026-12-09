@@ -36,6 +36,7 @@ from ..host.live_editor import (
 )
 from ..host.params import effect_param_ranges
 from ..host.sfizz_state import ensure_sfizz_state
+from ..host.state import global_settings_path, set_global_settings
 from ..host.vst_worker import editor_state_path, note_editor_saved
 from ..midi.export import DRUM_BANK, GM_PROGRAMS
 from .helpers import score_duration
@@ -44,6 +45,42 @@ from .state import EventBus
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_SF2 = _REPO_ROOT / "vendor" / "soundfonts" / "FluidR3_GM.sf2"
 _DEFAULT_SFIZZ = Path("D:/VST3/sfizz.vst3")
+_LIVE_BLOCK_SIZES = frozenset({132, 256, 512})
+_DEFAULT_LIVE_BLOCK_SIZE = 256
+
+
+def get_global_settings() -> dict[str, Any]:
+    """Read the global settings file without raising on missing/corrupt data."""
+
+    try:
+        data = json.loads(global_settings_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _validated_live_block_size(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, float) and not value.is_integer():
+        return None
+    try:
+        size = int(value)
+    except (TypeError, ValueError):
+        return None
+    return size if size in _LIVE_BLOCK_SIZES else None
+
+
+def _resolve_live_block_size() -> int:
+    """Resolve env > global settings > 256, accepting only supported sizes."""
+
+    env_value = os.environ.get("TSOV_LIVE_BLOCK_SIZE")
+    if env_value is not None:
+        return _validated_live_block_size(env_value) or _DEFAULT_LIVE_BLOCK_SIZE
+    configured = _validated_live_block_size(
+        get_global_settings().get("live_block_size")
+    )
+    return configured or _DEFAULT_LIVE_BLOCK_SIZE
 
 
 class LiveUnsupported(RuntimeError):
@@ -368,6 +405,9 @@ class LiveTransport:
         self._loop: tuple[float, float] | None = None
         self._last_error = ""
         self._device_type = ""
+        self._block_size = _resolve_live_block_size()
+        self._pending_block_size: int | None = None
+        self._block_restart_inflight = False
         self._play_gen = 0        # stop() 只释放「本代」设备：新起播后到的 stop 不杀设备
         self._idle_timer: threading.Timer | None = None   # 停播后的常驻回收计时器
         self._metronome_enabled: bool = False
@@ -2112,7 +2152,8 @@ class LiveTransport:
 
         device = os.environ.get("TSOV_LIVE_DEVICE", "GP-50")
         sample_rate = float(os.environ.get("TSOV_LIVE_SAMPLE_RATE", "44100"))
-        block_size = int(os.environ.get("TSOV_LIVE_BLOCK_SIZE", "132"))
+        with self._session_lock:
+            block_size = int(self._block_size)
         last_exc: Exception | None = None
         client: HostClient | None = None
         for device_type in self._device_types():
@@ -2514,6 +2555,7 @@ class LiveTransport:
                 self._manifest_state_signatures = {}
                 self._selected = []
                 self._project_structure_signature = None
+                self._pending_block_size = None
                 self._live_sync_status = {
                     "state": "idle",
                     "pending_rev": 0,
@@ -2664,6 +2706,391 @@ class LiveTransport:
             # 旧版 sidecar / IPC 已断 → 退回整进程关闭（下次播放重建）
             self._shutdown_client(send_stop=False)
 
+    @staticmethod
+    def _live_metrics_from_state(
+        state: dict[str, Any],
+        *,
+        block_size: int,
+    ) -> dict[str, Any]:
+        def number(key: str) -> float:
+            try:
+                value = float(state.get(key, 0.0) or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+            return value if math.isfinite(value) else 0.0
+
+        raw_tracks = state.get("overloadedTracks")
+        overloaded: list[int] = []
+        if isinstance(raw_tracks, list):
+            for value in raw_tracks:
+                if isinstance(value, bool):
+                    continue
+                if isinstance(value, float) and not value.is_integer():
+                    continue
+                try:
+                    index = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if index not in overloaded:
+                    overloaded.append(index)
+        actual_block = _validated_live_block_size(
+            state.get("blockSize", state.get("block_size"))
+        )
+        return {
+            "render_load": number("renderLoad"),
+            "peak_render_load": number("peakRenderLoad"),
+            "overloaded_tracks": overloaded,
+            "budget_us": number("budgetUs"),
+            "block_size": actual_block or int(block_size),
+        }
+
+    @staticmethod
+    def _score_contains_vst2(score: Any) -> bool:
+        """Return True when an instrument/effect uses the unsupported VST2 graph path."""
+
+        if not hasattr(score, "tracks"):
+            return False
+
+        def is_vst2(value: object) -> bool:
+            text = str(value or "").strip().lower()
+            return text == "vst2" or text.startswith("vst2:")
+
+        def effects_contain_vst2(effects: object) -> bool:
+            if not isinstance(effects, list):
+                return False
+            return any(is_vst2(getattr(effect, "type", "")) for effect in effects)
+
+        for track in list(getattr(score, "tracks", None) or []):
+            instrument = getattr(track, "instrument", None)
+            if instrument is None:
+                continue
+            if is_vst2(getattr(instrument, "program", "")):
+                return True
+            if effects_contain_vst2(getattr(instrument, "effects", None)):
+                return True
+        for bus in list(getattr(score, "buses", None) or []):
+            if effects_contain_vst2(getattr(bus, "effects", None)):
+                return True
+        master = getattr(score, "master", None)
+        return bool(
+            master is not None
+            and effects_contain_vst2(getattr(master, "effects", None))
+        )
+
+    def status(self, project: Any | None = None) -> dict[str, Any]:
+        """Expose live-host health, load metrics and graph compatibility."""
+
+        with self._session_lock:
+            client = self._client
+            current_name = self._project_name
+            configured_block = int(self._block_size)
+            stopped = self._stop.is_set()
+        state: dict[str, Any] = {}
+        if client is not None:
+            try:
+                snapshot = client.state()
+                if isinstance(snapshot, dict):
+                    state = snapshot
+            except Exception:  # noqa: BLE001 -- status must remain observable when IPC is stale
+                state = {}
+        metrics = self._live_metrics_from_state(
+            state,
+            block_size=configured_block,
+        )
+        try:
+            sample_rate = int(
+                round(
+                    float(
+                        state.get(
+                            "sampleRate",
+                            getattr(client, "info", {}).get("sampleRate", 44100.0),
+                        )
+                        or 44100.0
+                    )
+                )
+            )
+        except (AttributeError, TypeError, ValueError):
+            sample_rate = 44100
+        running = client is not None
+        playing = (
+            bool(state.get("playing"))
+            if "playing" in state
+            else bool(running and not stopped)
+        )
+        graph_compatible = True
+        incompatible_reason: str | None = None
+        project_name = getattr(project, "name", None) if project is not None else None
+        if (
+            running
+            and project is not None
+            and current_name
+            and str(project_name or "") == current_name
+            and self._score_contains_vst2(getattr(project, "score", None))
+        ):
+            graph_compatible = False
+            incompatible_reason = "contains vst2 plugin"
+        return {
+            "running": running,
+            "project": current_name or None,
+            "playing": playing,
+            "block_size": configured_block,
+            "sample_rate": sample_rate,
+            "render_load": metrics["render_load"],
+            "peak_render_load": metrics["peak_render_load"],
+            "overloaded_tracks": metrics["overloaded_tracks"],
+            "budget_us": metrics["budget_us"],
+            "graph_compatible": graph_compatible,
+            "graph_incompatible_reason": incompatible_reason,
+        }
+
+    def _restart_for_block_size(self, project: Any, client: HostClient) -> None:
+        """Restart an idle sidecar while preserving project, loop and playhead state."""
+
+        with self._lifecycle_lock:
+            with self._session_lock:
+                if self._client is not client:
+                    raise RuntimeError("live sidecar changed before block-size restart")
+                if not self._stop.is_set():
+                    raise RuntimeError("cannot restart the live sidecar while playing")
+                block_size = int(self._block_size)
+                selected = list(self._selected)
+                loop = self._loop
+                metronome = self._metronome_enabled
+            previous: dict[str, Any] = {}
+            try:
+                snapshot = client.state()
+                if isinstance(snapshot, dict):
+                    previous = snapshot
+            except Exception:  # noqa: BLE001 -- restart remains best-effort
+                previous = {}
+            playhead = int(previous.get("playhead", 0) or 0)
+            self._save_editor_states_for_rebuild(client)
+            close_editors = getattr(client, "close_editor", None)
+            if callable(close_editors):
+                try:
+                    close_editors(all=True)
+                except Exception:  # noqa: BLE001
+                    pass
+            client.block_size = block_size
+            client.restart()
+            graph = score_to_graph(
+                project.score,
+                sample_rate=float(client.info.get("sampleRate", 44100.0)),
+            )
+            graph["tracks"] = [graph["tracks"][index] for index in selected]
+            client.load_graph(graph, revision=0)
+            if loop is not None:
+                sample_rate = float(client.info.get("sampleRate", 44100.0))
+                client.transport(
+                    "loop",
+                    start=int(round(loop[0] * sample_rate)),
+                    end=int(round(loop[1] * sample_rate)),
+                )
+            client.transport("seek", position=max(0, playhead))
+            client.set_metronome(
+                metronome,
+                tempo=float(project.score.tempo),
+                time_signature=str(project.score.time_signature),
+            )
+            project.attach_live(client)
+
+    def _apply_pending_block_size_now(self) -> None:
+        """Apply a playback-deferred block-size restart once the host is idle."""
+
+        with self._session_lock:
+            if self._block_restart_inflight:
+                return
+            pending = self._pending_block_size
+            if pending is None or self._client is None or not self._stop.is_set():
+                return
+            self._block_restart_inflight = True
+        try:
+            with self._session_lock:
+                project = self._project
+                if project is None or not self._stop.is_set():
+                    return
+            self._ensure_latest_live_sync(project)
+            with self._lifecycle_lock:
+                with self._session_lock:
+                    client = self._client
+                    project = self._project
+                    pending = self._pending_block_size
+                    if (
+                        pending is None
+                        or client is None
+                        or project is None
+                        or not self._stop.is_set()
+                    ):
+                        return
+                if _validated_live_block_size(getattr(client, "block_size", None)) != pending:
+                    self._restart_for_block_size(project, client)
+                with self._session_lock:
+                    self._pending_block_size = None
+                if not self._has_open_editor(client):
+                    self._schedule_release()
+        except Exception as exc:  # noqa: BLE001 -- keep pending and retry on next idle point
+            self._last_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            with self._session_lock:
+                self._block_restart_inflight = False
+
+    def _schedule_pending_block_size_restart(self) -> None:
+        with self._session_lock:
+            if (
+                self._pending_block_size is None
+                or self._block_restart_inflight
+                or not self._stop.is_set()
+            ):
+                return
+        threading.Thread(
+            target=self._apply_pending_block_size_now,
+            name="tsov-live-block-size-restart",
+            daemon=True,
+        ).start()
+
+    def set_block_size(self, block_size: int) -> dict[str, Any]:
+        """Persist the live block size and apply it now when the host is idle."""
+
+        size = _validated_live_block_size(block_size)
+        if size is None:
+            raise ValueError("block_size must be one of 132, 256, 512")
+        set_global_settings({"live_block_size": size})
+        with self._session_lock:
+            self._block_size = size
+            initial_client = self._client
+            project = self._project
+            playing = initial_client is not None and not self._stop.is_set()
+        if initial_client is None:
+            with self._session_lock:
+                self._pending_block_size = None
+            return {"ok": True, "block_size": size, "restarted": False}
+        if playing:
+            with self._session_lock:
+                self._pending_block_size = size
+            return {
+                "ok": True,
+                "block_size": size,
+                "restarted": False,
+                "pending_restart": True,
+            }
+        if project is None:
+            return {"ok": True, "block_size": size, "restarted": False}
+        try:
+            self._ensure_latest_live_sync(project)
+        except Exception as exc:  # noqa: BLE001 -- setting remains persisted for next start
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            with self._session_lock:
+                self._pending_block_size = size
+            return {
+                "ok": False,
+                "block_size": size,
+                "restarted": False,
+                "error": self._last_error,
+            }
+        with self._session_lock:
+            client = self._client
+            project = self._project
+            stopped = self._stop.is_set()
+        if client is None or project is None:
+            with self._session_lock:
+                self._pending_block_size = None
+            return {"ok": True, "block_size": size, "restarted": False}
+        if not stopped:
+            with self._session_lock:
+                self._pending_block_size = size
+            return {
+                "ok": True,
+                "block_size": size,
+                "restarted": False,
+                "pending_restart": True,
+            }
+        replaced_by_sync = client is not initial_client
+        if _validated_live_block_size(getattr(client, "block_size", None)) == size:
+            with self._session_lock:
+                self._pending_block_size = None
+            return {
+                "ok": True,
+                "block_size": size,
+                "restarted": replaced_by_sync,
+            }
+        with self._session_lock:
+            self._pending_block_size = size
+        try:
+            self._restart_for_block_size(project, client)
+        except RuntimeError as exc:
+            if str(exc) == "cannot restart the live sidecar while playing":
+                return {
+                    "ok": True,
+                    "block_size": size,
+                    "restarted": False,
+                    "pending_restart": True,
+                }
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            return {
+                "ok": False,
+                "block_size": size,
+                "restarted": False,
+                "error": self._last_error,
+            }
+        except Exception as exc:  # noqa: BLE001 -- keep the persisted setting visible
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            try:
+                with self._lifecycle_lock:
+                    self._shutdown_client(send_stop=False)
+                    self._ensure_client(project)
+            except Exception as recovery_exc:  # noqa: BLE001
+                self._last_error = (
+                    f"{type(exc).__name__}: {exc}; "
+                    f"recovery failed: {type(recovery_exc).__name__}: {recovery_exc}"
+                )
+            else:
+                with self._session_lock:
+                    self._pending_block_size = None
+                return {"ok": True, "block_size": size, "restarted": True}
+            return {
+                "ok": False,
+                "block_size": size,
+                "restarted": False,
+                "error": self._last_error,
+            }
+        with self._session_lock:
+            self._pending_block_size = None
+        return {"ok": True, "block_size": size, "restarted": True}
+
+    def bounce_offline(
+        self,
+        project: Any,
+        *,
+        out_wav: str,
+        stems_dir: str | None = None,
+        start: float = 0.0,
+        duration: float | None = None,
+        bit_depth: int = 16,
+        tracks: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """Render through the live graph, which retains in-process plugin state."""
+
+        if duration is not None:
+            duration = float(duration)
+            if not math.isfinite(duration) or duration <= 0:
+                raise ValueError("duration must be greater than zero")
+        start = float(start)
+        if not math.isfinite(start):
+            raise ValueError("start must be finite")
+        self._ensure_latest_live_sync(project)
+        with self._lifecycle_lock:
+            client = self._ensure_client(project)
+        if duration is None:
+            duration = max(0.001, float(score_duration(project.score, project.root)))
+        return client.offline_bounce(
+            str(out_wav),
+            stems_dir=str(stems_dir) if stems_dir is not None else None,
+            start=max(0.0, start),
+            duration=duration,
+            bit_depth=int(bit_depth),
+            tracks=list(tracks) if tracks is not None else None,
+        )
+
     # ---------------- transport ----------------
 
     def set_metronome(
@@ -2695,6 +3122,7 @@ class LiveTransport:
         loop: tuple[float, float] | None = None,
         metronome: bool | None = None,
     ) -> dict:
+        self._apply_pending_block_size_now()
         self._ensure_latest_live_sync(project)
         with self._lifecycle_lock:
             t0 = time.perf_counter()
@@ -2866,6 +3294,7 @@ class LiveTransport:
                 still_current = self._client is client
             if still_current:
                 self._schedule_idle_shutdown(client, gen)
+        self._schedule_pending_block_size_restart()
         return {"ok": True, "playhead": playhead_sec}
 
     def stop(
@@ -2920,6 +3349,7 @@ class LiveTransport:
                 still_current = self._client is client
             if still_current:
                 self._schedule_idle_shutdown(client, gen)
+        self._schedule_pending_block_size_restart()
         return {"ok": True}
 
     def invalidate(self, project_name: str = "") -> dict:
@@ -3743,12 +4173,16 @@ class LiveTransport:
                     self.bus.publish(project_name, "playback_stop", {
                         "mode": "live", "error": f"{type(exc).__name__}: {exc}",
                     })
+                    self._stop.set()
+                    self._schedule_pending_block_size_restart()
                 break
             if self._stop.is_set():
                 break
             if not state.get("playing"):
                 if not self._stop.is_set():
                     self.bus.publish(project_name, "playback_stop", {"mode": "live"})
+                    self._stop.set()
+                    self._schedule_pending_block_size_restart()
                 break
             playhead = float(state.get("playhead", 0)) / sample_rate
             latency = float(state.get("outputLatencySamples", 0) or 0) / sample_rate
@@ -3762,6 +4196,10 @@ class LiveTransport:
                 playhead = float(loop[0])
             if self._stop.is_set():
                 break
+            metrics = self._live_metrics_from_state(
+                state,
+                block_size=self._block_size,
+            )
             self.bus.publish(project_name, "playhead", {
                 "playhead": round(max(0.0, playhead), 6),
                 "playing": True,
@@ -3774,6 +4212,11 @@ class LiveTransport:
                     state.get("masterPeakR", state.get("masterPeak", 0.0))
                 ),
                 "outputLatencySamples": int(state.get("outputLatencySamples", 0) or 0),
+                "render_load": metrics["render_load"],
+                "peak_render_load": metrics["peak_render_load"],
+                "overloaded_tracks": metrics["overloaded_tracks"],
+                "budget_us": metrics["budget_us"],
+                "block_size": metrics["block_size"],
             })
             next_tick += 1.0 / 30.0
             delay = next_tick - time.monotonic()

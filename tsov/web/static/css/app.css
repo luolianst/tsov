@@ -1330,6 +1330,10 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .warn-card .warn-hint { color: var(--muted); margin-top: 2px; }
 .warn-card .warn-ft { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
 .warn-card .warn-ft button { font-size: var(--fs-sm); padding: 2px 10px; }
+.warn-card .warn-section + .warn-section { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+.warn-card .warn-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+.warn-card .warn-actions button { font-size: var(--fs-sm); padding: 2px 8px; }
+#set-live-block-size { min-width: 218px; }
 
 /* ============ UI v2.1 U3：GPU DOM 播放头层 ============ */
 .stage-playhead {

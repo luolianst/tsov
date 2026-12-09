@@ -1,11 +1,15 @@
 /* warnings.js —— 插件静音警告卡（播放 / 导出拦截共用）。
    编辑器入口统一走命令层；live 多窗口关窗时同步状态回工程。 */
 import { t } from './i18n.js';
-import { store, toast } from './state.js';
+import { store, toast, setLiveMetrics } from './state.js';
 import { api } from './api.js';
 import { bus } from './events.js';
 
 let el = null;
+let liveOverloadNotice = null;
+let liveLoadProject = '';
+let liveLoadStreak = 0;
+const liveLoadNotifiedAt = new Map();
 
 export function showWarnings(list) {
   store.warnings = Array.isArray(list) ? list.slice() : [];
@@ -14,45 +18,159 @@ export function showWarnings(list) {
 
 function clearWarnings() { showWarnings([]); }
 
+/** Track consecutive overloaded playhead frames and surface one actionable card. */
+export function noteLiveLoad({ project, renderLoad, overloadedTracks } = {}) {
+  const name = String(project || '');
+  const load = Number(renderLoad);
+  if (!name || !Number.isFinite(load) || load < 0.90) {
+    liveLoadStreak = 0;
+    return;
+  }
+  if (name !== liveLoadProject) {
+    liveLoadProject = name;
+    liveLoadStreak = 0;
+  }
+  liveLoadStreak++;
+  if (liveLoadStreak < 2) return;
+  const now = Date.now();
+  if (now - Number(liveLoadNotifiedAt.get(name) || 0) < 30_000) return;
+  liveLoadNotifiedAt.set(name, now);
+  liveLoadStreak = 0;
+  liveOverloadNotice = {
+    project: name,
+    renderLoad: load,
+    tracks: Array.from(new Set(
+      (Array.isArray(overloadedTracks) ? overloadedTracks : [])
+        .map((track) => Number(track))
+        .filter((track) => Number.isInteger(track) && track >= 0)
+    )),
+  };
+  render();
+}
+
+async function freezeOverloadedTrack() {
+  const notice = liveOverloadNotice;
+  if (
+    !notice
+    || !notice.project
+    || notice.project !== store.project
+    || !notice.tracks.length
+  ) return;
+  const trackIdx = notice.tracks[0];
+  try {
+    await api.freeze(store.project, trackIdx, false);
+    setLiveMetrics({
+      overloadedTracks: notice.tracks.filter((track) => track !== trackIdx),
+    });
+    liveOverloadNotice = null;
+    render();
+    toast(t('已冻结过载轨：轨 {index}', { index: trackIdx }));
+  } catch (e) {
+    toast(t('冻结失败：') + ((e && e.message) || e));
+  }
+}
+
+async function enlargeLiveBuffer() {
+  try {
+    const result = await api.setLiveBlockSize(512);
+    if (result && result.ok === false) {
+      throw new Error(result.error || '');
+    }
+    const blockSize = Number(result && result.block_size) || 512;
+    setLiveMetrics({ blockSize });
+    const select = document.querySelector('#set-live-block-size');
+    if (select) select.value = String(blockSize);
+    liveOverloadNotice = null;
+    render();
+    toast(t('已调大音频缓冲到 512 样本。'));
+  } catch (e) {
+    toast(t('调节音频缓冲失败：') + ((e && e.message) || e));
+  }
+}
+
 function render() {
   if (!el) return;
   const ws = store.warnings || [];
-  el.hidden = !ws.length;
-  if (!ws.length) { el.innerHTML = ''; return; }
+  el.hidden = !ws.length && !liveOverloadNotice;
+  if (el.hidden) { el.innerHTML = ''; return; }
   el.innerHTML = '';
-  const hd = document.createElement('div');
-  hd.className = 'warn-hd';
-  hd.textContent = '⚠ ' + t('插件无输出提醒');
-  el.appendChild(hd);
-  for (const w of ws) {
+  if (liveOverloadNotice) {
+    const section = document.createElement('div');
+    section.className = 'warn-section';
+    const hd = document.createElement('div');
+    hd.className = 'warn-hd';
+    hd.textContent = '⚠ ' + t('实时渲染负载过高');
+    section.appendChild(hd);
     const row = document.createElement('div');
     row.className = 'warn-row';
-    row.textContent = t('「{name}」{plugin}：有音符但无输出（{n} 音符）', {
-      name: w.name || ('track ' + w.track),
-      plugin: w.plugin_name || w.plugin || '',
-      n: w.notes_count || 0,
+    row.textContent = t('当前渲染负载 {load}%，已连续两帧超过安全阈值。', {
+      load: Math.round((Number(liveOverloadNotice.renderLoad) || 0) * 100),
     });
-    if (w.hint) {
-      const hint = document.createElement('div');
-      hint.className = 'warn-hint';
-      hint.textContent = w.hint;
-      row.appendChild(hint);
-    }
-    el.appendChild(row);
+    const hint = document.createElement('div');
+    hint.className = 'warn-hint';
+    hint.textContent = t('渲染负载回落后可继续工作；也可先冻结重载轨或增大音频缓冲。');
+    row.appendChild(hint);
+    const actions = document.createElement('div');
+    actions.className = 'warn-actions';
+    const bFreeze = document.createElement('button');
+    bFreeze.id = 'warn-freeze-overload';
+    bFreeze.textContent = t('冻结过载轨');
+    bFreeze.disabled = !liveOverloadNotice.tracks.length;
+    bFreeze.title = liveOverloadNotice.tracks.length
+      ? t('冻结首个过载轨（走命令层，保留工程可恢复性）')
+      : t('实时宿主尚未报告具体过载轨');
+    const bBuffer = document.createElement('button');
+    bBuffer.id = 'warn-buffer-512';
+    bBuffer.textContent = t('调大缓冲 (512)');
+    bBuffer.title = t('立即把实时音频缓冲调到 512 样本，降低过载风险');
+    const bDismiss = document.createElement('button');
+    bDismiss.id = 'warn-overload-close';
+    bDismiss.textContent = t('忽略');
+    actions.appendChild(bFreeze);
+    actions.appendChild(bBuffer);
+    actions.appendChild(bDismiss);
+    row.appendChild(actions);
+    section.appendChild(row);
+    el.appendChild(section);
   }
-  const ft = document.createElement('div');
-  ft.className = 'warn-ft';
-  const bOpen = document.createElement('button');
-  bOpen.id = 'warn-open';
-  bOpen.textContent = t('打开插件界面');
-  bOpen.disabled = !ws.some((w) => typeof w.track === 'number');
-  bOpen.title = t('打开该轨的插件界面（实时宿主中修改参数直接生效，无需重渲）');
-  const bClose = document.createElement('button');
-  bClose.id = 'warn-close';
-  bClose.textContent = t('忽略');
-  ft.appendChild(bOpen);
-  ft.appendChild(bClose);
-  el.appendChild(ft);
+  if (ws.length) {
+    const section = document.createElement('div');
+    section.className = 'warn-section';
+    const hd = document.createElement('div');
+    hd.className = 'warn-hd';
+    hd.textContent = '⚠ ' + t('插件无输出提醒');
+    section.appendChild(hd);
+    for (const w of ws) {
+      const row = document.createElement('div');
+      row.className = 'warn-row';
+      row.textContent = t('「{name}」{plugin}：有音符但无输出（{n} 音符）', {
+        name: w.name || ('track ' + w.track),
+        plugin: w.plugin_name || w.plugin || '',
+        n: w.notes_count || 0,
+      });
+      if (w.hint) {
+        const hint = document.createElement('div');
+        hint.className = 'warn-hint';
+        hint.textContent = w.hint;
+        row.appendChild(hint);
+      }
+      section.appendChild(row);
+    }
+    const ft = document.createElement('div');
+    ft.className = 'warn-ft';
+    const bOpen = document.createElement('button');
+    bOpen.id = 'warn-open';
+    bOpen.textContent = t('打开插件界面');
+    bOpen.disabled = !ws.some((w) => typeof w.track === 'number');
+    bOpen.title = t('打开该轨的插件界面（实时宿主中修改参数直接生效，无需重渲）');
+    const bClose = document.createElement('button');
+    bClose.id = 'warn-close';
+    bClose.textContent = t('忽略');
+    ft.appendChild(bOpen);
+    ft.appendChild(bClose);
+    section.appendChild(ft);
+    el.appendChild(section);
+  }
 }
 
 /* ---- P62b / W3：打开插件界面（乐器 + VST3 效果器，live 多窗口边播边调） ---- */
@@ -61,6 +179,7 @@ let watchTimer = 0;
 let settledOpenCount = 0;
 let pendingOpenCount = 0;
 let knownClosedEpoch = 0;
+let lastWorkerTarget = null;
 const seenLiveWindows = new Map();
 
 function liveWinKey(w) {
@@ -204,12 +323,14 @@ async function openEditorCommand(label, ops, liveHint) {
 async function openEditorFor(ws) {
   const w = ws.find((x) => typeof x.track === 'number');
   if (!w) return;
+  lastWorkerTarget = { track: w.track };
   await openPluginEditor(w.track);
 }
 
 /* P62b-5a（c+）：vst3 音源轨常驻开窗入口 */
 export async function openPluginEditor(trackIndex) {
   if (typeof trackIndex !== 'number' || !store.project) return;
+  lastWorkerTarget = { track: trackIndex };
   await openEditorCommand(
     t('打开插件界面'),
     [{ op: 'open_instrument_editor', track: trackIndex }],
@@ -301,6 +422,17 @@ function startEditorWatch(isSettled) {
         }
         stopEditorWatch();
         const payload = { mode: 'worker', plugin: r.plugin || null, state_path: r.state_path || null };
+        if (payload.state_path && store.project && lastWorkerTarget && typeof lastWorkerTarget.track === 'number') {
+          try {
+            await api.syncEditorState(store.project, {
+              target: 'instrument',
+              track: lastWorkerTarget.track,
+              fx_index: 0,
+              state_path: payload.state_path,
+            });
+          } catch (e) { /* 静默：可能已由命令层/下次 flush 同步 */ }
+        }
+        lastWorkerTarget = null;
         /* S2.7 G1：P62b 关窗已保存 state；若 live sidecar 在跑，重启并加载同一 state。 */
         if (payload.plugin && payload.state_path && store.project) {
           try { await api.reloadLiveState(store.project, payload.plugin, payload.state_path); } catch (e) { /* 静默：live 未运行时无需重载 */ }
@@ -314,10 +446,19 @@ function startEditorWatch(isSettled) {
 export function initWarnings(root) {
   el = root;
   if (!el) return;
+  bus.on('state', () => {
+    if (liveOverloadNotice && liveOverloadNotice.project !== store.project) {
+      liveOverloadNotice = null;
+      render();
+    }
+  });
   el.addEventListener('click', (e) => {
     const id = e.target && e.target.id;
     if (id === 'warn-close') clearWarnings();
     if (id === 'warn-open') openEditorFor(store.warnings || []);
+    if (id === 'warn-overload-close') { liveOverloadNotice = null; render(); }
+    if (id === 'warn-freeze-overload') freezeOverloadedTrack();
+    if (id === 'warn-buffer-512') enlargeLiveBuffer();
   });
   render();
 }

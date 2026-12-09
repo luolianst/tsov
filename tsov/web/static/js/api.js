@@ -93,6 +93,10 @@ export const api = {
     { plugin, state_path: statePath }),
   /* W3：live 多窗口编辑器关窗 state → EditBatch 写回工程 + 免重启缓存失效 */
   syncEditorState: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/live/sync-editor-state', body || {}),
+  liveStatus: (project) => req('/api/live/status' + (project ? '?project=' + encodeURIComponent(project) : '')),
+  setLiveBlockSize: (blockSize) => post('/api/live/block-size', { block_size: Number(blockSize) }),
+  liveBounce: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/live/bounce', body || {}),
+  openLiveEditor: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/live/open-editor', body || {}),
   play: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/play', body || {}),
   setMetronome: (name, enabled) => post('/api/projects/' + encodeURIComponent(name) + '/metronome', { enabled: !!enabled }),
   playPause: (name) => post('/api/projects/' + encodeURIComponent(name) + '/play/pause', {}),

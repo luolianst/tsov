@@ -56,6 +56,33 @@ class SeekIn(BaseModel):
     position: float = 0.0
 
 
+class LiveBlockSizeIn(BaseModel):
+    """Live sidecar audio block size (samples)."""
+
+    block_size: int
+
+
+class LiveBounceIn(BaseModel):
+    """Offline bounce through a live host that already has plugins mounted."""
+
+    out_wav: str = ""
+    stems_dir: str | None = None
+    start: float = 0.0
+    duration: float | None = None
+    bit_depth: int = 16
+    tracks: list[int] | None = None
+
+
+class LiveOpenEditorIn(BaseModel):
+    """Open a live instrument/effect editor and optionally watch until close."""
+
+    track: int = 0
+    fx: int | None = None
+    wait_close: bool = True
+    sync_wait: bool = False
+    timeout: float = 150.0
+
+
 class ReloadStateIn(BaseModel):
     """S2.7 G1：插件编辑器关窗 state → sidecar 重载。"""
 

@@ -2,21 +2,268 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, HTTPException
 
-from ..live_transport import LiveSyncError, LiveUnsupported
+from ..live_transport import (
+    LiveEditorError,
+    LiveEditorUnavailable,
+    LiveSyncError,
+    LiveUnsupported,
+)
 from ...host.command import EditBatch
 from ...host.host_client import HostError
 from ..helpers import project_state
-from ..models import MetronomeIn, PlayIn, ReloadStateIn, SeekIn, SyncEditorStateIn
+from ..models import (
+    LiveBlockSizeIn,
+    LiveBounceIn,
+    LiveOpenEditorIn,
+    MetronomeIn,
+    PlayIn,
+    ReloadStateIn,
+    SeekIn,
+    SyncEditorStateIn,
+)
 from ..state import WebState
+
+
+def _resolve_live_path(
+    state: WebState,
+    proj: Any,
+    raw: str | None,
+    *,
+    default: Path | None = None,
+) -> Path:
+    """Resolve a live artifact path while keeping it inside project/output roots."""
+
+    value = str(raw or "").strip()
+    candidate = Path(value).expanduser() if value else default
+    if candidate is None:
+        raise HTTPException(400, "路径不能为空")
+    try:
+        if not candidate.is_absolute():
+            candidate = Path(proj.root) / candidate
+        resolved = candidate.resolve()
+        project_root = Path(proj.root).resolve()
+        output_root = Path(state.output_dir).resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(400, f"非法路径：{raw!r}") from exc
+    allowed = (
+        resolved == project_root
+        or project_root in resolved.parents
+        or resolved == output_root
+        or output_root in resolved.parents
+    )
+    if not allowed:
+        raise HTTPException(400, f"路径必须位于工程目录或 output/ 内：{raw!r}")
+    return resolved
+
+
+def _persist_editor_state(
+    state: WebState,
+    proj: Any,
+    *,
+    target: str,
+    track: int,
+    fx_index: int,
+    state_path: str,
+) -> dict:
+    """Persist a closed editor state through EditBatch and hot-sync the sidecar."""
+
+    normalized = str(target or "instrument").strip().lower()
+    path_text = str(state_path or "").strip()
+    if not path_text:
+        raise HTTPException(400, "state_path 不能为空")
+    state_file = Path(path_text).expanduser()
+    if not state_file.is_absolute():
+        state_file = Path(proj.root) / state_file
+    path_text = str(state_file.resolve())
+
+    batch = EditBatch(label="sync_editor_state")
+    sync_target = ""
+    if normalized in ("instrument", "track"):
+        batch.add(
+            "save_instrument_state",
+            track=int(track),
+            value={"kind": "state", "state_path": path_text},
+        )
+        sync_target = "instrument"
+    elif normalized in ("effect", "track_effect"):
+        batch.add(
+            "set_effect_state",
+            track=int(track),
+            index=int(fx_index),
+            value={
+                "target": "track",
+                "index": int(fx_index),
+                "state_path": path_text,
+            },
+        )
+        sync_target = "effect"
+    elif normalized in ("master", "master_effect"):
+        batch.add(
+            "set_effect_state",
+            track=0,
+            index=int(fx_index),
+            value={
+                "target": "master",
+                "index": int(fx_index),
+                "state_path": path_text,
+            },
+        )
+        sync_target = "master"
+    else:
+        raise HTTPException(
+            400,
+            f"未知 target：{target!r}（instrument / track / master）",
+        )
+
+    result = proj.apply_batch(batch, commit_message="同步插件编辑器状态", source="user")
+    if int(result.get("applied") or 0) == 0:
+        raise HTTPException(400, "；".join(result.get("errors") or ["编辑器状态未写回"]))
+    try:
+        synced = state.live.sync_editor_state(
+            proj,
+            sync_target,
+            int(track),
+            int(fx_index),
+            path_text,
+        )
+    except Exception as exc:  # noqa: BLE001 - preserve score, surface IPC/plugin error
+        raise HTTPException(
+            409,
+            f"编辑器状态同步失败：{type(exc).__name__}: {exc}",
+        ) from exc
+    if not synced.get("ok"):
+        raise HTTPException(400, str(synced.get("reason") or "编辑器状态同步失败"))
+    if result.get("changed"):
+        state.bus.publish(proj.name, "state_updated", project_state(proj))
+    return {
+        **synced,
+        "score_changed": bool(result.get("changed")),
+        "state": proj.score.to_dict(),
+    }
+
+
+def _window_matches(
+    window: dict[str, Any],
+    opened: dict[str, Any],
+    *,
+    track: int,
+    fx: int | None,
+) -> bool:
+    for key in ("window_uid", "slot_uid"):
+        expected = str(opened.get(key) or "").strip()
+        if expected and expected == str(window.get(key) or "").strip():
+            return True
+    target = str(opened.get("target") or "instrument").strip()
+    raw_target = str(window.get("target") or "").strip()
+    target_ok = (
+        (target == "instrument" and raw_target == "track")
+        or (target == "effect" and raw_target == "effect")
+        or target == raw_target
+    )
+    if not target_ok:
+        return False
+    raw_track = window.get("score_track", window.get("track", -1))
+    try:
+        actual_track = int(raw_track)
+    except (TypeError, ValueError):
+        actual_track = -1
+    if actual_track != int(track):
+        return False
+    if fx is None:
+        return True
+    raw_fx = window.get("fx_index", -1)
+    try:
+        actual_fx = int(raw_fx)
+    except (TypeError, ValueError):
+        actual_fx = -1
+    return actual_fx == int(fx)
+
+
+def _watch_editor_close(
+    state: WebState,
+    proj: Any,
+    opened: dict[str, Any],
+    body: LiveOpenEditorIn,
+) -> dict[str, Any]:
+    target = "instrument" if body.fx is None else "effect"
+    track = int(opened.get("score_track", body.track) or 0)
+    fx_index = int(opened.get("fx_index", body.fx or 0) or 0)
+    started_at = time.monotonic()
+    deadline = started_at + max(0.0, float(body.timeout))
+    settle_until = started_at + 1.5
+    seen = False
+    while time.monotonic() < deadline:
+        try:
+            status = state.live.editor_status(proj.name)
+        except Exception:  # noqa: BLE001 -- poll retries until timeout
+            time.sleep(0.2)
+            continue
+        if status.get("syncing"):
+            time.sleep(0.2)
+            continue
+        windows = [
+            dict(window)
+            for window in (status.get("windows") or [])
+            if isinstance(window, dict)
+        ]
+        matched = any(
+            _window_matches(window, opened, track=track, fx=body.fx)
+            for window in windows
+        )
+        if matched:
+            seen = True
+        elif seen or not status.get("open"):
+            if not seen and time.monotonic() < settle_until:
+                time.sleep(0.2)
+                continue
+            state_path = str(opened.get("state_path") or "").strip()
+            persisted = False
+            if state_path:
+                try:
+                    current_project = state.get_project(proj.name)
+                    _persist_editor_state(
+                        state,
+                        current_project,
+                        target=target,
+                        track=track,
+                        fx_index=fx_index,
+                        state_path=state_path,
+                    )
+                    persisted = True
+                except Exception:  # noqa: BLE001 -- one close event, no duplicate commits
+                    return {"closed": True, "persisted": False, "state_path": state_path}
+            return {"closed": True, "persisted": persisted, "state_path": state_path}
+        time.sleep(0.2)
+    return {"closed": False, "persisted": False, "timed_out": True}
 
 
 def register(app: FastAPI) -> None:
     def st() -> WebState:
         return app.state.tsov
+
+    @app.get("/api/live/status")
+    def live_status(project: str | None = None) -> dict:
+        state = st()
+        proj = state.get_project(project) if project else None
+        return state.live.status(project=proj)
+
+    @app.post("/api/live/block-size")
+    def live_block_size(body: LiveBlockSizeIn) -> dict:
+        if body.block_size not in (132, 256, 512):
+            raise HTTPException(400, "block_size 必须为 132、256 或 512")
+        try:
+            return st().live.set_block_size(body.block_size)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except HostError as exc:
+            raise HTTPException(502, f"实时宿主重启失败：{exc}") from exc
 
     @app.post("/api/projects/{name}/play")
     def play(name: str, body: PlayIn | None = None) -> dict:
@@ -84,6 +331,71 @@ def register(app: FastAPI) -> None:
         proj = st().get_project(name)
         return st().live.prewarm(proj)
 
+    @app.post("/api/projects/{name}/live/bounce")
+    def live_bounce(name: str, body: LiveBounceIn) -> dict:
+        """Offline bounce through the live sidecar so mounted plugin state is reused."""
+
+        state = st()
+        proj = state.get_project(name)
+        default_out = Path(proj.root) / ".render-cache" / "live_bounce.wav"
+        out_wav = _resolve_live_path(state, proj, body.out_wav, default=default_out)
+        stems_dir = (
+            _resolve_live_path(state, proj, body.stems_dir)
+            if str(body.stems_dir or "").strip()
+            else None
+        )
+        try:
+            return state.live.bounce_offline(
+                proj,
+                out_wav=str(out_wav),
+                stems_dir=str(stems_dir) if stems_dir is not None else None,
+                start=float(body.start),
+                duration=body.duration,
+                bit_depth=int(body.bit_depth),
+                tracks=body.tracks,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except (LiveSyncError, LiveEditorError) as exc:
+            raise HTTPException(409, f"实时宿主同步失败：{exc}") from exc
+        except HostError as exc:
+            raise HTTPException(502, f"实时宿主离线导出失败：{exc}") from exc
+
+    @app.post("/api/projects/{name}/live/open-editor")
+    def live_open_editor(name: str, body: LiveOpenEditorIn) -> dict:
+        """Open a live editor and optionally persist state after it is closed."""
+
+        state = st()
+        proj = state.get_project(name)
+        try:
+            if body.fx is None:
+                opened = state.live.open_instrument_editor(proj.score, int(body.track))
+            else:
+                opened = state.live.open_effect_editor(
+                    proj.score,
+                    "track",
+                    int(body.track),
+                    int(body.fx),
+                )
+        except (LiveUnsupported, LiveEditorUnavailable, LiveSyncError, HostError) as exc:
+            raise HTTPException(409, f"无法打开实时编辑器：{exc}") from exc
+        except LiveEditorError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not isinstance(opened, dict):
+            raise HTTPException(502, "实时宿主未返回编辑器状态")
+        if not body.wait_close:
+            return {**opened, "wait_close": False, "watch_started": False}
+        if body.sync_wait:
+            watch_result = _watch_editor_close(state, proj, dict(opened), body)
+            return {**opened, **watch_result, "wait_close": True, "watch_started": False}
+        threading.Thread(
+            target=_watch_editor_close,
+            args=(state, proj, dict(opened), body),
+            name=f"tsov-live-editor-watch-{name}",
+            daemon=True,
+        ).start()
+        return {**opened, "wait_close": True, "watch_started": True}
+
     @app.post("/api/projects/{name}/live/reload-state")
     def reload_state(name: str, body: ReloadStateIn) -> dict:
         """G1：插件编辑器关窗保存的 state → 更新 manifest 并重启 sidecar。"""
@@ -98,77 +410,16 @@ def register(app: FastAPI) -> None:
         the in-process plugin, so no PID restart is needed.
         """
 
-        state = st()
-        proj = state.get_project(name)
-        target = str(body.target or "instrument").strip().lower()
+        proj = st().get_project(name)
         fx_index = int(body.fx_index if body.fx_index is not None else body.index)
-        state_path = str(body.state_path or "").strip()
-        if not state_path:
-            raise HTTPException(400, "state_path 不能为空")
-        state_file = Path(state_path).expanduser()
-        if not state_file.is_absolute():
-            state_file = proj.root / state_file
-        state_path = str(state_file.resolve())
-
-        batch = EditBatch(label="sync_editor_state")
-        sync_target = ""
-        if target in ("instrument", "track"):
-            track = int(body.track)
-            batch.add(
-                "save_instrument_state",
-                track=track,
-                value={"kind": "state", "state_path": state_path},
-            )
-            sync_target = "instrument"
-        elif target in ("effect", "track_effect"):
-            track = int(body.track)
-            batch.add(
-                "set_effect_state",
-                track=track,
-                index=fx_index,
-                value={
-                    "target": "track",
-                    "index": fx_index,
-                    "state_path": state_path,
-                },
-            )
-            sync_target = "effect"
-        elif target in ("master", "master_effect"):
-            batch.add(
-                "set_effect_state",
-                track=0,
-                index=fx_index,
-                value={
-                    "target": "master",
-                    "index": fx_index,
-                    "state_path": state_path,
-                },
-            )
-            sync_target = "master"
-        else:
-            raise HTTPException(
-                400,
-                f"未知 target：{body.target!r}（instrument / track / master）",
-            )
-
-        result = proj.apply_batch(batch, commit_message="同步插件编辑器状态", source="user")
-        if int(result.get("applied") or 0) == 0:
-            raise HTTPException(400, "；".join(result.get("errors") or ["编辑器状态未写回"]))
-        try:
-            synced = state.live.sync_editor_state(
-                proj,
-                sync_target,
-                int(body.track),
-                fx_index,
-                state_path,
-            )
-        except Exception as exc:  # noqa: BLE001 - preserve score, surface IPC/plugin error
-            raise HTTPException(409, f"编辑器状态同步失败：{type(exc).__name__}: {exc}") from exc
-        if not synced.get("ok"):
-            raise HTTPException(400, str(synced.get("reason") or "编辑器状态同步失败"))
-        if result.get("changed"):
-            state.bus.publish(name, "state_updated", project_state(proj))
-        return {**synced, "score_changed": bool(result.get("changed")), "state": proj.score.to_dict()}
+        return _persist_editor_state(
+            st(),
+            proj,
+            target=body.target,
+            track=int(body.track),
+            fx_index=fx_index,
+            state_path=body.state_path,
+        )
 
     @app.post("/api/projects/{name}/play/stop")
     def play_stop(

@@ -127,15 +127,28 @@ class HostClient:
             self.graph_rev = int(self.info["graph_rev"])
         return self.info
 
-    def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
+    def request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> Any:
         if self.sock is None or self._reader is None:
             raise HostError("host is not connected")
+        effective_timeout = 30.0 if timeout is None else float(timeout)
+        if effective_timeout <= 0:
+            raise HostError("request timeout must be greater than zero")
         self._next_id += 1
         request_id = self._next_id
         payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}}
         with self._io_lock:
-            self.sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-            line = self._reader.readline()
+            self.sock.settimeout(effective_timeout)
+            try:
+                self.sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+                line = self._reader.readline()
+            finally:
+                self.sock.settimeout(30.0)
         if not line:
             raise HostError("host closed the IPC connection")
         response = json.loads(line)
@@ -395,6 +408,32 @@ class HostClient:
             "set_effect_bypass",
             request,
         )
+
+    def offline_bounce(
+        self,
+        out_wav: str,
+        *,
+        stems_dir: str | None = None,
+        start: float = 0.0,
+        duration: float | None = None,
+        bit_depth: int = 16,
+        tracks: list[int] | None = None,
+        timeout: float = 180.0,
+    ) -> dict[str, Any]:
+        """Render through the already-mounted live host graph."""
+
+        params: dict[str, Any] = {
+            "out_wav": str(out_wav),
+            "start": float(start),
+            "bit_depth": int(bit_depth),
+        }
+        if stems_dir is not None:
+            params["stems_dir"] = str(stems_dir)
+        if duration is not None:
+            params["duration"] = float(duration)
+        if tracks is not None:
+            params["tracks"] = [int(track) for track in tracks]
+        return self.request("offline_bounce", params, timeout=timeout)
 
     def shutdown(self) -> None:
         if self.sock is not None:
