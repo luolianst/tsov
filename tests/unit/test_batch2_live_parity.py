@@ -123,7 +123,14 @@ def test_p129_and_p116_host_accepts_20_tracks_and_overwrites_same_wav(tmp_path):
 
     client = HostClient(m_path, port=_free_port(), device="null", sample_rate=48000.0, block_size=256)
     try:
-        client.start(timeout=30.0)
+        info = client.start(timeout=30.0)
+        startup_timing = info.get("startup_timing")
+        assert isinstance(startup_timing, dict), info
+        assert startup_timing["total_ms"] >= 0.0
+        assert startup_timing["tracks_ms"] >= 0.0
+        assert startup_timing["open_ms"] >= 0.0
+        assert len(startup_timing["tracks"]) == n_tracks
+        assert all(item["type"] == "sf2" and item["ms"] >= 0.0 for item in startup_timing["tracks"])
         client.load_graph(score_to_graph(score, sample_rate=48000.0))
 
         # 第一次 bounce：16-bit 0.4s

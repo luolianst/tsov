@@ -598,6 +598,7 @@ def test_device_fallback_to_shared(tmp_path, monkeypatch):
         def load_graph(self, graph, revision=0):
             self.revision = revision
 
+    monkeypatch.setenv("TSOV_LIVE_DEVICE_TYPE", "Exclusive")
     monkeypatch.setattr(lt, "HostClient", _FakeClient)
     _FakeClient.attempts = []
     transport = lt.LiveTransport(EventBus())

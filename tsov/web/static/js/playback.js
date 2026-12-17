@@ -127,6 +127,7 @@ export function seekTo(tSec) {
     liveSeen = true;
     api.seek(store.project, v).catch(() => {});
   }
+  bus.dispatch('user_seek', v);
 }
 
 /** 回零点（Home）。 */
@@ -173,6 +174,7 @@ export async function stopAll() {
   isPaused = false;
   setPlaying(null);
   decayMeter();
+  bus.dispatch('transport_stop');
   if (store.project) {
     try { await api.playStop(store.project); } catch (e) { /* 停止无副作用 */ }
   }
@@ -187,6 +189,7 @@ export async function stopToOrigin() {
   setPlaying(null);
   setPlayhead(back);
   decayMeter();
+  bus.dispatch('transport_stop');
   if (store.project) {
     try { await api.playStop(store.project, { seek: back }); } catch (e) { /* 停止无副作用 */ }
   }
@@ -199,6 +202,7 @@ export async function stopToZero() {
   setPlaying(null);
   rewind();
   decayMeter();
+  bus.dispatch('transport_stop');
   if (store.project) {
     try { await api.playStop(store.project, { seek: 0 }); } catch (e) { /* 停止无副作用 */ }
   }

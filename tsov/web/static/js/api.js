@@ -95,8 +95,10 @@ export const api = {
   /* W3：live 多窗口编辑器关窗 state → EditBatch 写回工程 + 免重启缓存失效 */
   syncEditorState: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/live/sync-editor-state', body || {}),
   liveStatus: (project) => req('/api/live/status' + (project ? '?project=' + encodeURIComponent(project) : '')),
+  setLiveDeviceMode: (mode) => post('/api/live/device-mode', { mode: String(mode || 'shared') }),
   setLiveBlockSize: (blockSize) => post('/api/live/block-size', { block_size: Number(blockSize) }),
   releaseLiveDevice: () => post('/api/live/release-device', {}),
+  acquireLiveDevice: () => post('/api/live/acquire-device', {}),
   liveBounce: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/live/bounce', body || {}),
   openLiveEditor: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/live/open-editor', body || {}),
   play: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/play', body || {}),
@@ -105,6 +107,12 @@ export const api = {
   seek: (name, position) => post('/api/projects/' + encodeURIComponent(name) + '/seek', { position: Number(position) || 0 }),
   /* P86j：预热实时宿主（打开工程后后台跑，第一次点宿主播不用等冷启动） */
   prewarmLive: (name) => post('/api/projects/' + encodeURIComponent(name) + '/live/prewarm', {}),
+  /* B2：上次全曲预览快照（missing / fresh / stale）与共享重构接口 */
+  previewSnapshotStatus: (name) => req('/api/projects/' + encodeURIComponent(name) + '/preview-snapshot/status'),
+  rebuildPreviewSnapshot: (name) => post('/api/projects/' + encodeURIComponent(name) + '/preview-snapshot/rebuild', {}),
+  previewSnapshotAudioUrl: (name, version) =>
+    '/api/projects/' + encodeURIComponent(name) + '/preview-snapshot/audio'
+    + (version ? ('?v=' + Math.round(Number(version) * 1000)) : ''),
   /* M-V8 E1：停止宿主播放（打断 sounddevice；试听/宿主共用停止按钮；release=true 时立刻释放独占设备） */
   playStop: (name, opts) => {
     const qs = new URLSearchParams();

@@ -33,26 +33,18 @@ function resize() {
 
 /* v0.2 批C 前段（R2 地基件）：时间↔x 几何改用共享 geom.js（行为一字不差） */
 
-/* UI 修正轮3：拍级吸附（循环段 / 乐段创建与调整）；按住 Alt = 临时自由。拍长定义与 playback.js 一致 */
-function beatSec() {
-  const sc = store.score;
-  const m = sc && sc.time_signature ? /^(\d+)\s*\/\s*(\d+)/.exec(sc.time_signature) : null;
-  const den = m ? parseInt(m[2], 10) : 4;
-  return (60 / tempo()) * (4 / (den || 4));
+/* 标尺/循环/乐段吸附：跟随工具栏「吸附开关 + 吸附网格」（store.snapFrac = 0 时自由；Alt = 临时自由） */
+function snapRulerT(t, e) {
+  const clamped = Math.max(0, Number(t) || 0);
+  if (e && e.altKey) return clamped;
+  const frac = Number(store.snapFrac) || 0;
+  if (!(frac > 0)) return clamped;
+  const step = (60 / tempo()) * frac;
+  if (!(step > 0)) return clamped;
+  return Math.max(0, Math.round(clamped / step) * step);
 }
 function snapT(t, e) {
-  if (e && e.altKey) return Math.max(0, t);
-  const b = beatSec();
-  if (!(b > 0)) return Math.max(0, t);
-  return Math.max(0, Math.round(t / b) * b);
-}
-/* P122：标尺左键定位默认吸附到小节格；Shift=拍级吸附；Alt=临时自由 */
-function snapBarT(t, e) {
-  if (e && e.altKey) return Math.max(0, t);
-  if (e && e.shiftKey) return snapT(t, null);
-  const bar = beatSec() * beatsPerBar();
-  if (!(bar > 0)) return Math.max(0, t);
-  return Math.max(0, Math.round(t / bar) * bar);
+  return snapRulerT(t, e);
 }
 
 /* P83：单轨显式冻结（UI1）——服务层停播/渲染/命令落库，前端只触发与提示。 */
@@ -1294,16 +1286,16 @@ export function init(rulerCanvas, trackListEl, segmentsInfoEl, metaInfoEl, opts)
     });
   }
 
-  /* ===== UI 修正轮3：标尺交互——左键单击/拖动 = 同一逻辑定位播放起点（跟手 seek）；
-     右键拖动 = 划循环区间（拍级吸附，Alt 自由）；右键拖端点=调区间 / 拖区间中=整段移动 / 右键双击=清除 ===== */
+  /* ===== 标尺交互：左键单击/拖动 = 定位播放起点（跟随工具栏吸附开关/网格；Alt = 临时自由）；
+     右键拖动 = 划循环区间（跟随工具栏吸附开关/网格；Alt = 临时自由）；右键拖端点=调区间 / 拖区间中=整段移动 / 右键双击=清除 ===== */
   let rdrag = null;
   let lastRC = { t: 0, x: 0 };
   canvas.addEventListener('contextmenu', (e) => { if (e.clientX - canvas.getBoundingClientRect().left >= KEYS_W) e.preventDefault(); });
   canvas.addEventListener('mousedown', (e) => {
     if (e.offsetX < KEYS_W) return;
     const tp = Math.max(0, tOf(e.offsetX));
-    if (e.button === 0) {                     /* 左键：按下即定位（P122 小节格吸附，Shift=拍，Alt=自由）；拖动持续跟手 */
-      const ts = snapBarT(tp, e);
+    if (e.button === 0) {                     /* 左键：按下即定位（跟随工具栏吸附开关/网格；Alt=临时自由）；拖动持续跟手 */
+      const ts = snapRulerT(tp, e);
       rdrag = { mode: 'seek', t0: ts, last: 0 };
       seekTo(ts);
       return;
@@ -1335,11 +1327,11 @@ export function init(rulerCanvas, trackListEl, segmentsInfoEl, metaInfoEl, opts)
     const r = canvas.getBoundingClientRect();
     if (e.clientY < r.top - 60 || e.clientY > r.bottom + 60) return;
     const traw = Math.max(0, tOf(e.clientX - r.left));
-    if (rdrag.mode === 'seek') {              /* 跟手定位（~60fps 节流；P122 小节格吸附，Shift=拍，Alt=自由） */
+    if (rdrag.mode === 'seek') {              /* 跟手定位（~60fps 节流；跟随工具栏吸附开关/网格；Alt=临时自由） */
       const now = performance.now();
       if (now - rdrag.last < 16) return;
       rdrag.last = now;
-      seekTo(snapBarT(traw, e));
+      seekTo(snapRulerT(traw, e));
       return;
     }
     const t = snapT(traw, e);                 /* UI 修正轮3：拍级吸附（Alt = 自由） */
@@ -1358,9 +1350,9 @@ export function init(rulerCanvas, trackListEl, segmentsInfoEl, metaInfoEl, opts)
     if (!rdrag) return;
     const d = rdrag;
     rdrag = null;
-    if (d.mode === 'seek') {                  /* 左键：松手收尾精准定位一次（P122 同步小节格吸附） */
+    if (d.mode === 'seek') {                  /* 左键：松手收尾精准定位一次（跟随工具栏吸附开关/网格；Alt=临时自由） */
       const traw = Math.max(0, tOf(e.clientX - canvas.getBoundingClientRect().left));
-      seekTo(snapBarT(traw, e));
+      seekTo(snapRulerT(traw, e));
       return;
     }
     if (!d.moved) return;                     /* 右键单击（未拖动）：不动 */

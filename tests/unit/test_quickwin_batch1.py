@@ -31,10 +31,10 @@ def _note(pitch: int = 60) -> Note:
     return Note(start=0.0, end=0.5, pitch_midi=pitch, pitch_hz=261.63, velocity=0.8)
 
 
-# ---------------- P126：停播/暂停默认即时释放音频驱动 ----------------
+# ---------------- P126：停播/暂停默认延迟保活与显式释驱 ----------------
 
 
-def test_p126_default_release_delay_is_zero_and_stop_releases_immediately(monkeypatch):
+def test_p126_default_release_delay_keeps_warm_and_zero_releases_immediately(monkeypatch):
     monkeypatch.delenv("TSOV_LIVE_RELEASE_DELAY", raising=False)
 
     class _Client:
@@ -57,17 +57,30 @@ def test_p126_default_release_delay_is_zero_and_stop_releases_immediately(monkey
     client = _Client()
     transport._client = client
     transport._project_name = "p"
-    assert transport._release_delay() == 0.0
+    assert transport._release_delay() == 10.0
 
+    # 默认延迟 10s：stop 只下发 stop 并调度延迟释驱，保活热驱动（避免下次点播 ~700ms 延迟）
     transport.stop("p")
-    assert client.actions == ["stop", "release_device"]
-    assert transport._release_timer is None
+    assert client.actions == ["stop"]
+    assert transport._release_timer is not None
+    transport._release_timer.cancel()
+    transport._release_timer = None
     transport._cancel_idle_shutdown()
+
+    # 显式设 TSOV_LIVE_RELEASE_DELAY=0 时仍同步释放设备
+    monkeypatch.setenv("TSOV_LIVE_RELEASE_DELAY", "0")
+    c_zero = _Client()
+    t_zero = LiveTransport(EventBus())
+    t_zero._client = c_zero
+    t_zero._project_name = "p"
+    assert t_zero._release_delay() == 0.0
+    t_zero.stop("p")
+    assert c_zero.actions == ["stop", "release_device"]
+    assert t_zero._release_timer is None
+    t_zero._cancel_idle_shutdown()
 
 
 def test_p126_pause_keeps_device_when_editor_open_and_releases_when_closed(monkeypatch):
-    monkeypatch.delenv("TSOV_LIVE_RELEASE_DELAY", raising=False)
-
     class _Client:
         info = {"sampleRate": 48000.0}
 
@@ -85,6 +98,21 @@ def test_p126_pause_keeps_device_when_editor_open_and_releases_when_closed(monke
         def stop(self):
             pass
 
+    # 默认延迟保活：pause 仅调度计时器，不立刻 release_device
+    monkeypatch.delenv("TSOV_LIVE_RELEASE_DELAY", raising=False)
+    t_warm = LiveTransport(EventBus())
+    c_warm = _Client(editor_open=False)
+    t_warm._client = c_warm
+    t_warm._project_name = "p"
+    t_warm.pause("p")
+    assert c_warm.actions == ["pause"]
+    assert t_warm._release_timer is not None
+    t_warm._release_timer.cancel()
+    t_warm._release_timer = None
+    t_warm._cancel_idle_shutdown()
+
+    # TSOV_LIVE_RELEASE_DELAY=0：开窗保持驱动，关窗立刻 release_device
+    monkeypatch.setenv("TSOV_LIVE_RELEASE_DELAY", "0")
     t1 = LiveTransport(EventBus())
     c1 = _Client(editor_open=True)
     t1._client = c1
@@ -113,13 +141,15 @@ def test_p126_release_timeout_forces_sidecar_shutdown(monkeypatch):
 
         def transport(self, action, **kwargs):
             if action == "release_device":
-                time.sleep(2.0)
+                time.sleep(0.5)
             return {"ok": True}
 
         def stop(self):
             self.shutdown_called = True
 
     transport = LiveTransport(EventBus())
+    assert transport._release_timeout == 2.0
+    transport._release_timeout = 0.15
     client = _HangRelease()
     transport._client = client
     transport._project_name = "p"
@@ -342,9 +372,10 @@ def test_p121_to_p124_frontend_contracts_and_esm_syntax():
     assert "fitView(" not in back_fn
     assert "scrollSec" in back_fn
 
-    # P122: ruler left-click/drag/up uses snapBarT
-    assert "function snapBarT(" in timeline_js
-    assert "seekTo(snapBarT(" in timeline_js
+    # 标尺左键吸附跟随工具栏吸附开关/网格（store.snapFrac）
+    assert "function snapRulerT(" in timeline_js
+    assert "store.snapFrac" in timeline_js
+    assert "seekTo(snapRulerT(" in timeline_js
 
     # P123: snapFrac & snapGrid persisted in localStorage
     assert "localStorage.setItem('tsov.snapFrac'" in state_js
@@ -358,7 +389,7 @@ def test_p121_to_p124_frontend_contracts_and_esm_syntax():
     assert "store.selection.indices.length" in main_js
     assert "store.selection.indices.length > 0" in roll_js
 
-    # ESM syntax check via node --check (if node available)
+    # ESM syntax check + snapRulerT behavior check via node (if node available)
     node = shutil.which("node")
     if node:
         for rel in (
@@ -376,3 +407,164 @@ def test_p121_to_p124_frontend_contracts_and_esm_syntax():
                 check=False,
             )
             assert proc.returncode == 0, f"ESM syntax error in {rel}: {proc.stderr}"
+
+        snap_fn_src = timeline_js.split("function snapRulerT(t, e) {", 1)[1].split("\n}", 1)[0]
+        probe_js = (
+            "const store = { snapFrac: 0 };\n"
+            "const tempo = () => 120;\n"
+            "function snapRulerT(t, e) {" + snap_fn_src + "\n}\n"
+            "const assert = require('assert');\n"
+            "assert(Math.abs(snapRulerT(0.23, {}) - 0.23) < 1e-9);\n"
+            "store.snapFrac = 1 / 3;\n"
+            "assert(Math.abs(snapRulerT(0.20, {}) - (1 / 6)) < 1e-9);\n"
+            "assert(Math.abs(snapRulerT(0.20, { altKey: true }) - 0.20) < 1e-9);\n"
+        )
+        proc = subprocess.run([node, "-e", probe_js], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, f"snapRulerT check failed: {proc.stderr}"
+
+
+def test_cold_start_concurrent_unmute_not_swallowed_by_seed_baseline(tmp_path, monkeypatch):
+    """冷启 load_graph 期间发生的取消静音，不得被 seed_baseline 用最新 Score 吞掉。"""
+    from tsov.host.project import Project
+
+    score = Score(
+        title="race",
+        tempo=120.0,
+        tracks=[
+            Track(
+                name="frozen_t0",
+                instrument=Instrument(program="piano"),
+                mute=True,
+                notes=[_note(60)],
+            )
+        ],
+    )
+    project = Project.create("race", score, parent=tmp_path)
+    transport = LiveTransport(EventBus())
+
+    class _FakeClient:
+        def __init__(self):
+            self.info = {"sampleRate": 44100.0}
+            self.revision = 0
+            self.graph_rev = 1
+            self.patches: list[list[dict]] = []
+            self.loaded_graphs: list[dict] = []
+
+        def load_graph(self, graph, revision=None):
+            self.loaded_graphs.append(graph)
+            self.revision = 1
+            # 模拟冷启 load_graph 期间并发来了取消静音编辑
+            project.score.tracks[0].mute = False
+            project._rev = 1
+            return {"ok": True, "revision": 1, "graph_rev": 2}
+
+        def patch(self, ops, revision=None):
+            self.patches.append(list(ops))
+            self.revision = int(self.revision) + 1
+            return {"ok": True, "revision": self.revision}
+
+        def set_metronome(self, *args, **kwargs):
+            return {"ok": True}
+
+        def editor_status(self):
+            return {"open": False, "count": 0}
+
+        def stop(self):
+            pass
+
+    fake = _FakeClient()
+
+    def _fake_start_sidecar(proj, *, tracks, buses, master_effects, selected):
+        from tsov.host.live import score_to_graph
+
+        g = score_to_graph(proj.score, sample_rate=44100.0)
+        g["tracks"] = [g["tracks"][i] for i in selected]
+        fake.load_graph(g, revision=0)
+        transport._last_loaded_graph = g
+        mf = tmp_path / "m.json"
+        mf.write_text("[]", encoding="utf-8")
+        return fake, mf, "Exclusive"
+
+    monkeypatch.setattr(transport, "_start_sidecar", _fake_start_sidecar)
+    transport._sync_project_now(project, 0)
+
+    assert len(fake.loaded_graphs) == 1
+    assert fake.loaded_graphs[0]["tracks"][0]["mute"] is True
+    assert any(
+        op.get("op") == "set_track_mix" and op.get("track") == 0 and op.get("mute") is False
+        for ops in fake.patches
+        for op in ops
+    )
+    transport._cancel_idle_shutdown()
+
+
+def test_invalidate_wait_synchronously_detaches_and_shuts_down(tmp_path):
+    """invalidate(wait=True) 必须立即解绑工程回调并同步关闭 sidecar。"""
+    from tsov.host.project import Project
+
+    score = Score(
+        title="inv",
+        tempo=120.0,
+        tracks=[Track(name="p", instrument=Instrument(program="piano"), notes=[_note()])],
+    )
+    project = Project.create("inv", score, parent=tmp_path)
+    transport = LiveTransport(EventBus())
+
+    class _FakeClient:
+        info = {"sampleRate": 44100.0}
+        revision = 1
+
+        def __init__(self):
+            self.stopped = False
+
+        def transport(self, action, **kwargs):
+            return {"ok": True}
+
+        def stop(self):
+            self.stopped = True
+
+    fake = _FakeClient()
+    project._live_client = fake
+    project._live_sync_callback = transport.sync_live_state
+    transport._client = fake
+    transport._project = project
+    transport._project_name = "inv"
+
+    res = transport.invalidate("inv", wait=True)
+    assert res["ok"] is True
+    assert project._live_client is None
+    assert project._live_sync_callback is None
+    assert transport._client is None
+    assert fake.stopped is True
+
+
+def test_compile_graph_patch_emits_replace_track_source_on_audio_generation_bump():
+    """force=True 同 asset_id 重冻导致 generation +1 时，必须产出 replace_track_source。"""
+    transport = LiveTransport(EventBus())
+    prev = [
+        {
+            "uid": "trk-0",
+            "type": "audio",
+            "path": r"D:\proj\.stem-cache\ab\abcdef.wav",
+            "name": "t0",
+            "generation": 1,
+            "effects": [],
+        }
+    ]
+    curr = [
+        {
+            "uid": "trk-0",
+            "type": "audio",
+            "path": r"D:\proj\.stem-cache\ab\abcdef.wav",
+            "name": "t0",
+            "generation": 2,
+            "effects": [],
+        }
+    ]
+    ops = transport._compile_graph_patch(previous_tracks=prev, current_tracks=curr)
+    assert any(
+        op.get("op") == "replace_track_source"
+        and op.get("track_uid") == "trk-0"
+        and op.get("instance_generation") == 2
+        for op in ops
+    )

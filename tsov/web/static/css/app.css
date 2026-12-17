@@ -1350,6 +1350,12 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .follow-btn { font-size: var(--fs-xs); }
 .follow-btn.on { border-color: var(--border-strong); color: var(--text); }
 .follow-btn.paused { border-style: dashed; color: var(--warn); }
+.live-warmup-pill { font-size: var(--fs-xs); font-family: var(--font-mono); color: var(--muted); border: 1px solid var(--border); border-radius: var(--r-pill); padding: 2px 8px; white-space: nowrap; }
+.live-warmup-pill.active { color: var(--accent); border-color: var(--accent); }
+.live-warmup-pill.ready { color: var(--ok); border-color: var(--ok); }
+.snapshot-btn.playing { border-color: var(--warn); color: var(--warn); }
+.snapshot-btn.stale { border-style: dashed; }
+.snapshot-handoff-btn { border-color: var(--accent); color: var(--accent); }
 #split-partner-sel { font-size: var(--fs-sm); max-width: 170px; }
 .track-item.multi-sel { box-shadow: inset 2px 0 0 var(--text); background: var(--sel-soft); }
 .track-item.ref-track .track-name { color: var(--muted); }

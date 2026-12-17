@@ -36,6 +36,7 @@
       <button class="mi" id="mi-refresh" data-i18n>刷新工程列表</button>
       <div class="mi-sep"></div>
       <button class="mi" id="mi-export" data-i18n>导出…<span class="mi-sub" data-i18n>master · 分轨 stems · MIDI</span></button>
+      <button class="mi" id="mi-rebuild-snapshot" data-i18n>生成/刷新预览快照<span class="mi-sub" data-i18n>开工程秒听上次进度</span></button>
       <div class="mi-sep"></div>
       <button class="mi" id="mi-fav" data-i18n>收藏当前版本 ★<span class="mi-sub" data-i18n>强留存</span></button>
       <button class="mi" id="mi-fav-restore" data-i18n>恢复收藏版本…</button>
@@ -51,6 +52,8 @@
     <button id="btn-metro" title="节拍器（随播放走拍：强拍高音）" aria-label="节拍器（随播放走拍：强拍高音）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#timer"/></svg></button>
     <button id="btn-follow" class="follow-btn" title="播放头跟随模式（F：翻页 / 平滑 / 关）" data-i18n-title data-i18n>跟随：翻页</button>
     <button id="btn-release-audio" class="follow-btn" title="立即释放音频驱动（交还声卡给其他软件，保留插件热态）" data-i18n-title data-i18n>释放驱动</button>
+    <button id="btn-preview-snapshot" class="follow-btn snapshot-btn" hidden title="秒播上次保存的全曲混音快照（不等插件冷启动）" data-i18n-title><span class="btn-txt" data-i18n>快照试听</span></button>
+    <button id="btn-switch-live" class="follow-btn snapshot-handoff-btn" hidden title="实时引擎已就绪，从当前位置切回实时播放" data-i18n-title data-i18n>切回实时</button>
   </div>
 
   <div class="group metro-group">
@@ -69,6 +72,7 @@
   </div>
 
   <div class="tb-right">
+    <span id="live-warmup-pill" class="live-warmup-pill" hidden title="实时宿主后台热身进度" data-i18n-title></span>
     <button id="btn-keys" title="快捷键速查（?）" aria-label="快捷键速查（?）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#keyboard"/></svg></button>
     <span id="save-state" class="save-state" title="工程保存状态" data-i18n-title>—</span>
     <button id="btn-theme" title="切换深/浅（母版双态）" aria-label="切换深/浅（母版双态）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#contrast"/></svg></button>
@@ -76,7 +80,12 @@
       <button id="btn-menu-set" class="menu-btn" title="设置（输出 / 主题 / 版本留存 / 对话）" aria-label="设置（输出 / 主题 / 版本留存 / 对话）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#settings"/></svg></button>
       <div id="menu-set" class="menu-pop right" hidden>
         <div class="set-group"><div class="sg-t" data-i18n>音频输出</div>
-          <div class="set-row"><label data-i18n>输出</label><select id="set-out"><option data-i18n>系统共享（默认 · 零配置）</option></select></div>
+          <div class="set-row"><label data-i18n>输出</label>
+            <select id="set-out" title="系统共享不抢浏览器视频声音；WASAPI 独占提供更低延迟且切屏自动释放声卡" data-i18n-title>
+              <option value="shared" data-i18n>系统共享（默认 · 切屏无冲突）</option>
+              <option value="exclusive" data-i18n>WASAPI 独占（极低延迟 · 切屏自动释放）</option>
+            </select>
+          </div>
           <div class="set-row"><label data-i18n>设备</label><span class="muted small" id="set-device" data-i18n>系统默认设备</span></div>
           <div class="set-row"><label data-i18n>实时缓冲</label>
             <select id="set-live-block-size" title="Live 音频缓冲块长（越小延迟越低，越大越抗过载）" data-i18n-title>
@@ -85,7 +94,7 @@
               <option value="512" data-i18n>512 样本 (11.6 ms · 高抗抖动)</option>
             </select>
           </div>
-          <div class="set-hint" data-i18n>ASIO / 低延迟后续迭代（Q-UI-3）</div>
+          <div class="set-hint" data-i18n>共享模式与浏览器视频共存；独占模式切屏自动释放声卡</div>
         </div>
         <div class="set-group"><div class="sg-t" data-i18n>外观</div>
           <div class="set-row"><label data-i18n>主题</label>

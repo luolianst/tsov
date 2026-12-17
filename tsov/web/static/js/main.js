@@ -14,6 +14,7 @@ import { initTheme, setTheme, themeName, initUiScale, setUiScale, uiScale, track
 import { initDiffBadge } from './editor/diff.js';
 import * as chat from './agent/chat.js';
 import * as playback from './playback.js';
+import * as previewSnapshot from './preview-snapshot.js';
 import * as tools from './editor/tools.js';
 import * as autoroll from './editor/autoroll.js';
 import { initStepsPanel } from './agent/steps.js';
@@ -148,8 +149,20 @@ async function syncLiveSettings(project = store.project) {
     const blockSize = [132, 256, 512].includes(Number(status && status.block_size))
       ? Number(status.block_size)
       : 256;
+    const deviceMode = (status && String(status.device_mode || '').toLowerCase() === 'exclusive')
+      ? 'exclusive'
+      : 'shared';
+    const deviceType = (status && status.device_type)
+      ? String(status.device_type)
+      : (deviceMode === 'exclusive' ? 'Exclusive' : 'Windows Audio');
     setLiveMetrics({
       blockSize,
+      deviceMode,
+      deviceType,
+      dormantTracks: Array.isArray(status && status.dormant_tracks)
+        ? status.dormant_tracks
+        : [],
+      warmup: status && status.warmup ? status.warmup : undefined,
       renderLoad: Number(status && status.render_load) || 0,
       peakRenderLoad: Number(status && status.peak_render_load) || 0,
       overloadedTracks: Array.isArray(status && status.overloaded_tracks)
@@ -157,6 +170,13 @@ async function syncLiveSettings(project = store.project) {
         : [],
       running: !!(status && status.running),
     });
+    const outSel = $('set-out');
+    if (outSel) outSel.value = deviceMode;
+    const devLabel = $('set-device');
+    if (devLabel) {
+      const devName = status && status.device_name ? String(status.device_name).trim() : '';
+      devLabel.textContent = devName || t('系统默认设备');
+    }
     const select = $('set-live-block-size');
     if (select) select.value = String(blockSize);
   } catch (e) { /* status is advisory; playing remains available */ }
@@ -202,9 +222,11 @@ async function openProject(name) {
     lastLiveSyncNotice = '';
     connectEvents(name);
     chat.switchProject(name);
-    /* P86j：后台预热实时宿主（失败静默）。 */
-    api.prewarmLive(name).catch(() => {});
+    /* P86j：后台预热实时宿主（失败静默），就绪后回刷设备与休眠轨状态。 */
+    previewSnapshot.resetForProjectSwitch();
+    api.prewarmLive(name).then(() => syncLiveSettings(name)).catch(() => {});
     syncLiveSettings(name);
+    previewSnapshot.refreshSnapshotStatus(name);
     /* 修正轮2：切工程 → 回到总谱视图（单轨态不带过去） */
     setViewMode('lanes');
     $('stage-head').hidden = true;
@@ -528,6 +550,12 @@ function boot() {
     loopBtn: $('btn-loop'),      // M-V8 E1：循环开关
     metroBtn: $('btn-metro'),    // M-V8 E1：节拍器开关
   });
+  previewSnapshot.init({
+    snapBtn: $('btn-preview-snapshot'),
+    switchBtn: $('btn-switch-live'),
+    rebuildBtn: $('mi-rebuild-snapshot'),
+    warmupPill: $('live-warmup-pill'),
+  });
   const btnReleaseAudio = $('btn-release-audio');
   if (btnReleaseAudio) {
     btnReleaseAudio.addEventListener('click', async () => {
@@ -579,6 +607,9 @@ function boot() {
   $('mi-import-decompose').addEventListener('click', () => { closeMenus(null); importDecompose(); });
   $('mi-refresh').addEventListener('click', () => { closeMenus(null); loadProjects(true); });
   $('mi-export').addEventListener('click', () => { closeMenus(null); openExport(); });
+  if ($('mi-rebuild-snapshot')) {
+    $('mi-rebuild-snapshot').addEventListener('click', () => { closeMenus(null); });
+  }
   $('mi-fav').addEventListener('click', () => { closeMenus(null); doFavorite(); });
   $('mi-fav-restore').addEventListener('click', () => { closeMenus(null); openFavDlg(); });
   $('mi-settings').addEventListener('click', () => { closeMenus(null); menuSet.hidden = false; loadRetentionSet(); loadLlmSet(); syncLiveSettings(); });
@@ -655,7 +686,70 @@ function boot() {
     });
   }
   const setOut = $('set-out');
-  if (setOut) setOut.addEventListener('change', () => toast(t('输出：') + setOut.value + t('（ASIO / 低延迟后续迭代）')));
+  if (setOut) {
+    setOut.value = store.liveDeviceMode || 'shared';
+    setOut.addEventListener('change', async () => {
+      const prevMode = store.liveDeviceMode || 'shared';
+      const val = String(setOut.value || 'shared').toLowerCase() === 'exclusive'
+        ? 'exclusive'
+        : 'shared';
+      setOut.disabled = true;
+      try {
+        const result = await api.setLiveDeviceMode(val);
+        if (result && result.ok === false) {
+          throw new Error(result.error || '');
+        }
+        const appliedMode = (result && result.device_mode) || val;
+        const appliedType = (result && result.device_type)
+          || (appliedMode === 'exclusive' ? 'Exclusive' : 'Windows Audio');
+        setLiveMetrics({
+          deviceMode: appliedMode,
+          deviceType: appliedType,
+          running: store.liveRunning,
+        });
+        setOut.value = appliedMode;
+        const modeText = appliedMode === 'exclusive'
+          ? t('WASAPI 独占模式')
+          : t('系统共享模式');
+        if (result && result.pending_restart) {
+          toast(t('音频输出已切换为 {mode}（停止播放后生效）', { mode: modeText }));
+        } else if (result && result.restarted) {
+          toast(t('音频输出已切换为 {mode}（已重启生效）', { mode: modeText }));
+        } else {
+          toast(t('音频输出已切换为 {mode}', { mode: modeText }));
+        }
+      } catch (e) {
+        setOut.value = prevMode;
+        setError(t('音频输出切换失败：') + ((e && e.message) || e));
+      } finally {
+        setOut.disabled = false;
+      }
+    });
+  }
+
+  /* 批1 切屏无缝音频：仅在独占模式下切走空闲 1.5s 自动释放，切回自动预占。 */
+  let visibilityReleaseTimer = null;
+  document.addEventListener('visibilitychange', () => {
+    const isExclusive = store.liveDeviceMode === 'exclusive'
+      || String(store.liveDeviceType || '').toLowerCase().includes('exclusive');
+    if (document.hidden) {
+      if (visibilityReleaseTimer) clearTimeout(visibilityReleaseTimer);
+      if (!isExclusive || store.playing || !store.liveRunning) return;
+      visibilityReleaseTimer = setTimeout(() => {
+        visibilityReleaseTimer = null;
+        if (document.hidden && !store.playing && store.liveRunning) {
+          api.releaseLiveDevice().catch(() => {});
+        }
+      }, 1500);
+    } else {
+      if (visibilityReleaseTimer) {
+        clearTimeout(visibilityReleaseTimer);
+        visibilityReleaseTimer = null;
+      }
+      if (!isExclusive || store.playing || !store.liveRunning) return;
+      api.acquireLiveDevice().catch(() => {});
+    }
+  });
   const setLiveBlockSize = $('set-live-block-size');
   if (setLiveBlockSize) {
     setLiveBlockSize.value = String(store.liveBlockSize || 256);

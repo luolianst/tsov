@@ -35,6 +35,20 @@ export const store = {
   playing: null,               // null | 'host'
   liveSync: { state: 'idle', pending_rev: 0, synced_rev: 0, error: null },
   liveBlockSize: 256,
+  liveDeviceMode: 'shared',
+  liveDeviceType: 'Windows Audio',
+  liveDormantTracks: [],
+  liveWarmup: { active: false, ready: 0, total: 0, currentTrack: '', pendingTracks: [] },
+  previewSnapshot: {
+    state: 'missing',
+    exists: false,
+    playingSnapshot: false,
+    sourceMode: 'live',
+    rev: null,
+    duration: 0,
+    updatedAt: null,
+    url: null,
+  },
   renderLoad: 0,
   peakRenderLoad: 0,
   overloadedTracks: [],
@@ -458,6 +472,19 @@ export function setLiveMetrics(patch) {
     const blockSize = Number(p.blockSize);
     if ([132, 256, 512].includes(blockSize)) store.liveBlockSize = blockSize;
   }
+  if (p.deviceMode != null) {
+    const mode = String(p.deviceMode).toLowerCase();
+    if (mode === 'shared' || mode === 'exclusive') store.liveDeviceMode = mode;
+  }
+  if (p.deviceType != null) {
+    const dtype = String(p.deviceType || '').trim();
+    if (dtype) store.liveDeviceType = dtype;
+  }
+  if (Array.isArray(p.dormantTracks)) {
+    store.liveDormantTracks = p.dormantTracks
+      .map((track) => Number(track))
+      .filter((track) => Number.isInteger(track) && track >= 0);
+  }
   if (p.renderLoad != null) {
     const value = Number(p.renderLoad);
     store.renderLoad = Number.isFinite(value) ? value : 0;
@@ -472,6 +499,31 @@ export function setLiveMetrics(patch) {
       .filter((track) => Number.isInteger(track) && track >= 0);
   }
   if (p.running != null) store.liveRunning = !!p.running;
+  if (p.warmup && typeof p.warmup === 'object') setLiveWarmup(p.warmup);
+}
+
+export function setLiveWarmup(patch) {
+  const w = patch && typeof patch === 'object' ? patch : {};
+  store.liveWarmup = {
+    active: !!(w.active != null ? w.active : store.liveWarmup.active),
+    ready: Math.max(0, Number(w.ready != null ? w.ready : store.liveWarmup.ready) || 0),
+    total: Math.max(0, Number(w.total != null ? w.total : store.liveWarmup.total) || 0),
+    currentTrack: String(
+      w.current_track != null
+        ? w.current_track
+        : (w.currentTrack != null ? w.currentTrack : store.liveWarmup.currentTrack) || ''
+    ),
+    pendingTracks: Array.isArray(w.pending_tracks)
+      ? w.pending_tracks.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x >= 0)
+      : (Array.isArray(w.pendingTracks) ? w.pendingTracks.slice() : store.liveWarmup.pendingTracks.slice()),
+  };
+  bus.dispatch('live_warmup');
+}
+
+export function setPreviewSnapshot(patch) {
+  const p = patch && typeof patch === 'object' ? patch : {};
+  store.previewSnapshot = Object.assign({}, store.previewSnapshot, p);
+  bus.dispatch('preview_snapshot_state');
 }
 
 /* M-V8 E3 段2：处理链状态镜像（批量并入 + 广播；渲染在 chain.js） */
@@ -967,10 +1019,27 @@ export function snapshot() {
     playhead: store.playhead,
     live: {
       blockSize: store.liveBlockSize || 256,
+      deviceMode: store.liveDeviceMode || 'shared',
+      deviceType: store.liveDeviceType || 'Windows Audio',
+      dormantTracks: (store.liveDormantTracks || []).slice(),
+      warmup: {
+        active: !!(store.liveWarmup && store.liveWarmup.active),
+        ready: (store.liveWarmup && store.liveWarmup.ready) || 0,
+        total: (store.liveWarmup && store.liveWarmup.total) || 0,
+        currentTrack: (store.liveWarmup && store.liveWarmup.currentTrack) || '',
+      },
       renderLoad: store.renderLoad || 0,
       peakRenderLoad: store.peakRenderLoad || 0,
       overloadedTracks: (store.overloadedTracks || []).slice(),
       running: !!store.liveRunning,
+    },
+    previewSnapshot: {
+      state: (store.previewSnapshot && store.previewSnapshot.state) || 'missing',
+      exists: !!(store.previewSnapshot && store.previewSnapshot.exists),
+      playingSnapshot: !!(store.previewSnapshot && store.previewSnapshot.playingSnapshot),
+      sourceMode: (store.previewSnapshot && store.previewSnapshot.sourceMode) || 'live',
+      rev: store.previewSnapshot && store.previewSnapshot.rev != null ? store.previewSnapshot.rev : null,
+      duration: (store.previewSnapshot && store.previewSnapshot.duration) || 0,
     },
     /* M-V8 E1：定位工具包快照（CDP 断言用） */
     loop: store.loop ? Object.assign({}, store.loop) : null,

@@ -41,6 +41,7 @@ const SSE_TYPES = [
   'action_undone',  /* retention 撤销——chat.js / steps.js 有活跃监听（此前静默失联） */
   'favorite',       /* agent_session 自动/定时收藏（此前发布无转发） */
   'live_sync',      /* 后台实时宿主增量同步/降级状态推送 */
+  'preview_snapshot', /* B2：工程全曲预览快照状态更新 */
 ];
 
 let current = null;      // 当前 EventSource

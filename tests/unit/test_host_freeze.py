@@ -177,3 +177,93 @@ def test_repair_stale_freezes_route_and_state_statuses(monkeypatch):
         assert body["state"]["freeze_statuses"] == {"0": "frozen"}
     finally:
         rmtree_force(out_dir)
+
+
+def test_render_freeze_asset_retries_silent_render_and_rejects_persistent_silence(tmp_path, monkeypatch):
+    """冻结首遍吐静音时热实例重渲自愈；连续两遍静音则拒绝写入空 WAV。"""
+    from tsov.host import freeze as freeze_mod
+    from tsov.host.freeze import FreezeError
+
+    project = _project(tmp_path)
+    store = StemStore(project.root)
+
+    # 1. 首遍全零，第二遍有声 → 自愈成功并保存非零 WAV
+    calls = {"n": 0}
+
+    def _heal_render(ht, samplerate, n_frames, **_kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return np.zeros((n_frames, 2), dtype=np.float32)
+        return np.full((n_frames, 2), 0.25, dtype=np.float32)
+
+    monkeypatch.setattr(freeze_mod, "render_track_source", _heal_render)
+    meta = render_freeze_asset(project, 0, samplerate=44100, store=store)
+    assert calls["n"] == 2
+    saved = store.load(meta["asset_id"])
+    assert saved is not None and float(np.max(np.abs(saved))) > 0.2
+
+    # 2. 两遍皆静音 → 抛 FreezeError 且不得写入 StemStore
+    store.path_for(meta["asset_id"]).unlink()
+    monkeypatch.setattr(
+        freeze_mod,
+        "render_track_source",
+        lambda _ht, _sr, n_frames, **_kw: np.zeros((n_frames, 2), dtype=np.float32),
+    )
+    with pytest.raises(FreezeError, match="静音"):
+        render_freeze_asset(project, 0, samplerate=44100, store=store)
+    assert not store.has(meta["asset_id"])
+
+
+def test_freeze_and_unfreeze_preserve_warm_sidecar_and_stop_only(tmp_path, monkeypatch):
+    """冻结/解冻仅停播而不调用 invalidate，保住热态 sidecar 走 graph_patch 原地热替换。"""
+    from fastapi.testclient import TestClient
+    from tsov.web import create_app
+    from tsov.webapp.routes import freeze as freeze_route
+
+    monkeypatch.setattr("tsov.webapp.config.AGENT_SESSION_DIR", str(tmp_path / "agent-sessions"))
+    app = create_app(output_dir=tmp_path)
+    client = TestClient(app)
+
+    score = Score(
+        title="hotswap",
+        tempo=120.0,
+        tracks=[
+            Track(
+                name="piano",
+                instrument=Instrument(program="piano"),
+                notes=[Note(start=0.0, end=0.5, pitch_midi=60, pitch_hz=261.63, velocity=0.8)],
+            )
+        ],
+    )
+    assert client.post("/api/projects", json={"name": "hs", "score": score.to_dict()}).status_code == 200
+
+    live = app.state.tsov.live
+    calls: list[str] = []
+    monkeypatch.setattr(live, "stop", lambda name="": calls.append(f"stop:{name}") or {"ok": True})
+    monkeypatch.setattr(
+        live,
+        "invalidate",
+        lambda name="", **_kw: (_ for _ in ()).throw(AssertionError(f"must not invalidate {name}")),
+    )
+
+    def _fake_render(proj, track_index, *, samplerate=44100, store=None):
+        st = store or StemStore(proj.root)
+        aid = "deadbeef1234567890abcdef"
+        st.save(aid, np.full((samplerate // 2, 2), 0.25, dtype=np.float32), samplerate)
+        return {
+            "asset_id": aid,
+            "content_hash": "0123456789abcdef01234567",
+            "sample_rate": samplerate,
+            "length": 0.5,
+            "rendered_at": "2026-12-17T08:00:00+00:00",
+            "track": track_index,
+            "name": proj.score.tracks[track_index].name,
+        }
+
+    monkeypatch.setattr(freeze_route, "render_freeze_asset", _fake_render)
+
+    r_f = client.post("/api/projects/hs/freeze", json={"track": 0, "force": False})
+    assert r_f.status_code == 200, r_f.text
+    r_u = client.post("/api/projects/hs/unfreeze", json={"track": 0})
+    assert r_u.status_code == 200, r_u.text
+    assert calls == ["stop:hs", "stop:hs"]
