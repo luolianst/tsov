@@ -1182,6 +1182,11 @@ void MixEngine::drainRetireQueue()
     }
 }
 
+void MixEngine::configure(const Config& config)
+{
+    cfg = config;
+}
+
 bool MixEngine::open(const Config& config, juce::String& error)
 {
     cfg = config;
@@ -1535,6 +1540,31 @@ int MixEngine::addAudioTrack(std::unique_ptr<juce::AudioBuffer<float>> audio,
 
     preparedSampleRate = 0.0;
     preparedBlockSize = 0;
+    auto track = makeTrackFromStaged(std::move(staged), name);
+    if (track == nullptr)
+        return -1;
+    const juce::CriticalSection::ScopedLockType lock(controlMutationLock);
+    controlTracks.push_back(track);
+    publishControlGraphLocked();
+    return (int) controlTracks.size() - 1;
+}
+
+int MixEngine::addDormantTrack(const juce::String& name,
+                               float gain,
+                               float pan)
+{
+    StagedTrackSource staged;
+    staged.dormant = true;
+    staged.name = name;
+    staged.gain = gain;
+    staged.pan = pan;
+    juce::String error;
+    if (! prepareTrackSource(staged, error))
+    {
+        std::cerr << "Dormant track preparation failed: " << error << std::endl;
+        return -1;
+    }
+
     auto track = makeTrackFromStaged(std::move(staged), name);
     if (track == nullptr)
         return -1;
@@ -2296,7 +2326,15 @@ bool MixEngine::prepareTrackSource(StagedTrackSource& staged, juce::String& erro
     const auto sourceCount = (staged.plugin != nullptr ? 1 : 0)
                            + (staged.sf2 != nullptr ? 1 : 0)
                            + (staged.audio != nullptr ? 1 : 0);
-    if (sourceCount != 1)
+    if (staged.dormant)
+    {
+        if (sourceCount != 0)
+        {
+            error = "dormant track must not contain a source";
+            return false;
+        }
+    }
+    else if (sourceCount != 1)
     {
         error = "staged track must contain exactly one source";
         return false;
@@ -2319,7 +2357,14 @@ bool MixEngine::prepareTrackSource(StagedTrackSource& staged, juce::String& erro
         staged.uid = makeUid("track");
     staged.generation = juce::jmax<uint64_t>(1, staged.generation);
 
-    if (staged.plugin != nullptr)
+    if (staged.dormant)
+    {
+        if (staged.name.isEmpty())
+            staged.name = "Dormant";
+        staged.renderBuffer.setSize(2, blockSize);
+        staged.renderBuffer.clear();
+    }
+    else if (staged.plugin != nullptr)
     {
         if (staged.name.isEmpty())
             staged.name = staged.plugin->getName();
@@ -2351,6 +2396,8 @@ bool MixEngine::prepareTrackSource(StagedTrackSource& staged, juce::String& erro
         staged.renderBuffer.setSize(2, blockSize);
         staged.renderBuffer.clear();
     }
+    staged.preparedSampleRate = rate;
+    staged.preparedBlockSize = blockSize;
     return true;
 }
 
@@ -2401,6 +2448,8 @@ bool MixEngine::prepareEffectSlot(std::shared_ptr<EffectSlot>& slot,
         slot->builtin->process(slot->scratch);
     }
     slot->scratch.clear();
+    slot->preparedSampleRate = rate;
+    slot->preparedBlockSize = scratchBlockSize;
     return true;
 }
 
@@ -2421,6 +2470,9 @@ std::shared_ptr<MixEngine::Track> MixEngine::makeTrackFromStaged(
     track->pan = juce::jlimit(-1.0f, 1.0f, source.pan);
     track->testPattern = source.testPattern;
     track->noteOffset = source.noteOffset;
+    track->dormant = source.dormant;
+    track->preparedSampleRate = source.preparedSampleRate;
+    track->preparedBlockSize = source.preparedBlockSize;
     track->pendingAllNotesOff.store(true, std::memory_order_release);
 
     if (source.renderBuffer.getNumSamples() > 0)
@@ -2498,6 +2550,8 @@ std::shared_ptr<MixEngine::Track> MixEngine::cloneTrackForEffectEdit(
     replacement->testPattern.store(oldTrack->testPattern.load(std::memory_order_acquire),
                                    std::memory_order_release);
     replacement->noteOffset = oldTrack->noteOffset;
+    replacement->preparedSampleRate = oldTrack->preparedSampleRate;
+    replacement->preparedBlockSize = oldTrack->preparedBlockSize;
     replacement->pendingAllNotesOff.store(true, std::memory_order_release);
 
     {
@@ -2582,34 +2636,65 @@ void MixEngine::prepareTracks(double sampleRate, int blockSize)
     if (snapshot == nullptr)
         return;
 
+    auto formatMatches = [sampleRate, blockSize](double r, int b)
+    {
+        return std::abs(r - sampleRate) <= 0.5 && b == blockSize;
+    };
+
     for (auto& track : snapshot->tracks)
     {
         if (track == nullptr)
             continue;
-        if (track->audio != nullptr)
+        const bool sourceReady = formatMatches(track->preparedSampleRate, track->preparedBlockSize)
+                              && track->buffer.getNumSamples() >= blockSize
+                              && track->buffer.getNumChannels() >= 2;
+        if (! sourceReady)
         {
-            track->buffer.setSize(2, blockSize);
+            if (track->dormant)
+            {
+                track->buffer.setSize(2, blockSize);
+            }
+            else if (track->audio != nullptr)
+            {
+                track->buffer.setSize(2, blockSize);
+            }
+            else if (track->sf2 != nullptr)
+            {
+                juce::String error;
+                if (! track->sf2->prepare(sampleRate, error))
+                    std::cerr << "SF2 prepare failed: " << error << std::endl;
+                track->buffer.setSize(2, blockSize);
+            }
+            else if (track->plugin != nullptr)
+            {
+                track->plugin->prepareToPlay(sampleRate, blockSize);
+                track->buffer.setSize(juce::jmax(2, track->plugin->getTotalNumOutputChannels()), blockSize);
+            }
+            track->preparedSampleRate = sampleRate;
+            track->preparedBlockSize = blockSize;
         }
-        else if (track->sf2 != nullptr)
-        {
-            juce::String error;
-            if (! track->sf2->prepare(sampleRate, error))
-                std::cerr << "SF2 prepare failed: " << error << std::endl;
-            track->buffer.setSize(2, blockSize);
-        }
-        else if (track->plugin != nullptr)
-        {
-            track->plugin->prepareToPlay(sampleRate, blockSize);
-            track->buffer.setSize(juce::jmax(2, track->plugin->getTotalNumOutputChannels()), blockSize);
-        }
-        track->effectsScratch.setSize(2, blockSize);
+        if (track->effectsScratch.getNumChannels() < 2
+            || track->effectsScratch.getNumSamples() < blockSize)
+            track->effectsScratch.setSize(2, blockSize);
         for (auto& effect : track->effects)
         {
-            if (effect->plugin != nullptr)
-                effect->plugin->prepareToPlay(sampleRate, blockSize);
-            if (effect->builtin != nullptr)
-                effect->builtin->prepare(sampleRate, blockSize);
+            if (effect == nullptr)
+                continue;
+            const bool fxReady = formatMatches(effect->preparedSampleRate, effect->preparedBlockSize)
+                              && effect->scratch.getNumChannels() >= 2
+                              && effect->scratch.getNumSamples() >= blockSize;
+            if (! fxReady)
+            {
+                if (effect->plugin != nullptr)
+                    effect->plugin->prepareToPlay(sampleRate, blockSize);
+                if (effect->builtin != nullptr)
+                    effect->builtin->prepare(sampleRate, blockSize);
+                effect->scratch.setSize(2, blockSize);
+                effect->preparedSampleRate = sampleRate;
+                effect->preparedBlockSize = blockSize;
+            }
             effect->emptyMidi.clear();
+            effect->scratch.clear();
         }
         track->buffer.clear();
         track->effectsScratch.clear();
@@ -2626,29 +2711,51 @@ void MixEngine::prepareTracks(double sampleRate, int blockSize)
     {
         if (effect == nullptr)
             continue;
-        if (effect->plugin != nullptr)
-            effect->plugin->prepareToPlay(sampleRate, blockSize);
-        if (effect->builtin != nullptr)
-            effect->builtin->prepare(sampleRate, blockSize);
-        effect->emptyMidi.clear();
-        effect->scratch.setSize(2, blockSize);
-    }
-    for (auto& bus : snapshot->buses)
-    {
-        if (bus == nullptr)
-            continue;
-        bus->buffer.setSize(2, blockSize);
-        bus->effectsScratch.setSize(2, blockSize);
-        bus->buffer.clear();
-        bus->effectsScratch.clear();
-        for (auto& effect : bus->effects)
+        const bool fxReady = formatMatches(effect->preparedSampleRate, effect->preparedBlockSize)
+                          && effect->scratch.getNumChannels() >= 2
+                          && effect->scratch.getNumSamples() >= blockSize;
+        if (! fxReady)
         {
             if (effect->plugin != nullptr)
                 effect->plugin->prepareToPlay(sampleRate, blockSize);
             if (effect->builtin != nullptr)
                 effect->builtin->prepare(sampleRate, blockSize);
-            effect->emptyMidi.clear();
             effect->scratch.setSize(2, blockSize);
+            effect->preparedSampleRate = sampleRate;
+            effect->preparedBlockSize = blockSize;
+        }
+        effect->emptyMidi.clear();
+        effect->scratch.clear();
+    }
+    for (auto& bus : snapshot->buses)
+    {
+        if (bus == nullptr)
+            continue;
+        if (bus->buffer.getNumChannels() < 2 || bus->buffer.getNumSamples() < blockSize)
+            bus->buffer.setSize(2, blockSize);
+        if (bus->effectsScratch.getNumChannels() < 2 || bus->effectsScratch.getNumSamples() < blockSize)
+            bus->effectsScratch.setSize(2, blockSize);
+        bus->buffer.clear();
+        bus->effectsScratch.clear();
+        for (auto& effect : bus->effects)
+        {
+            if (effect == nullptr)
+                continue;
+            const bool fxReady = formatMatches(effect->preparedSampleRate, effect->preparedBlockSize)
+                              && effect->scratch.getNumChannels() >= 2
+                              && effect->scratch.getNumSamples() >= blockSize;
+            if (! fxReady)
+            {
+                if (effect->plugin != nullptr)
+                    effect->plugin->prepareToPlay(sampleRate, blockSize);
+                if (effect->builtin != nullptr)
+                    effect->builtin->prepare(sampleRate, blockSize);
+                effect->scratch.setSize(2, blockSize);
+                effect->preparedSampleRate = sampleRate;
+                effect->preparedBlockSize = blockSize;
+            }
+            effect->emptyMidi.clear();
+            effect->scratch.clear();
         }
     }
     preparedSampleRate = sampleRate;
@@ -4006,13 +4113,80 @@ void MixEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
     // plugin windows or toggling transport does not re-init Kontakt on the UI thread.
     if (std::abs(rate - preparedSampleRate) <= 0.5 && block == preparedBlockSize)
         return;
+
+    const auto snapshot = currentSnapshot();
+    bool allPrepared = (snapshot != nullptr);
+    if (allPrepared)
+    {
+        auto matches = [rate, block](double r, int b)
+        {
+            return std::abs(r - rate) <= 0.5 && b == block;
+        };
+        for (const auto& track : snapshot->tracks)
+        {
+            if (track == nullptr)
+                continue;
+            if (! matches(track->preparedSampleRate, track->preparedBlockSize)
+                || track->buffer.getNumChannels() < 2
+                || track->buffer.getNumSamples() < block)
+            {
+                allPrepared = false;
+                break;
+            }
+            for (const auto& fx : track->effects)
+            {
+                if (fx != nullptr && (! matches(fx->preparedSampleRate, fx->preparedBlockSize)
+                                      || fx->scratch.getNumChannels() < 2
+                                      || fx->scratch.getNumSamples() < block))
+                {
+                    allPrepared = false;
+                    break;
+                }
+            }
+            if (! allPrepared)
+                break;
+        }
+        if (allPrepared)
+        {
+            for (const auto& bus : snapshot->buses)
+            {
+                if (bus == nullptr)
+                    continue;
+                for (const auto& fx : bus->effects)
+                {
+                    if (fx != nullptr && (! matches(fx->preparedSampleRate, fx->preparedBlockSize)
+                                          || fx->scratch.getNumChannels() < 2
+                                          || fx->scratch.getNumSamples() < block))
+                    {
+                        allPrepared = false;
+                        break;
+                    }
+                }
+                if (! allPrepared)
+                    break;
+            }
+        }
+        if (allPrepared)
+        {
+            for (const auto& fx : snapshot->masterEffects)
+            {
+                if (fx != nullptr && (! matches(fx->preparedSampleRate, fx->preparedBlockSize)
+                                      || fx->scratch.getNumChannels() < 2
+                                      || fx->scratch.getNumSamples() < block))
+                {
+                    allPrepared = false;
+                    break;
+                }
+            }
+        }
+    }
+
     prepareTracks(rate, block);
 
     // Plugins often allocate/reset DSP state on their first processBlock. Do one
     // silent block now, before the transport starts, so the first audible block
     // does not overrun the device buffer (observed as a single xrun at ~90 ms).
-    const auto snapshot = currentSnapshot();
-    if (snapshot != nullptr && ! snapshot->tracks.empty() && actualBlockSize.load() > 0)
+    if (! allPrepared && snapshot != nullptr && ! snapshot->tracks.empty() && actualBlockSize.load() > 0)
     {
         juce::AudioBuffer<float> warmup(2, actualBlockSize.load());
         const auto wasPlaying = playing.load();
@@ -4267,6 +4441,15 @@ void MixEngine::processTrackStage(Track& track,
         track.peak.store(0.0f, std::memory_order_relaxed);
         track.lastBlockPeak = 0.0f;
     };
+
+    if (track.dormant
+        && track.plugin == nullptr
+        && track.sf2 == nullptr
+        && track.audio == nullptr)
+    {
+        clearTrackOutput();
+        return;
+    }
 
     if (activeJob.enabledTracks != nullptr
         && (trackIndex < 0

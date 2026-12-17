@@ -107,6 +107,8 @@ public:
         std::atomic<int> externalPins { 0 };
         juce::MidiBuffer emptyMidi;
         juce::AudioBuffer<float> scratch;
+        double preparedSampleRate = 0.0;
+        int preparedBlockSize = 0;
     };
 
     struct SendSlot
@@ -156,8 +158,11 @@ public:
         std::array<bool, 16> sustainPedal {};
         std::atomic<bool> pendingAllNotesOff { false };
         int noteOffset = 0;
+        bool dormant = false;
         mutable juce::SpinLock eventsLock;
         mutable juce::SpinLock mixLock;
+        double preparedSampleRate = 0.0;
+        int preparedBlockSize = 0;
     };
 
     struct Bus
@@ -253,7 +258,10 @@ public:
         float gain = 1.0f;
         float pan = 0.0f;
         bool testPattern = false;
+        bool dormant = false;
         juce::AudioBuffer<float> renderBuffer;
+        double preparedSampleRate = 0.0;
+        int preparedBlockSize = 0;
     };
 
     struct StagingGraph
@@ -372,6 +380,7 @@ public:
     MixEngine();
     ~MixEngine() override;
 
+    void configure(const Config& config);
     bool open(const Config& config, juce::String& error);
     // Release the audio device but keep plugins/tracks resident: the next Play
     // only re-opens the device instead of rebuilding the whole sidecar.
@@ -396,6 +405,9 @@ public:
                       const juce::String& name = {},
                       float gain = 1.0f,
                       float pan = 0.0f);
+    int addDormantTrack(const juce::String& name = {},
+                        float gain = 1.0f,
+                        float pan = 0.0f);
     void clearTracks();
     int trackCount() const;
     MixTrackInfo trackInfo(int index) const;

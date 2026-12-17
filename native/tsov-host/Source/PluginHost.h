@@ -37,6 +37,10 @@ public:
                                                              int blockSize,
                                                              juce::String& error);
 
+    // Releases cached JUCE AudioPluginFormatManager / PluginDescription entries.
+    // Must be called before ScopedJuceInitialiser_GUI shuts down.
+    static void clearCache();
+
     // Creates an effect and configures its main buses as stereo in/out.
     static std::unique_ptr<juce::AudioPluginInstance> createEffect(const juce::String& path,
                                                                    double sampleRate,

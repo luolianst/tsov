@@ -1,11 +1,34 @@
 #include "PluginHost.h"
 
 #include <cmath>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 
 namespace tsov
 {
 namespace
 {
+struct PluginCache
+{
+    std::mutex mutex;
+    std::unique_ptr<juce::AudioPluginFormatManager> formatManager;
+    std::unordered_map<std::string, juce::PluginDescription> descriptions;
+};
+
+PluginCache& pluginCache()
+{
+    static PluginCache cache;
+    return cache;
+}
+
+std::string normalizedPluginCacheKey(const juce::String& path)
+{
+    const auto file = juce::File(path);
+    const auto canonical = file.exists() ? file.getFullPathName() : path.trim();
+    return canonical.toLowerCase().toStdString();
+}
+
 juce::AudioPluginFormat* findVst3(juce::AudioPluginFormatManager& formats)
 {
     for (int i = 0; i < formats.getNumFormats(); ++i)
@@ -299,9 +322,45 @@ std::unique_ptr<juce::AudioPluginInstance> PluginHost::create(const juce::String
                                                               int blockSize,
                                                               juce::String& error)
 {
-    juce::AudioPluginFormatManager formats;
-    formats.addDefaultFormats();
-    return loadFirstClass(formats, path, sampleRate, blockSize, error);
+    auto& cache = pluginCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.formatManager == nullptr)
+    {
+        cache.formatManager = std::make_unique<juce::AudioPluginFormatManager>();
+        cache.formatManager->addDefaultFormats();
+    }
+
+    const auto key = normalizedPluginCacheKey(path);
+    auto it = cache.descriptions.find(key);
+    if (it == cache.descriptions.end())
+    {
+        auto* vst3 = findVst3(*cache.formatManager);
+        if (vst3 == nullptr)
+        {
+            error = "VST3 format not available";
+            return {};
+        }
+
+        juce::OwnedArray<juce::PluginDescription> descriptions;
+        vst3->findAllTypesForFile(descriptions, path);
+        if (descriptions.isEmpty())
+        {
+            error = "no VST3 class found in " + path;
+            return {};
+        }
+
+        it = cache.descriptions.emplace(key, *descriptions[0]).first;
+    }
+
+    return cache.formatManager->createPluginInstance(it->second, sampleRate, blockSize, error);
+}
+
+void PluginHost::clearCache()
+{
+    auto& cache = pluginCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.descriptions.clear();
+    cache.formatManager.reset();
 }
 
 std::unique_ptr<juce::AudioPluginInstance> PluginHost::createEffect(const juce::String& path,

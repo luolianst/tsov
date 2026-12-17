@@ -38,6 +38,41 @@ void line(const juce::String& text)
     std::cout << text << std::endl;
 }
 
+struct ScopedPluginCacheCleanup
+{
+    ~ScopedPluginCacheCleanup()
+    {
+        tsov::PluginHost::clearCache();
+    }
+};
+
+double ticksToMs(juce::int64 startTicks, juce::int64 endTicks)
+{
+    const auto ticksPerSecond = juce::Time::getHighResolutionTicksPerSecond();
+    if (ticksPerSecond <= 0 || endTicks <= startTicks)
+        return 0.0;
+    return (double) (endTicks - startTicks) * 1000.0 / (double) ticksPerSecond;
+}
+
+struct StartupTrackTiming
+{
+    int index = 0;
+    juce::String name;
+    juce::String type;
+    double ms = 0.0;
+};
+
+struct StartupTimingReport
+{
+    double totalMs = 0.0;
+    double manifestMs = 0.0;
+    double busesMs = 0.0;
+    double tracksMs = 0.0;
+    double masterEffectsMs = 0.0;
+    double openMs = 0.0;
+    std::vector<StartupTrackTiming> tracks;
+};
+
 struct MixEffectSpec
 {
     juce::String type { "vst3" };
@@ -374,6 +409,10 @@ bool loadMixManifest(const juce::File& file,
                 error = "manifest item " + juce::String(index) + " has no audio path";
                 return false;
             }
+        }
+        else if (spec.type == "dormant")
+        {
+            // Zero-cost placeholder track awakened later via graph_patch(replace_track_source).
         }
         else
         {
@@ -817,20 +856,52 @@ bool addBusSpecsToEngine(tsov::MixEngine& engine,
     return true;
 }
 
+struct PreloadedTrackAsset
+{
+    bool attempted = false;
+    std::unique_ptr<juce::AudioBuffer<float>> audio;
+    std::unique_ptr<tsov::SF2Synth> sf2;
+    juce::String error;
+    double loadMs = 0.0;
+};
+
 bool addMixSpecToEngine(tsov::MixEngine& engine,
                         const MixTrackSpec& spec,
                         double sampleRate,
                         int blockSize,
                         bool testPattern,
-                        juce::String& error)
+                        juce::String& error,
+                        PreloadedTrackAsset* preloaded = nullptr)
 {
     int trackIndex = -1;
 
-    if (spec.type == "audio")
+    if (spec.type == "dormant")
     {
-        auto audio = loadAudioAsset(juce::File(spec.audio), error);
-        if (audio == nullptr)
+        trackIndex = engine.addDormantTrack(spec.name, (float) spec.gain, (float) spec.pan);
+        if (trackIndex < 0)
+        {
+            error = "addDormantTrack failed";
             return false;
+        }
+    }
+    else if (spec.type == "audio")
+    {
+        std::unique_ptr<juce::AudioBuffer<float>> audio;
+        if (preloaded != nullptr && preloaded->attempted)
+        {
+            if (preloaded->error.isNotEmpty() || preloaded->audio == nullptr)
+            {
+                error = preloaded->error.isNotEmpty() ? preloaded->error : juce::String("preloaded audio asset missing");
+                return false;
+            }
+            audio = std::move(preloaded->audio);
+        }
+        else
+        {
+            audio = loadAudioAsset(juce::File(spec.audio), error);
+            if (audio == nullptr)
+                return false;
+        }
         trackIndex = engine.addAudioTrack(std::move(audio), spec.name,
                                           (float) spec.gain, (float) spec.pan);
         if (trackIndex < 0)
@@ -841,9 +912,22 @@ bool addMixSpecToEngine(tsov::MixEngine& engine,
     }
     else if (spec.type == "sf2")
     {
-        auto synth = std::make_unique<tsov::SF2Synth>();
-        if (! synth->load(spec.soundfont, spec.bank, spec.program, sampleRate, {}, error))
-            return false;
+        std::unique_ptr<tsov::SF2Synth> synth;
+        if (preloaded != nullptr && preloaded->attempted)
+        {
+            if (preloaded->error.isNotEmpty() || preloaded->sf2 == nullptr)
+            {
+                error = preloaded->error.isNotEmpty() ? preloaded->error : juce::String("preloaded sf2 synth missing");
+                return false;
+            }
+            synth = std::move(preloaded->sf2);
+        }
+        else
+        {
+            synth = std::make_unique<tsov::SF2Synth>();
+            if (! synth->load(spec.soundfont, spec.bank, spec.program, sampleRate, {}, error))
+                return false;
+        }
         trackIndex = engine.addSf2Track(std::move(synth), spec.name,
                                         (float) spec.gain, (float) spec.pan,
                                         spec.note - 60, testPattern);
@@ -1286,6 +1370,10 @@ bool parseTrackSpecValue(const juce::var& value,
             return false;
         }
     }
+    else if (out.type == "dormant")
+    {
+        // Zero-cost placeholder track awakened later via replace_track_source.
+    }
     else if (out.type == "vst3")
     {
         const auto pluginValue = object->hasProperty("plugin")
@@ -1384,6 +1472,11 @@ bool buildStagedTrackSource(const MixTrackSpec& spec,
     out.pan = (float) spec.pan;
     out.testPattern = testPattern;
 
+    if (spec.type == "dormant")
+    {
+        out.dormant = true;
+        return true;
+    }
     if (spec.type == "audio")
     {
         out.audio = loadAudioAsset(juce::File(spec.audio), error);
@@ -1731,6 +1824,7 @@ int runEngine(bool nullDevice,
               const juce::String& statePath)
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
+    ScopedPluginCacheCleanup pluginCacheCleanup;
 
     tsov::AudioEngine engine;
     tsov::AudioEngine::Config config;
@@ -1854,6 +1948,7 @@ int scanVst3()
 int testPlugin(const juce::String& path, double sampleRate, int blockSize)
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
+    ScopedPluginCacheCleanup pluginCacheCleanup;
     juce::String error;
     const auto report = tsov::PluginHost::test(path, sampleRate, blockSize, error);
     if (error.isNotEmpty())
@@ -1881,6 +1976,7 @@ int runPluginEditor(const juce::String& pluginPath,
                     const juce::String& statePath)
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
+    ScopedPluginCacheCleanup pluginCacheCleanup;
 
     juce::String pluginError;
     auto instance = tsov::PluginHost::create(pluginPath, sampleRate, blockSize, pluginError);
@@ -2041,6 +2137,7 @@ int runMixEngine(bool nullDevice,
     }
 
     juce::ScopedJuceInitialiser_GUI juceInit;
+    ScopedPluginCacheCleanup pluginCacheCleanup;
 
     tsov::MixEngine engine;
     tsov::MixEngine::Config config;
@@ -2050,6 +2147,7 @@ int runMixEngine(bool nullDevice,
     config.blockSize = blockSize;
     config.inputChannels = (monitorInput || recordPath.isNotEmpty()) ? 2 : 0;
     config.monitorInput = monitorInput;
+    engine.configure(config);
 
     const auto trackCount = juce::jlimit(1, 16, requestedTracks);
 
@@ -2999,6 +3097,10 @@ int runIpcServer(const juce::String& manifestPath,
                  bool monitorInput)
 {
     juce::ScopedJuceInitialiser_GUI juceInit;
+    ScopedPluginCacheCleanup pluginCacheCleanup;
+
+    const auto startupStartTicks = juce::Time::getHighResolutionTicks();
+    StartupTimingReport startupTiming;
 
     tsov::MixEngine engine;
     tsov::MixEngine::Config config;
@@ -3008,17 +3110,20 @@ int runIpcServer(const juce::String& manifestPath,
     config.blockSize = blockSize;
     config.inputChannels = juce::jlimit(0, 2, inputChannels);
     config.monitorInput = monitorInput;
+    engine.configure(config);
 
     std::vector<MixTrackSpec> specs;
     std::vector<MixBusSpec> busSpecs;
     std::vector<MixEffectSpec> masterEffectSpecs;
     juce::String manifestError;
+    const auto manifestStartTicks = juce::Time::getHighResolutionTicks();
     if (! loadMixManifest(juce::File(manifestPath), specs, busSpecs,
                           masterEffectSpecs, manifestError, true))
     {
         std::cerr << "manifest load failed: " << manifestError << std::endl;
         return 6;
     }
+    startupTiming.manifestMs = ticksToMs(manifestStartTicks, juce::Time::getHighResolutionTicks());
     // P129: raise live manifest track limit from 16 to 128 for large arrangements.
     constexpr size_t kMaxManifestTracks = 128;
     if (specs.size() > kMaxManifestTracks)
@@ -3028,32 +3133,110 @@ int runIpcServer(const juce::String& manifestPath,
     }
 
     {
+        const auto busesStartTicks = juce::Time::getHighResolutionTicks();
         juce::String busLoadError;
         if (! addBusSpecsToEngine(engine, busSpecs, sampleRate, blockSize, busLoadError))
         {
             std::cerr << "bus load failed: " << busLoadError << std::endl;
             return 4;
         }
+        startupTiming.busesMs = ticksToMs(busesStartTicks, juce::Time::getHighResolutionTicks());
     }
 
-    for (const auto& spec : specs)
     {
-        juce::String loadError;
-        if (! addMixSpecToEngine(engine, spec, sampleRate, blockSize, false, loadError))
+        const auto tracksStartTicks = juce::Time::getHighResolutionTicks();
+        std::vector<PreloadedTrackAsset> preloaded(specs.size());
+        std::vector<size_t> preloadIndices;
+        preloadIndices.reserve(specs.size());
+        for (size_t i = 0; i < specs.size(); ++i)
         {
-            std::cerr << "track load failed: " << loadError << std::endl;
-            return 4;
+            if (specs[i].type == "audio" || specs[i].type == "sf2")
+                preloadIndices.push_back(i);
         }
+        if (preloadIndices.size() >= 2)
+        {
+            const auto workerCount = juce::jmin<size_t>(4, preloadIndices.size());
+            std::atomic<size_t> cursor { 0 };
+            std::vector<std::thread> workers;
+            workers.reserve(workerCount);
+            for (size_t w = 0; w < workerCount; ++w)
+            {
+                workers.emplace_back([&]()
+                {
+                    while (true)
+                    {
+                        const auto pos = cursor.fetch_add(1, std::memory_order_relaxed);
+                        if (pos >= preloadIndices.size())
+                            break;
+                        const auto idx = preloadIndices[pos];
+                        const auto& spec = specs[idx];
+                        auto& slot = preloaded[idx];
+                        slot.attempted = true;
+                        const auto t0 = juce::Time::getHighResolutionTicks();
+                        if (spec.type == "audio")
+                        {
+                            slot.audio = loadAudioAsset(juce::File(spec.audio), slot.error);
+                        }
+                        else if (spec.type == "sf2")
+                        {
+                            slot.sf2 = std::make_unique<tsov::SF2Synth>();
+                            if (! slot.sf2->load(spec.soundfont,
+                                                 spec.bank,
+                                                 spec.program,
+                                                 sampleRate,
+                                                 {},
+                                                 slot.error))
+                            {
+                                slot.sf2.reset();
+                            }
+                        }
+                        slot.loadMs = ticksToMs(t0, juce::Time::getHighResolutionTicks());
+                    }
+                });
+            }
+            for (auto& worker : workers)
+                worker.join();
+        }
+
+        startupTiming.tracks.reserve(specs.size());
+        for (size_t i = 0; i < specs.size(); ++i)
+        {
+            const auto& spec = specs[i];
+            const auto trackStartTicks = juce::Time::getHighResolutionTicks();
+            juce::String loadError;
+            if (! addMixSpecToEngine(engine,
+                                     spec,
+                                     sampleRate,
+                                     blockSize,
+                                     false,
+                                     loadError,
+                                     preloaded[i].attempted ? &preloaded[i] : nullptr))
+            {
+                std::cerr << "track load failed: " << loadError << std::endl;
+                return 4;
+            }
+            StartupTrackTiming item;
+            item.index = (int) i;
+            item.name = spec.name;
+            item.type = spec.type;
+            item.ms = preloaded[i].loadMs
+                    + ticksToMs(trackStartTicks, juce::Time::getHighResolutionTicks());
+            startupTiming.tracks.push_back(std::move(item));
+        }
+        startupTiming.tracksMs = ticksToMs(tracksStartTicks, juce::Time::getHighResolutionTicks());
     }
     {
+        const auto masterStartTicks = juce::Time::getHighResolutionTicks();
         juce::String masterLoadError;
         if (! addMasterEffectsToEngine(engine, masterEffectSpecs, sampleRate, blockSize, masterLoadError))
         {
             std::cerr << "master effect load failed: " << masterLoadError << std::endl;
             return 4;
         }
+        startupTiming.masterEffectsMs = ticksToMs(masterStartTicks, juce::Time::getHighResolutionTicks());
     }
 
+    const auto openStartTicks = juce::Time::getHighResolutionTicks();
     if (nullDevice)
     {
         engine.runNull(0);
@@ -3068,6 +3251,33 @@ int runIpcServer(const juce::String& manifestPath,
             return 3;
         }
         engine.stop();
+    }
+    startupTiming.openMs = ticksToMs(openStartTicks, juce::Time::getHighResolutionTicks());
+    startupTiming.totalMs = ticksToMs(startupStartTicks, juce::Time::getHighResolutionTicks());
+
+    {
+        auto sorted = startupTiming.tracks;
+        std::sort(sorted.begin(), sorted.end(), [](const StartupTrackTiming& a, const StartupTrackTiming& b)
+        {
+            return a.ms > b.ms;
+        });
+        juce::String topSummary;
+        const auto topCount = juce::jmin<size_t>(5, sorted.size());
+        for (size_t i = 0; i < topCount; ++i)
+        {
+            if (i > 0)
+                topSummary << ", ";
+            topSummary << sorted[i].name << "(" << sorted[i].type << "):"
+                       << juce::String(sorted[i].ms, 1) << "ms";
+        }
+        std::cerr << "startup_timing total=" << juce::String(startupTiming.totalMs, 1)
+                  << "ms manifest=" << juce::String(startupTiming.manifestMs, 1)
+                  << "ms buses=" << juce::String(startupTiming.busesMs, 1)
+                  << "ms tracks=" << juce::String(startupTiming.tracksMs, 1)
+                  << "ms master=" << juce::String(startupTiming.masterEffectsMs, 1)
+                  << "ms open=" << juce::String(startupTiming.openMs, 1)
+                  << "ms top=[" << topSummary << "]"
+                  << std::endl;
     }
 
     EditorManager editorManager(engine);
@@ -4540,11 +4750,33 @@ int runIpcServer(const juce::String& manifestPath,
                             result->setProperty("version", "0.1.0");
                             result->setProperty("sampleRate", engine.sampleRate());
                             result->setProperty("blockSize", engine.blockSize());
+                            result->setProperty("deviceName", engine.deviceName());
                             result->setProperty("outputLatencySamples", engine.outputLatencySamples());
                             result->setProperty("tracks", engine.trackCount());
                             result->setProperty("graph_rev",
                                                 (juce::int64) engine.graphRevision());
                             result->setProperty("revision", revision.load());
+
+                            auto* timingObj = new juce::DynamicObject();
+                            timingObj->setProperty("total_ms", std::round(startupTiming.totalMs * 10.0) / 10.0);
+                            timingObj->setProperty("manifest_ms", std::round(startupTiming.manifestMs * 10.0) / 10.0);
+                            timingObj->setProperty("buses_ms", std::round(startupTiming.busesMs * 10.0) / 10.0);
+                            timingObj->setProperty("tracks_ms", std::round(startupTiming.tracksMs * 10.0) / 10.0);
+                            timingObj->setProperty("master_effects_ms", std::round(startupTiming.masterEffectsMs * 10.0) / 10.0);
+                            timingObj->setProperty("open_ms", std::round(startupTiming.openMs * 10.0) / 10.0);
+                            juce::Array<juce::var> trackTimings;
+                            for (const auto& item : startupTiming.tracks)
+                            {
+                                auto* t = new juce::DynamicObject();
+                                t->setProperty("index", item.index);
+                                t->setProperty("name", item.name);
+                                t->setProperty("type", item.type);
+                                t->setProperty("ms", std::round(item.ms * 10.0) / 10.0);
+                                trackTimings.add(juce::var(t));
+                            }
+                            timingObj->setProperty("tracks", trackTimings);
+                            result->setProperty("startup_timing", juce::var(timingObj));
+
                             response = makeResponse(id, juce::var(result));
                         }
                     }
@@ -4559,6 +4791,7 @@ int runIpcServer(const juce::String& manifestPath,
                         result->setProperty("recordDropouts", engine.recordingDropouts());
                         result->setProperty("sampleRate", engine.sampleRate());
                         result->setProperty("blockSize", engine.blockSize());
+                        result->setProperty("deviceName", engine.deviceName());
                         result->setProperty("outputLatencySamples", engine.outputLatencySamples());
                         result->setProperty("loopStart", (juce::int64) engine.loopStartSamples());
                         result->setProperty("loopEnd", (juce::int64) engine.loopEndSamples());

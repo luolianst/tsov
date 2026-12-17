@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <mutex>
 
 #if JUCE_WINDOWS
  #include <windows.h>
@@ -43,6 +44,7 @@ WriteFloatFn pWriteFloat = nullptr;
 
 #if JUCE_WINDOWS
 HMODULE fluidModule = nullptr;
+std::mutex fluidLibraryMutex;
 #endif
 
 template <typename Fn>
@@ -65,6 +67,7 @@ bool bindProc(Fn& fn, const char* name, juce::String& error)
 bool ensureLibrary(const juce::String& libraryPath, juce::String& error)
 {
 #if JUCE_WINDOWS
+    std::lock_guard<std::mutex> lock(fluidLibraryMutex);
     if (fluidModule != nullptr)
         return true;
 
