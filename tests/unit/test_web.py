@@ -43,6 +43,10 @@ def env(monkeypatch):
     try:
         yield {"dir": d, "app": app, "client": client}
     finally:
+        try:
+            app.state.tsov.live.close()
+        except Exception:  # noqa: BLE001
+            pass
         rmtree_force(d)   # 清理：.git/objects 只读属性 → chmod 强删（见 _cleanup.py）
 
 

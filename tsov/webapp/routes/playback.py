@@ -265,6 +265,11 @@ def register(app: FastAPI) -> None:
         except HostError as exc:
             raise HTTPException(502, f"实时宿主重启失败：{exc}") from exc
 
+    @app.post("/api/live/release-device")
+    def live_release_device() -> dict:
+        """P126：立即释放实时宿主占用的音频驱动（停播并交还声卡，保留插件热态）。"""
+        return st().live.release_device_now()
+
     @app.post("/api/projects/{name}/play")
     def play(name: str, body: PlayIn | None = None) -> dict:
         """后端实时宿主播放（一次只跑一个，忙时 409）。

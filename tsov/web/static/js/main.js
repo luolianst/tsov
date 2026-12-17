@@ -528,6 +528,19 @@ function boot() {
     loopBtn: $('btn-loop'),      // M-V8 E1：循环开关
     metroBtn: $('btn-metro'),    // M-V8 E1：节拍器开关
   });
+  const btnReleaseAudio = $('btn-release-audio');
+  if (btnReleaseAudio) {
+    btnReleaseAudio.addEventListener('click', async () => {
+      try {
+        if (store.playing) await playback.stopAll();
+        const r = await api.releaseLiveDevice();
+        toast(r && r.released ? t('已释放音频驱动') : t('音频驱动当前未占用'));
+        await refreshLiveStatus();
+      } catch (e) {
+        setError(t('释放音频驱动失败：') + e.message);
+      }
+    });
+  }
   /* M-V8 E5：编辑工具集（工具条 / 快捷键 / 剪贴板 / 状态栏 chips） */
   tools.init({
     bar: $('tools-bar'),

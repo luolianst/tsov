@@ -1270,5 +1270,10 @@ export const EN = {
   '已调大音频缓冲到 512 样本。': 'Live buffer increased to 512 samples.',
   '关闭弹窗/菜单 · 回智能指针 · 清选区 · 退单轨': 'Close modal/menu · Smart tool · Clear selection · Exit single track',
   '取消音符选区': 'Clear note selection',
+  '释放驱动': 'Release Audio',
+  '立即释放音频驱动（交还声卡给其他软件，保留插件热态）': 'Release the audio driver immediately so other apps can use it while keeping plugins warm',
+  '已释放音频驱动': 'Audio driver released',
+  '音频驱动当前未占用': 'Audio driver is not currently held',
+  '释放音频驱动失败：': 'Failed to release audio driver: ',
   '）': ')',
 };

@@ -128,6 +128,49 @@ def test_p126_release_timeout_forces_sidecar_shutdown(monkeypatch):
     assert client.shutdown_called is True
 
 
+def test_p126_release_device_endpoint_and_ui_button(tmp_path):
+    from fastapi.testclient import TestClient
+    from tsov.webapp import create_app
+
+    app = create_app(output_dir=tmp_path)
+    client = TestClient(app)
+
+    # 无活跃宿主时幂等返回 released=False
+    r0 = client.post("/api/live/release-device")
+    assert r0.status_code == 200
+    assert r0.json() == {"ok": True, "released": False, "had_client": False}
+
+    # 有活跃宿主（即便插件窗打开）时显式点击立即释放驱动
+    class _FakeClient:
+        info = {"sampleRate": 48000.0}
+
+        def __init__(self):
+            self.actions: list[str] = []
+
+        def transport(self, action, **kwargs):
+            self.actions.append(action)
+            return {"ok": True}
+
+        def editor_status(self):
+            return {"open": True, "count": 1}
+
+        def stop(self):
+            pass
+
+    fake = _FakeClient()
+    app.state.tsov.live._client = fake
+    app.state.tsov.live._project_name = "demo"
+    r1 = client.post("/api/live/release-device")
+    assert r1.status_code == 200
+    assert r1.json() == {"ok": True, "released": True, "had_client": True}
+    assert "release_device" in fake.actions
+    app.state.tsov.live._cancel_idle_shutdown()
+
+    # 前端按钮 DOM 存在性检查
+    html = (_JS_ROOT.parent / "index.html").read_text(encoding="utf-8")
+    assert 'id="btn-release-audio"' in html
+
+
 # ---------------- P127：Kontakt 换音源不再残留旧 .state / 跨轨串味 ----------------
 
 

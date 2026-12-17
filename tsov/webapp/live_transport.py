@@ -2874,6 +2874,28 @@ class LiveTransport:
             # 旧版 sidecar / IPC 已断 → 退回整进程关闭（下次播放重建）
             self._shutdown_client(send_stop=False)
 
+    def release_device_now(self) -> dict[str, Any]:
+        """P126：用户/agent 显式立即释放音频驱动（停播并交还声卡，保留 sidecar 与插件热态）。"""
+        with self._session_lock:
+            client = self._client
+            project_name = self._project_name
+            was_playing = not self._stop.is_set()
+        if client is None:
+            return {"ok": True, "released": False, "had_client": False}
+        if was_playing:
+            self.stop(project_name, release_now=True)
+        if self._release_timer is not None:
+            self._release_timer.cancel()
+            self._release_timer = None
+        # 用户显式请求立即交还声卡时，即便存在打开的插件窗也执行 release_device
+        self._release_device()
+        with self._session_lock:
+            still_current = self._client is client
+            play_gen = self._play_gen
+        if still_current:
+            self._schedule_idle_shutdown(client, play_gen)
+        return {"ok": True, "released": True, "had_client": True}
+
     @staticmethod
     def _live_metrics_from_state(
         state: dict[str, Any],
@@ -3257,14 +3279,31 @@ class LiveTransport:
             client = self._ensure_client(project)
         if duration is None:
             duration = max(0.001, float(score_duration(project.score, project.root)))
-        return client.offline_bounce(
-            str(out_wav),
-            stems_dir=str(stems_dir) if stems_dir is not None else None,
-            start=max(0.0, start),
-            duration=duration,
-            bit_depth=int(bit_depth),
-            tracks=list(tracks) if tracks is not None else None,
-        )
+        try:
+            return client.offline_bounce(
+                str(out_wav),
+                stems_dir=str(stems_dir) if stems_dir is not None else None,
+                start=max(0.0, start),
+                duration=duration,
+                bit_depth=int(bit_depth),
+                tracks=list(tracks) if tracks is not None else None,
+            )
+        finally:
+            # P126 / P125：离线 bounce 完成后，若处于非播放态且无打开编辑器，立即释放音频驱动，
+            # 防止冷启 bounce 把独占声卡（如 GP-50）继续锁在后台。
+            with self._session_lock:
+                still_current = self._client is client
+                stopped = self._stop.is_set()
+                play_gen = self._play_gen
+            if still_current and stopped:
+                if self._release_timer is not None:
+                    self._release_timer.cancel()
+                    self._release_timer = None
+                if not self._has_open_editor(client):
+                    self._release_device()
+                with self._session_lock:
+                    if self._client is client:
+                        self._schedule_idle_shutdown(client, play_gen)
 
     # ---------------- transport ----------------
 

@@ -96,6 +96,7 @@ export const api = {
   syncEditorState: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/live/sync-editor-state', body || {}),
   liveStatus: (project) => req('/api/live/status' + (project ? '?project=' + encodeURIComponent(project) : '')),
   setLiveBlockSize: (blockSize) => post('/api/live/block-size', { block_size: Number(blockSize) }),
+  releaseLiveDevice: () => post('/api/live/release-device', {}),
   liveBounce: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/live/bounce', body || {}),
   openLiveEditor: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/live/open-editor', body || {}),
   play: (name, body) => post('/api/projects/' + encodeURIComponent(name) + '/play', body || {}),
