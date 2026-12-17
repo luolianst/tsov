@@ -35,13 +35,10 @@ def register(app: FastAPI) -> None:
         except Exception:  # noqa: BLE001
             return False, 0
 
-    def _invalidate_live(name: str) -> None:
+    def _stop_live_for_freeze(name: str) -> None:
+        """冻结/解冻前仅停播，保留热态 sidecar；谱面落盘后由 graph_patch 原地热替换单轨源。"""
         try:
             st().live.stop(name)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            st().live.invalidate(name)
         except Exception:  # noqa: BLE001
             pass
 
@@ -60,7 +57,7 @@ def register(app: FastAPI) -> None:
             raise HTTPException(409, {"error": f"轨道「{tr.name}」已冻结（重冻需 force=true）",
                                       "state": "frozen", "freeze": dict(tr.freeze)})
         was_playing, playhead = _playback_snapshot(name)
-        _invalidate_live(name)
+        _stop_live_for_freeze(name)
 
         try:
             meta = render_freeze_asset(
@@ -109,7 +106,7 @@ def register(app: FastAPI) -> None:
         if not tr.freeze:
             raise HTTPException(409, {"error": f"轨道「{tr.name}」未冻结", "state": "unfrozen"})
         was_playing, playhead = _playback_snapshot(name)
-        _invalidate_live(name)
+        _stop_live_for_freeze(name)
         batch = EditBatch("解冻轨道")
         batch.add("unfreeze_track", track=int(body.track))
         result = proj.apply_batch(batch, f"解冻轨道：{tr.name}")
@@ -158,7 +155,7 @@ def register(app: FastAPI) -> None:
                 "state": project_state(proj),
             }
         was_playing, playhead = _playback_snapshot(name)
-        _invalidate_live(name)
+        _stop_live_for_freeze(name)
         rendered: list[tuple[int, str, dict]] = []
         failed: list[dict] = []
         for idx in stale_indices:

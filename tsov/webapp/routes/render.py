@@ -23,6 +23,7 @@ from ...host.host_client import HostError
 from ..helpers import score_duration
 from ..live_transport import LiveSyncError, LiveUnsupported
 from ..models import ExportIn
+from ..preview_snapshot import publish_preview_snapshot_event, save_preview_snapshot_from_wav
 from ..state import WebState
 
 
@@ -292,6 +293,12 @@ def register(app: FastAPI) -> None:
                 raise HTTPException(409, {"error": str(e), "stale": True})
             raise
         if live_report is not None:
+            if body.mix and body.range is None and (out_dir / "mix.wav").is_file():
+                try:
+                    snap = save_preview_snapshot_from_wav(proj, out_dir / "mix.wav", source="live_export")
+                    publish_preview_snapshot_event(state, proj, snap)
+                except Exception:  # noqa: BLE001 -- snapshot update never breaks export
+                    pass
             return live_report
 
         # 离线兜底路径（VST2 / 自定义总线 / 宿主机无 tsov-host）
@@ -324,6 +331,12 @@ def register(app: FastAPI) -> None:
             raise
         finally:
             session.close()
+        if body.mix and body.range is None and (out_dir / "mix.wav").is_file():
+            try:
+                snap = save_preview_snapshot_from_wav(proj, out_dir / "mix.wav", source="offline_export")
+                publish_preview_snapshot_event(state, proj, snap)
+            except Exception:  # noqa: BLE001
+                pass
         return report
 
     # ---------------- P62b：插件编辑器状态（前端轮询用） ----------------

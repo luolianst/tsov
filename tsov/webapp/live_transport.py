@@ -47,6 +47,29 @@ _DEFAULT_SF2 = _REPO_ROOT / "vendor" / "soundfonts" / "FluidR3_GM.sf2"
 _DEFAULT_SFIZZ = Path("D:/VST3/sfizz.vst3")
 _LIVE_BLOCK_SIZES = frozenset({132, 256, 512})
 _DEFAULT_LIVE_BLOCK_SIZE = 256
+_LIVE_DEVICE_MODES = frozenset({"shared", "exclusive"})
+_DEFAULT_LIVE_DEVICE_MODE = "shared"
+_DEVICE_TYPE_SHARED = "Windows Audio"
+_DEVICE_TYPE_EXCLUSIVE = "Exclusive"
+
+
+def _validated_live_device_mode(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.strip().lower()
+    return normalized if normalized in _LIVE_DEVICE_MODES else None
+
+
+def _resolve_live_device_mode() -> str:
+    """Resolve env TSOV_LIVE_DEVICE_TYPE > global settings > 'shared'."""
+
+    env_value = str(os.environ.get("TSOV_LIVE_DEVICE_TYPE", "") or "").strip()
+    if env_value:
+        return "exclusive" if "exclusive" in env_value.lower() else "shared"
+    configured = _validated_live_device_mode(
+        get_global_settings().get("live_device_mode")
+    )
+    return configured or _DEFAULT_LIVE_DEVICE_MODE
 
 
 def get_global_settings() -> dict[str, Any]:
@@ -416,14 +439,24 @@ class LiveTransport:
         self._last_error = ""
         self._last_ensure_timing: dict[str, float] = {}
         self._device_type = ""
+        self._device_mode = _resolve_live_device_mode()
+        self._pending_device_mode: str | None = None
         self._block_size = _resolve_live_block_size()
         self._pending_block_size: int | None = None
         self._block_restart_inflight = False
+        self._woken_track_uids: set[str] = set()
+        self._dormant_score_tracks: set[int] = set()
+        self._progressive_pending_tracks: list[int] = []
+        self._progressive_total_active: int = 0
+        self._warmup_current_track: str = ""
+        self._warmup_gen: int = 0
         self._play_gen = 0        # stop() 只释放「本代」设备：新起播后到的 stop 不杀设备
         self._invalidate_seq = 0
         self._client_invalidate_seq = 0
         self._idle_timer: threading.Timer | None = None   # 停播后的常驻回收计时器
         self._metronome_enabled: bool = False
+        self._release_timeout: float = 2.0
+        self._last_loaded_graph: dict[str, Any] | None = None
 
     # ---------------- lifecycle ----------------
 
@@ -485,28 +518,54 @@ class LiveTransport:
         finally:
             self._lifecycle_lock.release()
 
+    def _warmup_snapshot(self) -> dict[str, Any]:
+        with self._session_lock:
+            pending = list(self._progressive_pending_tracks)
+            total = max(int(self._progressive_total_active), len(pending))
+            ready = max(0, total - len(pending))
+            current = str(self._warmup_current_track or "")
+        return {
+            "active": bool(pending),
+            "ready": ready,
+            "total": total,
+            "current_track": current,
+            "pending_tracks": pending,
+        }
+
     def live_sync_status(self, project_name: str = "") -> dict[str, Any]:
         """Return the last published sync snapshot without touching lifecycle locks."""
 
+        warmup = self._warmup_snapshot()
         with self._session_lock:
             name = str(project_name or self._project_name or "")
             if name and name in self._sync_status_by_project:
-                return dict(self._sync_status_by_project[name])
+                out = dict(self._sync_status_by_project[name])
+                out.setdefault("warmup", warmup)
+                return out
             if not name or name == self._project_name:
-                return dict(self._live_sync_status)
+                out = dict(self._live_sync_status)
+                out.setdefault("warmup", warmup)
+                return out
         return {
             "state": "idle",
             "pending_rev": 0,
             "synced_rev": 0,
             "error": None,
+            "warmup": warmup,
         }
 
     def _publish_live_sync(self, project_name: str, status: dict[str, Any]) -> None:
+        warmup = (
+            dict(status["warmup"])
+            if isinstance(status.get("warmup"), dict)
+            else self._warmup_snapshot()
+        )
         snapshot = {
             "state": str(status.get("state") or "idle"),
             "pending_rev": int(status.get("pending_rev", 0) or 0),
             "synced_rev": int(status.get("synced_rev", 0) or 0),
             "error": status.get("error"),
+            "warmup": warmup,
         }
         with self._session_lock:
             self._sync_status_by_project[project_name] = dict(snapshot)
@@ -545,13 +604,112 @@ class LiveTransport:
             )
         return tuple(out)
 
-    @classmethod
-    def _score_structure_signature(cls, project) -> tuple:
+    @staticmethod
+    def _lazy_muted_enabled() -> bool:
+        return str(os.environ.get("TSOV_LIVE_LAZY_MUTED", "1") or "1").strip() != "0"
+
+    @staticmethod
+    def _progressive_enabled() -> bool:
+        return str(os.environ.get("TSOV_LIVE_PROGRESSIVE", "1") or "1").strip() != "0"
+
+    @staticmethod
+    def _progressive_min_heavy() -> int:
+        try:
+            return max(2, int(os.environ.get("TSOV_LIVE_PROGRESSIVE_MIN_HEAVY", "4")))
+        except ValueError:
+            return 4
+
+    @staticmethod
+    def _progressive_initial_heavy() -> int:
+        try:
+            return max(1, int(os.environ.get("TSOV_LIVE_PROGRESSIVE_INITIAL", "2")))
+        except ValueError:
+            return 2
+
+    @staticmethod
+    def _progressive_batch_size() -> int:
+        try:
+            return max(1, int(os.environ.get("TSOV_LIVE_PROGRESSIVE_BATCH", "1")))
+        except ValueError:
+            return 1
+
+    @staticmethod
+    def _is_heavy_midi_track(track: Any) -> bool:
+        kind = str(getattr(track, "kind", "midi") or "midi")
+        if kind != "midi" or getattr(track, "freeze", None) or not getattr(track, "notes", None):
+            return False
+        program = str(getattr(getattr(track, "instrument", None), "program", "") or "")
+        return program.startswith(("vst3:", "sfz:"))
+
+    def _compute_progressive_deferred_indices(
+        self,
+        project: Any,
+        aligned_tracks: list[dict[str, Any]],
+    ) -> set[int]:
+        tracks = list(getattr(getattr(project, "score", None), "tracks", None) or [])
+        unmuted_heavy: list[int] = []
+        for idx, track in enumerate(tracks):
+            if not self._is_heavy_midi_track(track):
+                continue
+            if bool(getattr(track, "mute", False)) and not bool(getattr(track, "solo", False)):
+                continue
+            unmuted_heavy.append(idx)
+
+        with self._session_lock:
+            is_cold = self._client is None or self._project_name != project.name
+            existing_pending = set(self._progressive_pending_tracks)
+            woken_uids = set(self._woken_track_uids)
+
+        if is_cold:
+            if not self._progressive_enabled() or len(unmuted_heavy) < self._progressive_min_heavy():
+                return set()
+            priority: set[int] = set()
+            for idx in unmuted_heavy:
+                track = tracks[idx]
+                uid = str((aligned_tracks[idx] or {}).get("uid") or "")
+                if bool(getattr(track, "solo", False)) or (uid and uid in woken_uids):
+                    priority.add(idx)
+            initial_budget = self._progressive_initial_heavy()
+            non_priority_taken = 0
+            for idx in unmuted_heavy:
+                if idx in priority:
+                    continue
+                if non_priority_taken < initial_budget:
+                    priority.add(idx)
+                    non_priority_taken += 1
+            return {idx for idx in unmuted_heavy if idx not in priority}
+
+        deferred: set[int] = set()
+        for idx in unmuted_heavy:
+            if idx not in existing_pending:
+                continue
+            if bool(getattr(tracks[idx], "solo", False)):
+                continue
+            uid = str((aligned_tracks[idx] or {}).get("uid") or "")
+            if uid and uid in woken_uids:
+                continue
+            deferred.add(idx)
+        return deferred
+
+    def _track_should_start_dormant(self, track: Any, track_uid: str) -> bool:
+        if not self._lazy_muted_enabled():
+            return False
+        if not self._is_heavy_midi_track(track):
+            return False
+        if track_uid and track_uid in self._woken_track_uids:
+            return False
+        return bool(getattr(track, "mute", False)) and not bool(getattr(track, "solo", False))
+
+    def _score_structure_signature(self, project) -> tuple:
         """Cheap structural identity; deliberately excludes notes/params/mix values."""
 
         score = project.score
         tracks: list[tuple] = []
-        for track in score.tracks:
+        lazy_enabled = self._lazy_muted_enabled()
+        with self._session_lock:
+            dormant_tracks = set(self._dormant_score_tracks)
+            progressive_pending = set(self._progressive_pending_tracks)
+        for index, track in enumerate(score.tracks):
             kind = str(getattr(track, "kind", "midi") or "midi")
             if kind == "audio":
                 if not track.audio_clips():
@@ -560,7 +718,7 @@ class LiveTransport:
                     tuple(sorted((str(key), str(value)) for key, value in dict(clip).items()))
                     for clip in track.audio_clips()
                 )
-                tracks.append(("audio", clip_sig, cls._effect_chain_structure(
+                tracks.append(("audio", clip_sig, self._effect_chain_structure(
                     list(getattr(track.instrument, "effects", None) or [])
                 )))
                 continue
@@ -574,20 +732,38 @@ class LiveTransport:
                 ))
                 continue
             inst = track.instrument
+            is_progressive_dormant = (
+                index in progressive_pending
+                and self._is_heavy_midi_track(track)
+                and not bool(getattr(track, "solo", False))
+            )
+            is_muted_dormant = (
+                lazy_enabled
+                and index in dormant_tracks
+                and self._is_heavy_midi_track(track)
+                and bool(getattr(track, "mute", False))
+                and not bool(getattr(track, "solo", False))
+            )
+            if is_progressive_dormant or is_muted_dormant:
+                tracks.append((
+                    "dormant",
+                    str(getattr(inst, "program", "") or ""),
+                ))
+                continue
             tracks.append((
                 "midi",
                 str(getattr(inst, "program", "") or ""),
                 str(getattr(inst, "soundfont", "") or ""),
-                cls._effect_chain_structure(list(getattr(inst, "effects", None) or [])),
+                self._effect_chain_structure(list(getattr(inst, "effects", None) or [])),
             ))
         buses = tuple(
             (
                 str(bus.name),
-                cls._effect_chain_structure(list(getattr(bus, "effects", None) or [])),
+                self._effect_chain_structure(list(getattr(bus, "effects", None) or [])),
             )
             for bus in (getattr(score, "buses", None) or [])
         )
-        master = cls._effect_chain_structure(
+        master = self._effect_chain_structure(
             list(getattr(getattr(score, "master", None), "effects", None) or [])
         )
         return tuple(tracks), buses, master
@@ -599,6 +775,7 @@ class LiveTransport:
         selected: list[int],
         *,
         seed_baseline: bool = True,
+        loaded_graph: dict[str, Any] | None = None,
     ) -> None:
         """Bind project edits to the active sidecar with the exact selected track map."""
 
@@ -613,7 +790,13 @@ class LiveTransport:
             if seed_baseline and int(getattr(client, "revision", 0)) > 0:
                 seed = getattr(bridge, "seed_baseline", None)
                 if callable(seed):
-                    seed(project.score, selected_tracks=selected)
+                    if loaded_graph is not None:
+                        try:
+                            seed(project.score, selected_tracks=selected, graph=loaded_graph)
+                        except TypeError:
+                            seed(project.score, selected_tracks=selected)
+                    else:
+                        seed(project.score, selected_tracks=selected)
                     return
             set_selected = getattr(bridge, "set_selected_tracks", None)
             if callable(set_selected):
@@ -643,6 +826,7 @@ class LiveTransport:
             client = self._ensure_client(project)
             with self._session_lock:
                 selected = list(self._selected)
+            latest_rev = max(int(project_rev), int(getattr(project, "_rev", 0) or 0))
             self._sync_bridge(project, client, selected)
             client.set_metronome(
                 self._metronome_enabled,
@@ -651,11 +835,11 @@ class LiveTransport:
             )
             with self._session_lock:
                 self._project_structure_signature = self._score_structure_signature(project)
-                self._synced_rev = max(self._synced_rev, int(project_rev))
+                self._synced_rev = max(self._synced_rev, latest_rev)
                 self._pending_rev = 0
             worker = self._worker_for(project.name, create=False)
             if worker is not None:
-                worker.mark_synced(project_rev)
+                worker.mark_synced(latest_rev)
 
     def _ensure_latest_live_sync(self, project) -> None:
         project_rev = int(getattr(project, "_rev", 0) or 0)
@@ -1250,8 +1434,41 @@ class LiveTransport:
 
     def _prewarm_vst3_param_cache(self, project) -> None:
         requests: list[tuple[str, dict | None]] = []
-        for track in getattr(project.score, "tracks", None) or []:
+        lazy_enabled = self._lazy_muted_enabled()
+        progressive_enabled = self._progressive_enabled()
+        raw_tracks = list(getattr(project.score, "tracks", None) or [])
+        with self._session_lock:
+            has_client = self._client is not None and self._project_name == project.name
+            dormant_tracks = set(self._dormant_score_tracks)
+            pending_tracks = set(self._progressive_pending_tracks)
+        cold_deferred: set[int] = set()
+        if not has_client and progressive_enabled:
+            unmuted_heavy = [
+                i for i, tr in enumerate(raw_tracks)
+                if self._is_heavy_midi_track(tr)
+                and not (bool(getattr(tr, "mute", False)) and not bool(getattr(tr, "solo", False)))
+            ]
+            if len(unmuted_heavy) >= self._progressive_min_heavy():
+                prio = {i for i in unmuted_heavy if bool(getattr(raw_tracks[i], "solo", False))}
+                taken = 0
+                budget = self._progressive_initial_heavy()
+                for i in unmuted_heavy:
+                    if i not in prio and taken < budget:
+                        prio.add(i)
+                        taken += 1
+                cold_deferred = {i for i in unmuted_heavy if i not in prio}
+        for idx, track in enumerate(raw_tracks):
             if getattr(track, "freeze", None):
+                continue
+            if idx in cold_deferred or idx in pending_tracks:
+                continue
+            if (
+                lazy_enabled
+                and self._is_heavy_midi_track(track)
+                and bool(getattr(track, "mute", False))
+                and not bool(getattr(track, "solo", False))
+                and (not has_client or idx in dormant_tracks)
+            ):
                 continue
             inst = getattr(track, "instrument", None)
             program = str(getattr(inst, "program", "") or "")
@@ -1291,6 +1508,10 @@ class LiveTransport:
             list(project.score.tracks),
         )
         track_effects: dict[int, list[dict[str, Any]]] = {}
+        muted_dormant_indices: set[int] = set()
+        progressive_dormant_list: list[int] = []
+        deferred_progressive = self._compute_progressive_deferred_indices(project, aligned_tracks)
+        woken_heavy_uids: set[str] = set()
         sample_rate = int(float(os.environ.get("TSOV_LIVE_SAMPLE_RATE", "44100")))
         for index, track in enumerate(project.score.tracks):
             kind = str(getattr(track, "kind", "midi") or "midi")
@@ -1357,6 +1578,29 @@ class LiveTransport:
             if not track.notes:
                 continue
             track_identity = aligned_tracks[index]
+            track_uid = str(track_identity["uid"])
+            muted_dormant = self._track_should_start_dormant(track, track_uid)
+            prog_dormant = (not muted_dormant) and (index in deferred_progressive)
+            if muted_dormant or prog_dormant:
+                track_effects[index] = []
+                tracks.append({
+                    "type": "dormant",
+                    "name": track.name or f"track {index + 1}",
+                    "gain": float(track.instrument.volume),
+                    "pan": float(track.pan),
+                    "bus": str(getattr(track, "bus", "master") or "master"),
+                    "note": 60,
+                    "uid": track_uid,
+                    "generation": int(track_identity.get("generation", 1) or 1),
+                })
+                if muted_dormant:
+                    muted_dormant_indices.add(index)
+                else:
+                    progressive_dormant_list.append(index)
+                selected.append(index)
+                continue
+            if self._is_heavy_midi_track(track):
+                woken_heavy_uids.add(track_uid)
             effect_identities = self._align_effect_identities(
                 list(track_identity.get("effects") or []),
                 list(getattr(track.instrument, "effects", None) or []),
@@ -1541,6 +1785,10 @@ class LiveTransport:
         with self._session_lock:
             self._manifest_buses = buses
             self._manifest_master_effects = master_effects
+            self._progressive_pending_tracks = list(progressive_dormant_list)
+            self._progressive_total_active = max(0, len(selected) - len(muted_dormant_indices))
+            self._dormant_score_tracks = set(muted_dormant_indices) | set(progressive_dormant_list)
+            self._woken_track_uids.update(woken_heavy_uids)
             self._identity_by_project[project.name] = {
                 "tracks": selected_identity,
                 "buses": bus_identity_out,
@@ -1551,15 +1799,27 @@ class LiveTransport:
         return tracks, selected
 
     def _device_types(self) -> list[str]:
-        """首选设备类型 + 可选共享模式兜底（S6：独占被浏览器/其他流占用时不静默失败）。
+        """首选设备类型 + 可选共享模式兜底。
 
-        默认 Exclusive；`TSOV_LIVE_DEVICE_FALLBACK=0` 可禁用兜底。兜底只在启动失败时尝试，
-        成功后 `play` payload 带 `device_type`，前端提示「共享模式」。
+        未显式设环境变量 `TSOV_LIVE_DEVICE_TYPE` 时遵循 `self._device_mode`：
+        - `"shared"`（默认）：仅 `Windows Audio`（系统共享，切屏/看视频零冲突）；
+        - `"exclusive"`：首选 `Exclusive`，默认允许回退 `Windows Audio`（`TSOV_LIVE_DEVICE_FALLBACK=0` 禁用）。
         """
-        primary = os.environ.get("TSOV_LIVE_DEVICE_TYPE", "Exclusive")
-        fallback = os.environ.get("TSOV_LIVE_DEVICE_FALLBACK", "Windows Audio")
+        env_primary = str(os.environ.get("TSOV_LIVE_DEVICE_TYPE", "") or "").strip()
+        if env_primary:
+            primary = env_primary
+        elif self._device_mode == "exclusive":
+            primary = _DEVICE_TYPE_EXCLUSIVE
+        else:
+            return [_DEVICE_TYPE_SHARED]
+
+        fallback = os.environ.get("TSOV_LIVE_DEVICE_FALLBACK", _DEVICE_TYPE_SHARED)
         out = [primary]
-        if fallback and fallback != primary and os.environ.get("TSOV_LIVE_DEVICE_FALLBACK", "") != "0":
+        if (
+            fallback
+            and fallback != primary
+            and os.environ.get("TSOV_LIVE_DEVICE_FALLBACK", "") != "0"
+        ):
             out.append(fallback)
         return out
 
@@ -2038,7 +2298,15 @@ class LiveTransport:
                 continue
             old_idx, old = old_pair
             state_cleared = bool(old.get("state")) and not item.get("state")
-            if self._manifest_source_signature(old) != self._manifest_source_signature(item) or state_cleared:
+            audio_regenerated = (
+                str(item.get("type") or "") == "audio"
+                and int(item.get("generation", 1) or 1) != int(old.get("generation", 1) or 1)
+            )
+            if (
+                self._manifest_source_signature(old) != self._manifest_source_signature(item)
+                or state_cleared
+                or audio_regenerated
+            ):
                 source = dict(item)
                 source.pop("effects", None)
                 ops.append({
@@ -2267,6 +2535,7 @@ class LiveTransport:
                 )
                 graph["tracks"] = [graph["tracks"][index] for index in selected]
                 client.load_graph(graph, revision=0)
+                self._last_loaded_graph = graph
                 return client, manifest, device_type
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
@@ -2485,6 +2754,7 @@ class LiveTransport:
                         raise LiveSyncError(str(patch_error))
                     saved_states = self._save_editor_states_for_rebuild(existing_client)
                     sidecar_started = time.perf_counter()
+                    self._last_loaded_graph = None
                     try:
                         new_client, new_manifest, used_type = self._start_sidecar(
                             project,
@@ -2494,6 +2764,7 @@ class LiveTransport:
                             selected=selected,
                         )
                     except Exception as exc:  # noqa: BLE001 — old live graph must survive
+                        self._last_loaded_graph = None
                         error = (
                             "live staged rebuild failed; old sidecar kept: "
                             f"{type(exc).__name__}: {exc}"
@@ -2507,6 +2778,8 @@ class LiveTransport:
                         })
                         raise LiveSyncError(error) from exc
 
+                    loaded_graph = self._last_loaded_graph
+                    self._last_loaded_graph = None
                     record_phase("sidecar_ms", sidecar_started)
                     old_manifest = existing_manifest
                     old_project = self._project
@@ -2520,6 +2793,7 @@ class LiveTransport:
                         master_effects,
                         selected,
                         invalidate_seq=start_invalidate_seq,
+                        loaded_graph=loaded_graph,
                     )
                     try:
                         existing_client.transport("stop")
@@ -2641,13 +2915,18 @@ class LiveTransport:
                 master_effects = list(self._manifest_master_effects)
             self._prune_assets(project, tracks)
             sidecar_started = time.perf_counter()
-            client, manifest, used_type = self._start_sidecar(
-                project,
-                tracks=tracks,
-                buses=buses,
-                master_effects=master_effects,
-                selected=selected,
-            )
+            self._last_loaded_graph = None
+            try:
+                client, manifest, used_type = self._start_sidecar(
+                    project,
+                    tracks=tracks,
+                    buses=buses,
+                    master_effects=master_effects,
+                    selected=selected,
+                )
+            finally:
+                loaded_graph = self._last_loaded_graph
+                self._last_loaded_graph = None
             record_phase("sidecar_ms", sidecar_started)
             self._commit_client(
                 project,
@@ -2659,8 +2938,125 @@ class LiveTransport:
                 master_effects,
                 selected,
                 invalidate_seq=cold_invalidate_seq,
+                loaded_graph=loaded_graph,
             )
+            self._start_progressive_warmup(project, client)
             return client
+
+    def _start_progressive_warmup(self, project: Any, client: HostClient) -> None:
+        """Warm deferred unmuted heavy tracks in the background via graph_patch."""
+
+        with self._session_lock:
+            if not self._progressive_pending_tracks or self._client is not client:
+                return
+            self._warmup_gen += 1
+            gen = self._warmup_gen
+        project_name = str(getattr(project, "name", "") or "")
+
+        def _worker() -> None:
+            while True:
+                with self._session_lock:
+                    if (
+                        self._warmup_gen != gen
+                        or self._client is not client
+                        or self._project is not project
+                    ):
+                        return
+                    batch_indices = list(
+                        self._progressive_pending_tracks[: self._progressive_batch_size()]
+                    )
+                    if not batch_indices:
+                        self._warmup_current_track = ""
+                        done_rev = max(self._synced_rev, int(getattr(project, "_rev", 0) or 0))
+                        break
+                    first_idx = batch_indices[0]
+                    raw_tracks = list(getattr(getattr(project, "score", None), "tracks", None) or [])
+                    track_name = (
+                        str(getattr(raw_tracks[first_idx], "name", "") or f"track {first_idx + 1}")
+                        if 0 <= first_idx < len(raw_tracks)
+                        else f"track {first_idx + 1}"
+                    )
+                    self._warmup_current_track = track_name
+                    cur_rev = max(self._synced_rev, int(getattr(project, "_rev", 0) or 0))
+                if project_name:
+                    self._publish_live_sync(
+                        project_name,
+                        {
+                            "state": "syncing",
+                            "pending_rev": cur_rev,
+                            "synced_rev": cur_rev,
+                            "error": None,
+                        },
+                    )
+                try:
+                    with self._lifecycle_lock:
+                        with self._session_lock:
+                            if (
+                                self._warmup_gen != gen
+                                or self._client is not client
+                                or self._project is not project
+                            ):
+                                return
+                            prev_tracks = list(
+                                (self._identity_by_project.get(project.name) or {}).get("tracks") or []
+                            )
+                            aligned = self._align_track_identities(
+                                prev_tracks,
+                                list(getattr(project.score, "tracks", None) or []),
+                            )
+                            for b_idx in batch_indices:
+                                if 0 <= b_idx < len(aligned):
+                                    uid = str((aligned[b_idx] or {}).get("uid") or "")
+                                    if uid:
+                                        self._woken_track_uids.add(uid)
+                                if b_idx in self._progressive_pending_tracks:
+                                    self._progressive_pending_tracks.remove(b_idx)
+                                self._dormant_score_tracks.discard(b_idx)
+                            self._project_structure_signature = None
+                        self._sync_project_now(
+                            project, int(getattr(project, "_rev", 0) or 0)
+                        )
+                    with self._session_lock:
+                        has_more = bool(self._progressive_pending_tracks)
+                        if not has_more:
+                            self._warmup_current_track = ""
+                            done_rev = max(self._synced_rev, int(getattr(project, "_rev", 0) or 0))
+                    if not has_more:
+                        break
+                except Exception as exc:  # noqa: BLE001 -- degrade cleanly without crashing thread
+                    if project_name:
+                        self._publish_live_sync(
+                            project_name,
+                            {
+                                "state": "degraded",
+                                "pending_rev": int(getattr(project, "_rev", 0) or 0),
+                                "synced_rev": self._synced_rev,
+                                "error": f"{type(exc).__name__}: {exc}",
+                            },
+                        )
+                    with self._session_lock:
+                        if self._warmup_gen == gen:
+                            self._progressive_pending_tracks.clear()
+                            self._warmup_current_track = ""
+                    return
+                time.sleep(0.02)
+
+            if project_name:
+                self._publish_live_sync(
+                    project_name,
+                    {
+                        "state": "ready",
+                        "pending_rev": 0,
+                        "synced_rev": done_rev,
+                        "error": None,
+                    },
+                )
+
+        threading.Thread(
+            target=_worker,
+            name="tsov-live-progressive-warmup",
+            daemon=True,
+        ).start()
 
     def _commit_client(
         self,
@@ -2674,11 +3070,18 @@ class LiveTransport:
         selected: list[int],
         *,
         invalidate_seq: int | None = None,
+        loaded_graph: dict[str, Any] | None = None,
     ) -> None:
         self._device_type = used_type
         if len(self._device_types()) > 1 and used_type != self._device_types()[0]:
             self._last_error = f"独占设备不可用，已回退 {used_type}（共享模式）"
-        self._attach_project_live(project, client, selected, seed_baseline=True)
+        self._attach_project_live(
+            project,
+            client,
+            selected,
+            seed_baseline=True,
+            loaded_graph=loaded_graph,
+        )
         current_state_signatures = self._state_signatures(
             tracks,
             master_effects,
@@ -2722,6 +3125,13 @@ class LiveTransport:
                 self._project_structure_signature = None
                 self._client_invalidate_seq = 0
                 self._pending_block_size = None
+                self._pending_device_mode = None
+                self._woken_track_uids.clear()
+                self._dormant_score_tracks.clear()
+                self._progressive_pending_tracks.clear()
+                self._progressive_total_active = 0
+                self._warmup_current_track = ""
+                self._warmup_gen += 1
                 self._live_sync_status = {
                     "state": "idle",
                     "pending_rev": 0,
@@ -2765,12 +3175,12 @@ class LiveTransport:
             timer.cancel()
 
     def _schedule_idle_shutdown(self, client: HostClient, gen: int) -> None:
-        """停播后常驻 sidecar：保留内存，但空闲超时（默认 600s）自动回收。"""
+        """停播后常驻 sidecar：保留内存，但空闲超时（默认 1800s / 30 分钟）自动回收。"""
         self._cancel_idle_shutdown()
         try:
-            timeout = float(os.environ.get("TSOV_LIVE_IDLE_SHUTDOWN", "600"))
+            timeout = float(os.environ.get("TSOV_LIVE_IDLE_SHUTDOWN", "1800"))
         except ValueError:
-            timeout = 600.0
+            timeout = 1800.0
         if timeout <= 0:
             return
         timer = threading.Timer(timeout, self._idle_shutdown, args=(client, gen))
@@ -2813,14 +3223,14 @@ class LiveTransport:
 
     def _release_delay(self) -> float:
         try:
-            # P126：默认停播/暂停即刻释放音频驱动（0s），避免长时间独占声卡影响外部软件；
-            # 仍保留 TSOV_LIVE_RELEASE_DELAY 环境变量按需开启延迟保活。
-            return max(0.0, float(os.environ.get("TSOV_LIVE_RELEASE_DELAY", "0")))
+            # 默认延迟 10s 释放设备（P86k）：短时间连续暂停/点播/调位置复用热驱动（~2ms），
+            # 超过 10s 空闲后自动交还声卡；也支持顶栏「释放驱动」按钮或设 TSOV_LIVE_RELEASE_DELAY=0 立即释放。
+            return max(0.0, float(os.environ.get("TSOV_LIVE_RELEASE_DELAY", "10")))
         except ValueError:
-            return 0.0
+            return 10.0
 
     def _schedule_release(self) -> None:
-        """停播/暂停后释放设备（P126 默认即时释放，可由 TSOV_LIVE_RELEASE_DELAY 调整延迟）。"""
+        """停播/暂停后延迟释放设备（默认 10s 保热播手感；可通过 TSOV_LIVE_RELEASE_DELAY 调整）。"""
         if self._release_timer is not None:
             self._release_timer.cancel()
             self._release_timer = None
@@ -2863,9 +3273,9 @@ class LiveTransport:
 
         th = threading.Thread(target=_send, name="tsov-live-release", daemon=True)
         th.start()
-        th.join(timeout=0.5)
+        th.join(timeout=max(0.05, float(getattr(self, "_release_timeout", 2.0))))
         if th.is_alive():
-            # P126：驱动释放 0.5s 无响应时不再吞错继续占坑，强制关闭 sidecar 交还声卡。
+            # 驱动释放超时时强制关闭 sidecar 交还声卡，避免独占锁死。
             self._last_error = "release_device timed out"
             self._shutdown_client(send_stop=False)
             return
@@ -2895,6 +3305,53 @@ class LiveTransport:
         if still_current:
             self._schedule_idle_shutdown(client, play_gen)
         return {"ok": True, "released": True, "had_client": True}
+
+    def acquire_device_now(self) -> dict[str, Any]:
+        """切回页面时按需重新打开休眠中的实时宿主设备，保留闲置自动释放计时。"""
+        with self._session_lock:
+            client = self._client
+            was_playing = not self._stop.is_set()
+            play_gen = self._play_gen
+        if client is None:
+            return {"ok": True, "acquired": False, "had_client": False}
+        if was_playing:
+            return {
+                "ok": True,
+                "acquired": True,
+                "had_client": True,
+                "already_playing": True,
+            }
+        with self._lifecycle_lock:
+            with self._session_lock:
+                current = self._client
+                if current is not client:
+                    return {"ok": True, "acquired": False, "had_client": False}
+                if not self._stop.is_set():
+                    return {
+                        "ok": True,
+                        "acquired": True,
+                        "had_client": True,
+                        "already_playing": True,
+                    }
+            if self._release_timer is not None:
+                self._release_timer.cancel()
+                self._release_timer = None
+            try:
+                self._acquire_device(client)
+            except Exception as exc:  # noqa: BLE001 -- advisory warmup on focus return
+                self._last_error = f"{type(exc).__name__}: {exc}"
+                return {
+                    "ok": False,
+                    "acquired": False,
+                    "had_client": True,
+                    "error": self._last_error,
+                }
+            if not self._has_open_editor(client):
+                self._schedule_release()
+            with self._session_lock:
+                if self._client is client:
+                    self._schedule_idle_shutdown(client, play_gen)
+        return {"ok": True, "acquired": True, "had_client": True}
 
     @staticmethod
     def _live_metrics_from_state(
@@ -2974,6 +3431,8 @@ class LiveTransport:
             client = self._client
             current_name = self._project_name
             configured_block = int(self._block_size)
+            configured_mode = str(self._device_mode)
+            dormant_tracks = sorted(self._dormant_score_tracks)
             stopped = self._stop.is_set()
         state: dict[str, Any] = {}
         if client is not None:
@@ -3019,12 +3478,31 @@ class LiveTransport:
         ):
             graph_compatible = False
             incompatible_reason = "contains vst2 plugin"
+        device_types = self._device_types()
+        active_device_type = str(
+            getattr(client, "device_type", "") or self._device_type or device_types[0]
+        )
+        device_name = str(
+            state.get("deviceName")
+            or getattr(getattr(client, "info", None), "get", lambda *_: "")("deviceName")
+            or ""
+        )
+        warmup = self._warmup_snapshot()
         return {
             "running": running,
             "project": current_name or None,
             "playing": playing,
             "block_size": configured_block,
             "sample_rate": sample_rate,
+            "device_mode": configured_mode,
+            "device_type": active_device_type,
+            "device_name": device_name,
+            "dormant_tracks": dormant_tracks,
+            "warmup": warmup,
+            "warmup_active": warmup["active"],
+            "warmup_ready": warmup["ready"],
+            "warmup_total": warmup["total"],
+            "warmup_current_track": warmup["current_track"],
             "render_load": metrics["render_load"],
             "peak_render_load": metrics["peak_render_load"],
             "overloaded_tracks": metrics["overloaded_tracks"],
@@ -3033,13 +3511,13 @@ class LiveTransport:
             "graph_incompatible_reason": incompatible_reason,
         }
 
-    def _restart_for_block_size(self, project: Any, client: HostClient) -> None:
-        """Restart an idle sidecar while preserving project, loop and playhead state."""
+    def _restart_idle_sidecar(self, project: Any, client: HostClient) -> None:
+        """Restart an idle sidecar with current block_size / device_types, preserving state."""
 
         with self._lifecycle_lock:
             with self._session_lock:
                 if self._client is not client:
-                    raise RuntimeError("live sidecar changed before block-size restart")
+                    raise RuntimeError("live sidecar changed before sidecar restart")
                 if not self._stop.is_set():
                     raise RuntimeError("cannot restart the live sidecar while playing")
                 block_size = int(self._block_size)
@@ -3062,7 +3540,22 @@ class LiveTransport:
                 except Exception:  # noqa: BLE001
                     pass
             client.block_size = block_size
-            client.restart()
+            device_candidates = self._device_types()
+            last_exc: Exception | None = None
+            used_type = str(getattr(client, "device_type", "") or device_candidates[0])
+            restarted_ok = False
+            for candidate_type in device_candidates:
+                client.device_type = candidate_type
+                try:
+                    client.restart()
+                    used_type = candidate_type
+                    restarted_ok = True
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+            if not restarted_ok:
+                raise last_exc or RuntimeError("live sidecar restart failed")
+            self._device_type = used_type
             graph = score_to_graph(
                 project.score,
                 sample_rate=float(client.info.get("sampleRate", 44100.0)),
@@ -3082,16 +3575,32 @@ class LiveTransport:
                 tempo=float(project.score.tempo),
                 time_signature=str(project.score.time_signature),
             )
-            self._attach_project_live(project, client, selected, seed_baseline=True)
+            self._attach_project_live(
+                project,
+                client,
+                selected,
+                seed_baseline=True,
+                loaded_graph=graph,
+            )
+
+    def _restart_for_block_size(self, project: Any, client: HostClient) -> None:
+        """Backward-compatible wrapper for restarting an idle sidecar."""
+
+        self._restart_idle_sidecar(project, client)
 
     def _apply_pending_block_size_now(self) -> None:
-        """Apply a playback-deferred block-size restart once the host is idle."""
+        """Apply playback-deferred block-size / device-mode restarts once idle."""
 
         with self._session_lock:
             if self._block_restart_inflight:
                 return
-            pending = self._pending_block_size
-            if pending is None or self._client is None or not self._stop.is_set():
+            pending_block = self._pending_block_size
+            pending_mode = self._pending_device_mode
+            if (
+                (pending_block is None and pending_mode is None)
+                or self._client is None
+                or not self._stop.is_set()
+            ):
                 return
             self._block_restart_inflight = True
         try:
@@ -3104,18 +3613,29 @@ class LiveTransport:
                 with self._session_lock:
                     client = self._client
                     project = self._project
-                    pending = self._pending_block_size
+                    pending_block = self._pending_block_size
+                    pending_mode = self._pending_device_mode
                     if (
-                        pending is None
+                        (pending_block is None and pending_mode is None)
                         or client is None
                         or project is None
                         or not self._stop.is_set()
                     ):
                         return
-                if _validated_live_block_size(getattr(client, "block_size", None)) != pending:
-                    self._restart_for_block_size(project, client)
+                needs_block_restart = (
+                    pending_block is not None
+                    and _validated_live_block_size(getattr(client, "block_size", None)) != pending_block
+                )
+                desired_type = self._device_types()[0]
+                needs_mode_restart = (
+                    pending_mode is not None
+                    and str(getattr(client, "device_type", "") or "") != desired_type
+                )
+                if needs_block_restart or needs_mode_restart:
+                    self._restart_idle_sidecar(project, client)
                 with self._session_lock:
                     self._pending_block_size = None
+                    self._pending_device_mode = None
                 if not self._has_open_editor(client):
                     self._schedule_release()
         except Exception as exc:  # noqa: BLE001 -- keep pending and retry on next idle point
@@ -3127,7 +3647,7 @@ class LiveTransport:
     def _schedule_pending_block_size_restart(self) -> None:
         with self._session_lock:
             if (
-                self._pending_block_size is None
+                (self._pending_block_size is None and self._pending_device_mode is None)
                 or self._block_restart_inflight
                 or not self._stop.is_set()
             ):
@@ -3247,6 +3767,153 @@ class LiveTransport:
             self._pending_block_size = None
         return {"ok": True, "block_size": size, "restarted": True}
 
+    def set_device_mode(self, mode: str) -> dict[str, Any]:
+        """Persist the live audio output mode ('shared' or 'exclusive') and apply when idle."""
+
+        normalized = _validated_live_device_mode(mode)
+        if normalized is None:
+            raise ValueError("mode must be 'shared' or 'exclusive'")
+        set_global_settings({"live_device_mode": normalized})
+        with self._session_lock:
+            self._device_mode = normalized
+            initial_client = self._client
+            project = self._project
+            playing = initial_client is not None and not self._stop.is_set()
+        preferred_type = self._device_types()[0]
+        if initial_client is None:
+            with self._session_lock:
+                self._pending_device_mode = None
+            return {
+                "ok": True,
+                "device_mode": normalized,
+                "device_type": preferred_type,
+                "restarted": False,
+            }
+        if playing:
+            with self._session_lock:
+                self._pending_device_mode = normalized
+            return {
+                "ok": True,
+                "device_mode": normalized,
+                "device_type": str(getattr(initial_client, "device_type", "") or preferred_type),
+                "restarted": False,
+                "pending_restart": True,
+            }
+        if project is None:
+            return {
+                "ok": True,
+                "device_mode": normalized,
+                "device_type": preferred_type,
+                "restarted": False,
+            }
+        try:
+            self._ensure_latest_live_sync(project)
+        except Exception as exc:  # noqa: BLE001
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            with self._session_lock:
+                self._pending_device_mode = normalized
+            return {
+                "ok": False,
+                "device_mode": normalized,
+                "device_type": preferred_type,
+                "restarted": False,
+                "error": self._last_error,
+            }
+        with self._session_lock:
+            client = self._client
+            project = self._project
+            stopped = self._stop.is_set()
+        if client is None or project is None:
+            with self._session_lock:
+                self._pending_device_mode = None
+            return {
+                "ok": True,
+                "device_mode": normalized,
+                "device_type": preferred_type,
+                "restarted": False,
+            }
+        if not stopped:
+            with self._session_lock:
+                self._pending_device_mode = normalized
+            return {
+                "ok": True,
+                "device_mode": normalized,
+                "device_type": str(getattr(client, "device_type", "") or preferred_type),
+                "restarted": False,
+                "pending_restart": True,
+            }
+        replaced_by_sync = client is not initial_client
+        current_type = str(getattr(client, "device_type", "") or "")
+        if current_type == preferred_type:
+            with self._session_lock:
+                self._pending_device_mode = None
+            return {
+                "ok": True,
+                "device_mode": normalized,
+                "device_type": current_type or preferred_type,
+                "restarted": replaced_by_sync,
+            }
+        with self._session_lock:
+            self._pending_device_mode = normalized
+        try:
+            self._restart_idle_sidecar(project, client)
+        except RuntimeError as exc:
+            if str(exc) == "cannot restart the live sidecar while playing":
+                return {
+                    "ok": True,
+                    "device_mode": normalized,
+                    "device_type": str(getattr(client, "device_type", "") or preferred_type),
+                    "restarted": False,
+                    "pending_restart": True,
+                }
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            return {
+                "ok": False,
+                "device_mode": normalized,
+                "device_type": preferred_type,
+                "restarted": False,
+                "error": self._last_error,
+            }
+        except Exception as exc:  # noqa: BLE001
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            try:
+                with self._lifecycle_lock:
+                    self._shutdown_client(send_stop=False)
+                    self._ensure_client(project)
+            except Exception as recovery_exc:  # noqa: BLE001
+                self._last_error = (
+                    f"{type(exc).__name__}: {exc}; "
+                    f"recovery failed: {type(recovery_exc).__name__}: {recovery_exc}"
+                )
+            else:
+                with self._session_lock:
+                    self._pending_device_mode = None
+                    active_type = str(self._device_type or preferred_type)
+                return {
+                    "ok": True,
+                    "device_mode": normalized,
+                    "device_type": active_type,
+                    "restarted": True,
+                }
+            return {
+                "ok": False,
+                "device_mode": normalized,
+                "device_type": preferred_type,
+                "restarted": False,
+                "error": self._last_error,
+            }
+        with self._session_lock:
+            self._pending_device_mode = None
+            active_type = str(self._device_type or preferred_type)
+        if not self._has_open_editor(client):
+            self._schedule_release()
+        return {
+            "ok": True,
+            "device_mode": normalized,
+            "device_type": active_type,
+            "restarted": True,
+        }
+
     def selected_tracks_for(self, project_name: str) -> list[int]:
         """Return engine->score track index mapping for the currently bound project."""
         with self._session_lock:
@@ -3276,6 +3943,7 @@ class LiveTransport:
             raise ValueError("start must be finite")
         self._ensure_latest_live_sync(project)
         with self._lifecycle_lock:
+            self._wake_all_progressive_tracks(project)
             client = self._ensure_client(project)
         if duration is None:
             duration = max(0.001, float(score_duration(project.score, project.root)))
@@ -3362,6 +4030,15 @@ class LiveTransport:
             self._last_ensure_timing = {}
             ensure_started = time.perf_counter()
             client = self._ensure_client(project)
+            current_rev = int(getattr(project, "_rev", 0) or 0)
+            with self._session_lock:
+                synced_now = int(self._synced_rev)
+                selected_now = list(self._selected)
+            if current_rev > synced_now:
+                self._sync_bridge(project, client, selected_now)
+                with self._session_lock:
+                    self._synced_rev = max(self._synced_rev, current_rev)
+                    self._pending_rev = 0
             ensure_ms = round((time.perf_counter() - ensure_started) * 1000, 1)
             ensure_detail = dict(self._last_ensure_timing or {})
 
@@ -3410,6 +4087,24 @@ class LiveTransport:
             )
             duration = score_duration(project.score, project.root)
             latency_samples = int(client.info.get("outputLatencySamples", 0) or 0)
+            startup_timing = (
+                dict(client.info.get("startup_timing"))
+                if not had_client and isinstance(client.info.get("startup_timing"), dict)
+                else None
+            )
+            startup_note = ""
+            if startup_timing is not None:
+                open_ms = float(startup_timing.get("open_ms", 0.0) or 0.0)
+                top_tracks = sorted(
+                    list(startup_timing.get("tracks") or []),
+                    key=lambda item: float(item.get("ms", 0.0) or 0.0),
+                    reverse=True,
+                )[:3]
+                top_txt = ",".join(
+                    f"{item.get('name', '?')}:{float(item.get('ms', 0.0) or 0.0):.0f}ms"
+                    for item in top_tracks
+                )
+                startup_note = f" startup(open={open_ms:.1f}ms,top=[{top_txt}])"
             # 诊断：起播耗时分解（冷/温 + ensure/acquire），排查「卡启动引擎」
             total_ms = round((time.perf_counter() - play_started) * 1000, 1)
             print(
@@ -3421,9 +4116,21 @@ class LiveTransport:
                 f"sidecar={float(ensure_detail.get('sidecar_ms', 0.0)):.1f}) "
                 f"acquire={acquire_ms:.1f}ms retried={acquire_retried} "
                 f"acquire_retry_reason={acquire_retry_reason or 'none'} "
-                f"transport={transport_ms:.1f}ms",
+                f"transport={transport_ms:.1f}ms{startup_note}",
                 flush=True,
             )
+            timing_payload: dict[str, Any] = {
+                "sync_wait_ms": sync_wait_ms,
+                "lock_wait_ms": lock_wait_ms,
+                "ensure_ms": ensure_ms,
+                "acquire_ms": acquire_ms,
+                "acquire_retried": acquire_retried,
+                "transport_ms": transport_ms,
+                "total_ms": total_ms,
+                "ensure_detail": ensure_detail,
+            }
+            if startup_timing is not None:
+                timing_payload["startup_timing"] = startup_timing
             payload = {
                 "ok": True,
                 "mode": "live",
@@ -3433,16 +4140,7 @@ class LiveTransport:
                 "outputLatencySamples": latency_samples,
                 "device_type": self._device_type,
                 "device_fallback": bool(self._device_type and self._device_type != self._device_types()[0]),
-                "timing_ms": {
-                    "sync_wait_ms": sync_wait_ms,
-                    "lock_wait_ms": lock_wait_ms,
-                    "ensure_ms": ensure_ms,
-                    "acquire_ms": acquire_ms,
-                    "acquire_retried": acquire_retried,
-                    "transport_ms": transport_ms,
-                    "total_ms": total_ms,
-                    "ensure_detail": ensure_detail,
-                },
+                "timing_ms": timing_payload,
             }
             self.bus.publish(project.name, "playback_start", {
                 "duration": duration, "start": float(start),
@@ -3490,12 +4188,33 @@ class LiveTransport:
                 if still_current:
                     self._schedule_idle_shutdown(client, play_gen)
                 total_ms = round((time.perf_counter() - total_started) * 1000, 1)
+                startup_timing = (
+                    dict(client.info.get("startup_timing"))
+                    if isinstance(client.info.get("startup_timing"), dict)
+                    else None
+                )
+                startup_note = ""
+                if startup_timing is not None:
+                    open_ms = float(startup_timing.get("open_ms", 0.0) or 0.0)
+                    top_tracks = sorted(
+                        list(startup_timing.get("tracks") or []),
+                        key=lambda item: float(item.get("ms", 0.0) or 0.0),
+                        reverse=True,
+                    )[:3]
+                    top_txt = ",".join(
+                        f"{item.get('name', '?')}:{float(item.get('ms', 0.0) or 0.0):.0f}ms"
+                        for item in top_tracks
+                    )
+                    startup_note = f" startup(open={open_ms:.1f}ms,top=[{top_txt}])"
                 print(
                     f"[live] prewarm {project.name}: param={param_ms:.1f}ms "
-                    f"total={total_ms:.1f}ms",
+                    f"total={total_ms:.1f}ms{startup_note}",
                     flush=True,
                 )
-                return {"ok": True, "warmed": True}
+                result_payload: dict[str, Any] = {"ok": True, "warmed": True}
+                if startup_timing is not None:
+                    result_payload["startup_timing"] = startup_timing
+                return result_payload
         except Exception as exc:  # noqa: BLE001 —— 预热失败不影响正常播放路径
             self._last_error = f"{type(exc).__name__}: {exc}"
             return {"ok": False, "error": self._last_error}
@@ -3627,11 +4346,11 @@ class LiveTransport:
         self._schedule_pending_block_size_restart()
         return {"ok": True}
 
-    def invalidate(self, project_name: str = "") -> dict:
+    def invalidate(self, project_name: str = "", *, wait: bool = False) -> dict:
         """冻结/解冻后丢弃 sidecar：manifest 已变化，下一次 /play 重建。
 
-        调用方应先 stop；关停放在后台，绝不阻塞 `get_project` / `projects_lock`。
-        这里保留「只影响指定工程」的护栏，避免误杀别的工程。
+        调用方应先 stop；常规场景关停放在后台，冻结/解冻路线传 wait=True 同步收尾，
+        避免后续读写与异步关停竞态。这里保留「只影响指定工程」的护栏，避免误杀别的工程。
         """
         with self._session_lock:
             current_name = self._project_name
@@ -3640,6 +4359,10 @@ class LiveTransport:
             self._invalidate_seq += 1
             invalidate_seq = self._invalidate_seq
             target_client = self._client
+            target_project = self._project
+            if target_project is not None and getattr(target_project, "_live_client", None) is target_client:
+                target_project._live_client = None
+                target_project._live_sync_callback = None
         if project_name:
             worker = self._worker_for(project_name, create=False)
             if worker is not None:
@@ -3669,11 +4392,14 @@ class LiveTransport:
                     return
                 self._shutdown_client()
 
-        threading.Thread(
-            target=_invalidate_background,
-            name="tsov-live-invalidate",
-            daemon=True,
-        ).start()
+        if wait:
+            _invalidate_background()
+        else:
+            threading.Thread(
+                target=_invalidate_background,
+                name="tsov-live-invalidate",
+                daemon=True,
+            ).start()
         return {"ok": True}
 
     # ---------------- live editor provider protocol ----------------
@@ -3816,6 +4542,74 @@ class LiveTransport:
                 fx_index=int(fx_index),
             )
 
+    def _wake_all_progressive_tracks(self, project: Any) -> None:
+        """Promote all remaining progressive dormant tracks synchronously before export/bounce."""
+
+        with self._session_lock:
+            pending = list(self._progressive_pending_tracks)
+            if not pending:
+                return
+            self._warmup_gen += 1
+            prev_tracks = list(
+                (self._identity_by_project.get(project.name) or {}).get("tracks") or []
+            )
+            aligned = self._align_track_identities(
+                prev_tracks,
+                list(getattr(project.score, "tracks", None) or []),
+            )
+            for idx in pending:
+                if 0 <= idx < len(aligned):
+                    uid = str((aligned[idx] or {}).get("uid") or "")
+                    if uid:
+                        self._woken_track_uids.add(uid)
+                self._dormant_score_tracks.discard(idx)
+            self._progressive_pending_tracks.clear()
+            self._warmup_current_track = ""
+            self._project_structure_signature = None
+        if self._client is not None and self._project_name == project.name:
+            self._sync_project_now(project, int(getattr(project, "_rev", 0) or 0))
+            self._publish_live_sync(
+                project.name,
+                {
+                    "state": "ready",
+                    "pending_rev": 0,
+                    "synced_rev": max(self._synced_rev, int(getattr(project, "_rev", 0) or 0)),
+                    "error": None,
+                },
+            )
+
+    def _wake_dormant_track_if_needed(self, project: Any, track_idx: int) -> None:
+        """Promote a dormant heavy track before opening an instrument/effect editor."""
+
+        idx = int(track_idx)
+        with self._session_lock:
+            if idx not in self._dormant_score_tracks:
+                return
+            selected = list(self._selected)
+            manifest_tracks = list(self._manifest_tracks)
+            track_uid = ""
+            if idx in selected:
+                engine_idx = selected.index(idx)
+                if 0 <= engine_idx < len(manifest_tracks):
+                    track_uid = str(manifest_tracks[engine_idx].get("uid") or "")
+            if not track_uid:
+                prev_tracks = list(
+                    (self._identity_by_project.get(project.name) or {}).get("tracks") or []
+                )
+                aligned = self._align_track_identities(
+                    prev_tracks,
+                    list(getattr(project.score, "tracks", None) or []),
+                )
+                if 0 <= idx < len(aligned):
+                    track_uid = str(aligned[idx].get("uid") or "")
+            if track_uid:
+                self._woken_track_uids.add(track_uid)
+            if idx in self._progressive_pending_tracks:
+                self._progressive_pending_tracks.remove(idx)
+            self._dormant_score_tracks.discard(idx)
+            self._project_structure_signature = None
+        self._sync_project_now(project, int(getattr(project, "_rev", 0) or 0))
+
     def open_instrument_editor(self, score, track_idx: int) -> dict[str, Any]:
         """Open a track instrument in the active ``tsov-host`` sidecar."""
 
@@ -3825,6 +4619,7 @@ class LiveTransport:
             raise LiveEditorUnavailable("没有活动工程，无法打开实时插件编辑器")
         self._ensure_latest_live_sync(project)
         with self._lifecycle_lock:
+            self._wake_dormant_track_if_needed(project, int(track_idx))
             plugin = self._track_vst3_plugin(project, int(track_idx))
             try:
                 client = self._ensure_client(project)
@@ -3902,6 +4697,8 @@ class LiveTransport:
             raise LiveEditorUnavailable("没有活动工程，无法打开实时效果编辑器")
         self._ensure_latest_live_sync(project)
         with self._lifecycle_lock:
+            if target == "track":
+                self._wake_dormant_track_if_needed(project, int(track_idx))
             plugin = self._effect_vst3_plugin(project, target, int(track_idx), int(fx_idx))
             try:
                 client = self._ensure_client(project)

@@ -102,6 +102,19 @@ def render_freeze_asset(
     )
     try:
         audio = render_track_source(session.tracks[0], int(samplerate), n_frames)
+        has_audible_notes = any(
+            float(n.velocity) > 0.0 and float(n.end) > float(n.start)
+            for n in track.notes
+        )
+        peak = float(np.max(np.abs(audio))) if np.size(audio) else 0.0
+        if has_audible_notes and peak < 1e-6:
+            # 部分 VST3 采样插件首次冷渲处于异步预加载态会吐静音，热实例补渲一次自愈。
+            audio = render_track_source(session.tracks[0], int(samplerate), n_frames)
+            peak = float(np.max(np.abs(audio))) if np.size(audio) else 0.0
+            if peak < 1e-6:
+                raise FreezeError(
+                    f"冻结渲染结果为静音（{track.name}）：插件可能尚未完成采样加载或需要先打开插件界面解锁，已中止冻结以避免写入静音轨"
+                )
     finally:
         session.close()
 

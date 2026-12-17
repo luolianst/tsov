@@ -9,6 +9,7 @@ structure changes, and incremental ``patch`` ops for subsequent edits.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Sequence
 from typing import Any
 
@@ -192,6 +193,7 @@ class LiveBridge:
         score: Score,
         *,
         selected_tracks: Sequence[int] | None = _UNSET,
+        graph: dict[str, Any] | None = None,
     ) -> None:
         if selected_tracks is not _UNSET:
             self._selected_tracks = (
@@ -199,6 +201,9 @@ class LiveBridge:
                 if selected_tracks is not None
                 else None
             )
+        if graph is not None:
+            self._last = copy.deepcopy(graph)
+            return
         self._last = score_to_graph(
             score,
             sample_rate=float((getattr(self.client, "info", {}) or {}).get("sampleRate", 44100.0)),

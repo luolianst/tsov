@@ -62,6 +62,12 @@ class LiveBlockSizeIn(BaseModel):
     block_size: int
 
 
+class LiveDeviceModeIn(BaseModel):
+    """Live sidecar audio output mode ('shared' or 'exclusive')."""
+
+    mode: str
+
+
 class LiveBounceIn(BaseModel):
     """Offline bounce through a live host that already has plugins mounted."""
 

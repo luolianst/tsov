@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 
 from ..live_transport import (
     LiveEditorError,
@@ -15,12 +16,20 @@ from ..live_transport import (
     LiveSyncError,
     LiveUnsupported,
 )
+from ..preview_snapshot import (
+    publish_preview_snapshot_event,
+    read_preview_snapshot_status,
+    rebuild_preview_snapshot,
+    save_preview_snapshot_from_wav,
+    snapshot_paths,
+)
 from ...host.command import EditBatch
 from ...host.host_client import HostError
 from ..helpers import project_state
 from ..models import (
     LiveBlockSizeIn,
     LiveBounceIn,
+    LiveDeviceModeIn,
     LiveOpenEditorIn,
     MetronomeIn,
     PlayIn,
@@ -265,10 +274,25 @@ def register(app: FastAPI) -> None:
         except HostError as exc:
             raise HTTPException(502, f"实时宿主重启失败：{exc}") from exc
 
+    @app.post("/api/live/device-mode")
+    def live_device_mode(body: LiveDeviceModeIn) -> dict:
+        """切换音频输出模式（shared=系统共享，exclusive=WASAPI 独占），持久化并在空闲时重启宿主。"""
+        try:
+            return st().live.set_device_mode(body.mode)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except HostError as exc:
+            raise HTTPException(502, f"实时宿主切换输出模式失败：{exc}") from exc
+
     @app.post("/api/live/release-device")
     def live_release_device() -> dict:
         """P126：立即释放实时宿主占用的音频驱动（停播并交还声卡，保留插件热态）。"""
         return st().live.release_device_now()
+
+    @app.post("/api/live/acquire-device")
+    def live_acquire_device() -> dict:
+        """切回 TSOV 页面时按需预占已休眠设备的音频驱动（空闲即维持延迟释放计时）。"""
+        return st().live.acquire_device_now()
 
     @app.post("/api/projects/{name}/play")
     def play(name: str, body: PlayIn | None = None) -> dict:
@@ -350,7 +374,7 @@ def register(app: FastAPI) -> None:
             else None
         )
         try:
-            return state.live.bounce_offline(
+            report = state.live.bounce_offline(
                 proj,
                 out_wav=str(out_wav),
                 stems_dir=str(stems_dir) if stems_dir is not None else None,
@@ -359,12 +383,56 @@ def register(app: FastAPI) -> None:
                 bit_depth=int(body.bit_depth),
                 tracks=body.tracks,
             )
+            if (
+                float(body.start) == 0.0
+                and body.duration is None
+                and body.tracks is None
+                and out_wav.is_file()
+            ):
+                try:
+                    snap = save_preview_snapshot_from_wav(proj, out_wav, source="live_bounce")
+                    publish_preview_snapshot_event(state, proj, snap)
+                except Exception:  # noqa: BLE001 -- snapshot update never breaks bounce
+                    pass
+            return report
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         except (LiveSyncError, LiveEditorError) as exc:
             raise HTTPException(409, f"实时宿主同步失败：{exc}") from exc
         except HostError as exc:
             raise HTTPException(502, f"实时宿主离线导出失败：{exc}") from exc
+
+    @app.get("/api/projects/{name}/preview-snapshot/status")
+    def preview_snapshot_status(name: str) -> dict:
+        """查询当前工程的上次全曲预览快照状态（missing / fresh / stale）。"""
+        proj = st().get_project(name)
+        return read_preview_snapshot_status(proj)
+
+    @app.post("/api/projects/{name}/preview-snapshot/rebuild")
+    def preview_snapshot_rebuild(name: str) -> dict:
+        """经共享动作路径生成或刷新工程的 last-preview.wav 快照。"""
+        state = st()
+        proj = state.get_project(name)
+        try:
+            return rebuild_preview_snapshot(state, proj)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(500, f"生成预览快照失败：{exc}") from exc
+
+    @app.get("/api/projects/{name}/preview-snapshot/audio")
+    def preview_snapshot_audio(name: str) -> FileResponse:
+        """返回上次保存的工程预览快照音频（last-preview.wav）。"""
+        proj = st().get_project(name)
+        wav_path, _ = snapshot_paths(proj.root)
+        if not wav_path.is_file():
+            raise HTTPException(404, "尚未生成工程预览快照")
+        return FileResponse(
+            path=str(wav_path),
+            media_type="audio/wav",
+            filename=f"{name}-last-preview.wav",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/api/projects/{name}/live/open-editor")
     def live_open_editor(name: str, body: LiveOpenEditorIn) -> dict:
