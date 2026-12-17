@@ -27,6 +27,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..core.atomic import write_json_atomic
 from ..core.score import Effect
 from .params import effect_param_ranges
 
@@ -549,6 +550,104 @@ def _param_cache_val_key(value: object) -> str:
     return f"s:{value!r}"
 
 
+def _is_normalized_display_param(key: str, value: object) -> bool:
+    """判断参数是否已是 JUCE 归一化显示名/索引，无需 pedalboard 物理量映射。"""
+    import math
+
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    fv = float(value)
+    if not math.isfinite(fv):
+        return False
+    return key.isdigit() or (
+        0.0 <= fv <= 1.0
+        and (not key.isidentifier() or key != key.lower())
+    )
+
+
+def _vst3_param_cache_path() -> Path:
+    configured = os.environ.get("TSOV_VST3_PARAM_CACHE_PATH")
+    if configured:
+        return Path(configured)
+    return Path(__file__).resolve().parents[2] / "tmp" / "vst3-param-cache.json"
+
+
+def _read_vst3_param_disk_cache(
+    path: Path,
+) -> dict[tuple[str, int, int, str, str], tuple[str, float] | None]:
+    """读取持久化参数映射缓存；格式异常或 I/O 失败时按空缓存处理。"""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or payload.get("version") != 1:
+            raise ValueError("unsupported vst3 param cache")
+        raw_entries = payload.get("entries")
+        if not isinstance(raw_entries, list):
+            raise ValueError("invalid vst3 param cache entries")
+
+        out: dict[tuple[str, int, int, str, str], tuple[str, float] | None] = {}
+        for raw_entry in raw_entries:
+            if not isinstance(raw_entry, list) or len(raw_entry) != 2:
+                continue
+            raw_key, raw_mapped = raw_entry
+            if not isinstance(raw_key, list) or len(raw_key) != 5:
+                continue
+            resolved, mtime_ns, size, key, value_key = raw_key
+            if (
+                not isinstance(resolved, str)
+                or not isinstance(key, str)
+                or not isinstance(value_key, str)
+                or not isinstance(mtime_ns, int)
+                or isinstance(mtime_ns, bool)
+                or not isinstance(size, int)
+                or isinstance(size, bool)
+            ):
+                continue
+            if raw_mapped is None:
+                mapped = None
+            elif (
+                isinstance(raw_mapped, list)
+                and len(raw_mapped) == 2
+                and isinstance(raw_mapped[0], str)
+            ):
+                try:
+                    mapped = (raw_mapped[0], float(raw_mapped[1]))
+                except (TypeError, ValueError):
+                    continue
+                if not 0.0 <= mapped[1] <= 1.0:
+                    continue
+            else:
+                continue
+            out[(resolved, mtime_ns, size, key, value_key)] = mapped
+        return out
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_vst3_param_disk_cache(
+    path: Path,
+    cache: dict[tuple[str, int, int, str, str], tuple[str, float] | None],
+) -> None:
+    """原子写入持久化参数映射缓存；失败时静默保留纯内存行为。"""
+    try:
+        entries = []
+        for cache_key, mapped in cache.items():
+            entries.append(
+                [
+                    list(cache_key),
+                    list(mapped) if mapped is not None else None,
+                ]
+            )
+        write_json_atomic(
+            path,
+            {"version": 1, "entries": entries},
+            indent=0,
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+    except (OSError, ValueError):
+        pass
+
+
 def resolve_vst3_params_batch(
     requests: list[tuple[str, dict | None]]
 ) -> list[dict[str, float]]:
@@ -569,6 +668,15 @@ def resolve_vst3_params_batch(
         os.environ.get("TSOV_FX_INPROC") == "1"
         or not str(getattr(load_fn, "__module__", "")).startswith("pedalboard")
     )
+    use_disk_cache = (
+        not inproc
+        and os.environ.get("TSOV_VST3_PARAM_CACHE_DISABLE") != "1"
+    )
+    cache_path = _vst3_param_cache_path() if use_disk_cache else None
+    disk_cache: dict[tuple[str, int, int, str, str], tuple[str, float] | None] | None = None
+    disk_updates: dict[
+        tuple[str, int, int, str, str], tuple[str, float] | None
+    ] = {}
 
     per_req_items: list[tuple[tuple[str, int, int] | None, list[tuple[str, object]]]] = []
     uncached_by_ver: dict[tuple[str, int, int], dict[tuple[str, str], tuple[str, object]]] = {}
@@ -594,12 +702,19 @@ def resolve_vst3_params_batch(
         ver = (resolved, int(st.st_mtime_ns), int(st.st_size))
         per_req_items.append((ver, items))
         for k, v in items:
-            if k.isdigit() and isinstance(v, (int, float)) and not isinstance(v, bool):
+            if _is_normalized_display_param(k, v):
                 continue
             vk = _param_cache_val_key(v)
             ckey = (*ver, k, vk)
             with _VST3_FX_CACHE_LOCK:
                 hit = ckey in _VST3_NORMALIZED_PARAM_CACHE
+            if not hit and use_disk_cache and cache_path is not None:
+                if disk_cache is None:
+                    disk_cache = _read_vst3_param_disk_cache(cache_path)
+                if ckey in disk_cache:
+                    with _VST3_FX_CACHE_LOCK:
+                        _VST3_NORMALIZED_PARAM_CACHE.setdefault(ckey, disk_cache[ckey])
+                        hit = ckey in _VST3_NORMALIZED_PARAM_CACHE
             if not hit:
                 uncached_by_ver.setdefault(ver, {})[(k, vk)] = (k, v)
 
@@ -621,7 +736,16 @@ def resolve_vst3_params_batch(
             continue
         with _VST3_FX_CACHE_LOCK:
             for (k, vk), res in zip(vk_list, mapped):
-                _VST3_NORMALIZED_PARAM_CACHE[(*ver, k, vk)] = res
+                ckey = (*ver, k, vk)
+                _VST3_NORMALIZED_PARAM_CACHE[ckey] = res
+                if use_disk_cache:
+                    disk_updates[ckey] = res
+
+    if use_disk_cache and disk_updates and cache_path is not None:
+        if disk_cache is None:
+            disk_cache = _read_vst3_param_disk_cache(cache_path)
+        disk_cache.update(disk_updates)
+        _write_vst3_param_disk_cache(cache_path, disk_cache)
 
     results: list[dict[str, float]] = []
     for (raw_path, raw_params), (ver, items) in zip(requests, per_req_items):
@@ -633,9 +757,8 @@ def resolve_vst3_params_batch(
             continue
         out: dict[str, float] = {}
         for k, v in items:
-            if k.isdigit():
-                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
-                    out[k] = min(1.0, max(0.0, float(v)))
+            if _is_normalized_display_param(k, v):
+                out[k] = min(1.0, max(0.0, float(v)))
                 continue
             vk = _param_cache_val_key(v)
             with _VST3_FX_CACHE_LOCK:

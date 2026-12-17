@@ -79,7 +79,13 @@ def _sfz_backend_id(program: str) -> dict[str, object] | None:
     }
 
 
-def track_key(track, samplerate: int) -> str:
+def track_key(
+    track,
+    samplerate: int,
+    *,
+    include_code_fp: bool = True,
+    include_plugin_epoch: bool = True,
+) -> str:
     """轨道内容指纹（ADR-0018）：只含影响「音源+效果」输出的字段。
 
     批L L1-6 增补：**VST3 音源的 `params` / `preset` 入键**——改参/换预设必须失效重渲，
@@ -87,32 +93,38 @@ def track_key(track, samplerate: int) -> str:
     P62b 增补：**插件编辑器代际（instance）入键**——过桥解锁（关窗）后必须失效重渲，
     否则会命中断桥前的静默 stem（假静音）。
     SFZ 增补：**sfizz/dawdreamer 后端可用性入键**——插件启停会切换 VST3/内置采样器。
+    ADR-0031 增补：显式冻结可传 ``include_code_fp=False, include_plugin_epoch=False``，
+    使冻结资产在代码迭代与服务重启后保持持久化，不与隐式缓存共连失效。
     """
     inst = track.instrument
+    effects_payload = []
+    for e in (inst.effects or []):
+        item = e.to_dict() if hasattr(e, "to_dict") else dict(e)
+        if include_plugin_epoch:
+            item["instance"] = (
+                _vst_plugin_epoch("vst3:" + str((getattr(e, "params", None) or {}).get("path") or ""))
+                if str(getattr(e, "type", "") or "") == "vst3"
+                else 0
+            )
+        effects_payload.append(item)
     payload = {
         "v": CACHE_VERSION,
-        "code": CODE_FP,
         "sr": int(samplerate),
         "backend": str(inst.backend),
         "program": str(inst.program),
         "soundfont": str(getattr(inst, "soundfont", "") or ""),
-        "instance": _vst_plugin_epoch(str(inst.program)),
         "params": {str(k): v for k, v in dict(inst.params or {}).items()},
         "preset": (dict(inst.preset) if inst.preset else None),
-        "effects": [
-            {
-                **(e.to_dict() if hasattr(e, "to_dict") else dict(e)),
-                "instance": _vst_plugin_epoch(
-                    "vst3:" + str((getattr(e, "params", None) or {}).get("path") or "")
-                ) if str(getattr(e, "type", "") or "") == "vst3" else 0,
-            }
-            for e in (inst.effects or [])
-        ],
+        "effects": effects_payload,
         "notes": [
             [round(float(n.start), 6), round(float(n.end), 6), int(n.pitch_midi), round(float(n.velocity), 6)]
             for n in track.notes
         ],
     }
+    if include_code_fp:
+        payload["code"] = CODE_FP
+    if include_plugin_epoch:
+        payload["instance"] = _vst_plugin_epoch(str(inst.program))
     sfz_backend = _sfz_backend_id(str(inst.program))
     if sfz_backend is not None:
         payload["sfz_backend"] = sfz_backend

@@ -10,6 +10,8 @@ let liveOverloadNotice = null;
 let liveLoadProject = '';
 let liveLoadStreak = 0;
 const liveLoadNotifiedAt = new Map();
+let staleFreezeDismissedKey = '';
+let staleFreezeBusy = false;
 
 export function showWarnings(list) {
   store.warnings = Array.isArray(list) ? list.slice() : [];
@@ -88,12 +90,89 @@ async function enlargeLiveBuffer() {
   }
 }
 
+function getStaleFreezeNotice() {
+  if (!store.project || !store.score || !Array.isArray(store.score.tracks)) return null;
+  const statuses = store.freezeStatuses || {};
+  const items = [];
+  store.score.tracks.forEach((tr, ti) => {
+    if (!tr || !tr.freeze) return;
+    const st = statuses[String(ti)];
+    if (st && st !== 'frozen') {
+      items.push({ index: ti, name: tr.name || ('track ' + ti), state: st });
+    }
+  });
+  if (!items.length) return null;
+  const key = store.project + ':' + items.map((x) => x.index + ':' + x.state).join(',');
+  if (staleFreezeDismissedKey === key) return null;
+  return { project: store.project, key, items };
+}
+
+async function repairStaleFreeze() {
+  if (!store.project || staleFreezeBusy) return;
+  staleFreezeBusy = true;
+  render();
+  try {
+    const res = await api.repairStaleFreeze(store.project);
+    if (res && res.state) bus.dispatch('state_updated', res.state);
+    else api.getState(store.project).then((s) => bus.dispatch('state_updated', s)).catch(() => {});
+    const repairedCount = Array.isArray(res && res.repaired) ? res.repaired.length : 0;
+    const failed = Array.isArray(res && res.failed) ? res.failed : [];
+    if (failed.length) {
+      toast(t('部分冻结轨重冻失败（成功 {ok} / 失败 {fail}）：{err}', {
+        ok: repairedCount,
+        fail: failed.length,
+        err: failed[0].error || failed[0].name || '',
+      }));
+    } else if (repairedCount > 0) {
+      toast(t('已重冻 {count} 条过期冻结轨', { count: repairedCount }));
+    }
+  } catch (e) {
+    toast(t('重冻过期轨失败：') + ((e && e.message) || e));
+  } finally {
+    staleFreezeBusy = false;
+    render();
+  }
+}
+
 function render() {
   if (!el) return;
   const ws = store.warnings || [];
-  el.hidden = !ws.length && !liveOverloadNotice;
+  const staleNotice = getStaleFreezeNotice();
+  el.hidden = !ws.length && !liveOverloadNotice && !staleNotice;
   if (el.hidden) { el.innerHTML = ''; return; }
   el.innerHTML = '';
+  if (staleNotice) {
+    const section = document.createElement('div');
+    section.className = 'warn-section';
+    const hd = document.createElement('div');
+    hd.className = 'warn-hd';
+    hd.textContent = '❄ ' + t('冻结资产已过期/缺失');
+    section.appendChild(hd);
+    const row = document.createElement('div');
+    row.className = 'warn-row';
+    row.textContent = t('{n} 条冻结轨的音频资产已过期或缺失：{names}', {
+      n: staleNotice.items.length,
+      names: staleNotice.items.map((x) => x.name).join('、'),
+    });
+    const hint = document.createElement('div');
+    hint.className = 'warn-hint';
+    hint.textContent = t('重冻后即可恢复实时播放与全工程缓存；你也可在轨道右键单独解冻或重冻。');
+    row.appendChild(hint);
+    const actions = document.createElement('div');
+    actions.className = 'warn-actions';
+    const bRepair = document.createElement('button');
+    bRepair.id = 'warn-repair-stale';
+    bRepair.textContent = staleFreezeBusy ? t('重冻中…') : t('一键重冻过期轨');
+    bRepair.disabled = staleFreezeBusy;
+    const bDismiss = document.createElement('button');
+    bDismiss.id = 'warn-stale-close';
+    bDismiss.textContent = t('忽略');
+    actions.appendChild(bRepair);
+    actions.appendChild(bDismiss);
+    row.appendChild(actions);
+    section.appendChild(row);
+    el.appendChild(section);
+  }
   if (liveOverloadNotice) {
     const section = document.createElement('div');
     section.className = 'warn-section';
@@ -449,8 +528,11 @@ export function initWarnings(root) {
   bus.on('state', () => {
     if (liveOverloadNotice && liveOverloadNotice.project !== store.project) {
       liveOverloadNotice = null;
-      render();
     }
+    if (staleFreezeDismissedKey && store.project && !staleFreezeDismissedKey.startsWith(store.project + ':')) {
+      staleFreezeDismissedKey = '';
+    }
+    render();
   });
   el.addEventListener('click', (e) => {
     const id = e.target && e.target.id;
@@ -459,6 +541,12 @@ export function initWarnings(root) {
     if (id === 'warn-overload-close') { liveOverloadNotice = null; render(); }
     if (id === 'warn-freeze-overload') freezeOverloadedTrack();
     if (id === 'warn-buffer-512') enlargeLiveBuffer();
+    if (id === 'warn-repair-stale') repairStaleFreeze();
+    if (id === 'warn-stale-close') {
+      const n = getStaleFreezeNotice();
+      if (n) staleFreezeDismissedKey = n.key;
+      render();
+    }
   });
   render();
 }

@@ -702,6 +702,57 @@ def test_live_editor_watch_persists_once_after_close(web_env, monkeypatch):
     ]
 
 
+def test_open_instrument_editor_skips_prewarm_when_other_track_stale(web_env, monkeypatch):
+    """ADR-0031：他轨冻结过期时，live manifest 校验在参数预热前快速失败并让开窗落回 vst_worker。"""
+    from tsov.host import vst_worker as vw
+
+    app = web_env["app"]
+    proj = app.state.tsov.get_project("p1")
+    fake_plugin = web_env["out_dir"] / "FakePlugin.vst3"
+    fake_plugin.write_bytes(b"vst3-placeholder")
+    proj.score.tracks = [
+        Track(
+            name="frozen_old",
+            instrument=Instrument(program="piano"),
+            notes=[Note(start=0.0, end=0.5, pitch_midi=60, pitch_hz=261.63, velocity=0.8)],
+            freeze={
+                "asset_id": "abcd1234",
+                "content_hash": "deadbeef1234",
+                "sample_rate": 44100,
+                "length": 1.5,
+            },
+        ),
+        Track(
+            name="unfrozen_vst",
+            instrument=Instrument(program=f"vst3:{fake_plugin}", params={"Attack": 0.3}),
+            notes=[Note(start=0.0, end=0.5, pitch_midi=64, pitch_hz=329.63, velocity=0.8)],
+        ),
+    ]
+    proj.save()
+
+    prewarm_calls = []
+    monkeypatch.setattr(
+        app.state.tsov.live,
+        "_prewarm_vst3_param_cache",
+        lambda project: prewarm_calls.append(project.name),
+    )
+    opened = []
+    monkeypatch.setattr(
+        vw,
+        "open_editor",
+        lambda path, **kwargs: opened.append(path) or {"opened": True, "path": path},
+    )
+
+    resp = web_env["client"].post(
+        "/api/projects/p1/batch",
+        json={"label": "打开插件界面", "commands": [{"op": "open_instrument_editor", "track": 1}]},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["applied"] == 1
+    assert prewarm_calls == []
+    assert opened == [str(fake_plugin)]
+
+
 def test_live_web_static_contracts():
     static = ROOT / "tsov" / "web" / "static"
     html = (static / "index.html").read_text(encoding="utf-8")
@@ -710,6 +761,8 @@ def test_live_web_static_contracts():
     playback_js = (static / "js" / "playback.js").read_text(encoding="utf-8")
     warnings_js = (static / "js" / "warnings.js").read_text(encoding="utf-8")
     main_js = (static / "js" / "main.js").read_text(encoding="utf-8")
+    dock_js = (static / "js" / "dock.js").read_text(encoding="utf-8")
+    timeline_js = (static / "js" / "timeline.js").read_text(encoding="utf-8")
 
     assert 'id="set-live-block-size"' in html
     assert 'value="132"' in html and 'value="256"' in html and 'value="512"' in html
@@ -730,3 +783,8 @@ def test_live_web_static_contracts():
     assert "export function noteLiveLoad" in warnings_js
     assert "api.freeze(store.project, trackIdx, false)" in warnings_js
     assert "api.setLiveBlockSize(512)" in warnings_js
+    assert "repairStaleFreeze" in api_js
+    assert "freezeStatuses:" in state_js
+    assert "btn-src-open-plugin" in dock_js
+    assert "is-stale" in timeline_js
+    assert "warn-repair-stale" in warnings_js

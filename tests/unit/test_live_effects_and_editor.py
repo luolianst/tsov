@@ -1159,3 +1159,110 @@ def test_play_route_returns_502_with_detail_on_host_error(tmp_path, monkeypatch)
     resp = client.post("/api/projects/p/play", json={})
     assert resp.status_code == 502
     assert "boom" in resp.json()["error"]
+
+
+def test_resolve_vst3_params_skips_probe_for_normalized_display_params(tmp_path, monkeypatch):
+    import sys
+    import types
+    import tsov.host.effect as eff
+
+    fx_bin = tmp_path / "NormalizedFx.vst3"
+    fx_bin.write_bytes(b"MZ" + b"\x00" * 4096)
+    load_calls: list[str] = []
+
+    fake_pb = types.ModuleType("pedalboard")
+
+    def _load_plugin(path):
+        load_calls.append(str(path))
+        raise AssertionError("已归一化显示名不应触发 pedalboard.load_plugin")
+
+    fake_pb.load_plugin = _load_plugin
+    monkeypatch.setitem(sys.modules, "pedalboard", fake_pb)
+    monkeypatch.setattr(eff, "_VST3_NORMALIZED_PARAM_CACHE", {})
+
+    mapped = eff.resolve_vst3_params_for_host(
+        str(fx_bin),
+        {"A Amp EG Attack": 0.3, "Mix": 0.35},
+    )
+
+    assert load_calls == []
+    assert mapped == {"A Amp EG Attack": 0.3, "Mix": 0.35}
+
+
+def test_resolve_vst3_params_keeps_snake_case_probe(tmp_path, monkeypatch):
+    import sys
+    import types
+    import tsov.host.effect as eff
+
+    fx_bin = tmp_path / "SnakeCaseFx.vst3"
+    fx_bin.write_bytes(b"MZ" + b"\x00" * 4096)
+    load_calls: list[str] = []
+
+    class _FakeParam:
+        index = 4
+        type = float
+        range = (0.0, 100.0)
+        valid_values = None
+
+        def get_raw_value_for(self, value):
+            return float(value) / 100.0
+
+        def __str__(self):
+            return '<FakeParam name="Mix">'
+
+    fake_plugin = SimpleNamespace(parameters={"mix": _FakeParam()})
+    fake_pb = types.ModuleType("pedalboard")
+
+    def _load_plugin(path):
+        load_calls.append(str(path))
+        return fake_plugin
+
+    fake_pb.load_plugin = _load_plugin
+    monkeypatch.setitem(sys.modules, "pedalboard", fake_pb)
+    monkeypatch.setenv("TSOV_FX_INPROC", "1")
+    monkeypatch.setattr(eff, "_VST3_NORMALIZED_PARAM_CACHE", {})
+
+    mapped = eff.resolve_vst3_params_for_host(str(fx_bin), {"mix": 0.5})
+
+    assert load_calls == [str(fx_bin)]
+    assert mapped == {"4": pytest.approx(0.005)}
+
+
+def test_resolve_vst3_params_disk_cache_survives_memory_clear(tmp_path, monkeypatch):
+    import sys
+    import types
+    import tsov.host.effect as eff
+
+    fx_bin = tmp_path / "CachedFx.vst3"
+    fx_bin.write_bytes(b"MZ" + b"\x00" * 4096)
+    cache_path = tmp_path / "vst3-param-cache.json"
+    probe_calls: list[tuple[str, list[tuple[str, object]]]] = []
+
+    fake_pb = types.ModuleType("pedalboard")
+
+    def _load_plugin(_path):
+        raise AssertionError("子进程探针测试不应在父进程调用 load_plugin")
+
+    _load_plugin.__module__ = "pedalboard"
+    fake_pb.load_plugin = _load_plugin
+    monkeypatch.setitem(sys.modules, "pedalboard", fake_pb)
+    monkeypatch.setenv("TSOV_VST3_PARAM_CACHE_PATH", str(cache_path))
+    monkeypatch.delenv("TSOV_VST3_PARAM_CACHE_DISABLE", raising=False)
+    monkeypatch.delenv("TSOV_FX_INPROC", raising=False)
+    monkeypatch.setattr(eff, "_VST3_NORMALIZED_PARAM_CACHE", {})
+
+    def _probe(resolved, pairs):
+        probe_calls.append((resolved, list(pairs)))
+        return [("0", 0.42) for _ in pairs]
+
+    monkeypatch.setattr(eff, "_probe_resolve_vst3_params_subprocess", _probe)
+
+    first = eff.resolve_vst3_params_for_host(str(fx_bin), {"threshold_db": -18})
+    assert first == {"0": pytest.approx(0.42)}
+    assert cache_path.is_file()
+
+    eff._VST3_NORMALIZED_PARAM_CACHE.clear()
+    second = eff.resolve_vst3_params_for_host(str(fx_bin), {"threshold_db": -18})
+
+    assert second == first
+    assert len(probe_calls) == 1

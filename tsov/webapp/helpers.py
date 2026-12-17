@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -24,7 +25,25 @@ def project_state(proj: Project) -> dict:
         "saved_at": saved_at_of(proj),
         # 批I：当前会话摘要（标题/轮数/状态；会话面板与指示条用；无绑定 → None）
         "chat": _chat_info(proj.name),
+        # ADR-0031：各冻结轨健康态（unfrozen 不占条目；仅含 {track_idx: "frozen"|"stale"|"missing"}）
+        "freeze_statuses": _freeze_statuses(proj),
     }
+
+
+def _freeze_statuses(proj: Project) -> dict[str, str]:
+    tracks = getattr(proj.score, "tracks", None) or []
+    if not any(getattr(t, "freeze", None) for t in tracks):
+        return {}
+    from ..host.cache import StemStore
+    from ..host.freeze import freeze_state
+
+    sr = int(float(os.environ.get("TSOV_LIVE_SAMPLE_RATE", "44100")))
+    store = StemStore(proj.root)
+    out: dict[str, str] = {}
+    for idx, tr in enumerate(tracks):
+        if getattr(tr, "freeze", None):
+            out[str(idx)] = str(freeze_state(tr, proj.score, store, sr).get("state") or "frozen")
+    return out
 
 
 def _chat_info(project: str) -> dict | None:

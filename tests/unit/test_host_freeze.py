@@ -106,3 +106,74 @@ def test_unfreeze_clears_state(tmp_path):
     result = project.apply_batch(batch, "unfreeze test")
     assert result["ok"], result
     assert project.score.tracks[0].freeze is None
+
+
+def test_freeze_survives_code_fp_and_plugin_epoch_changes(tmp_path, monkeypatch):
+    """ADR-0031：显式冻结不随 CODE_FP 或内存 plugin_epoch 变化而过期。"""
+    from tsov.host import cache as cache_mod
+    from tsov.host.cache import track_key
+
+    project = _project(tmp_path)
+    _freeze(project)
+    implicit_before = track_key(project.score.tracks[0], 44100)
+
+    monkeypatch.setattr(cache_mod, "CODE_FP", "deadbeef9999")
+    monkeypatch.setattr(cache_mod, "_vst_plugin_epoch", lambda _p: 7)
+
+    # 隐式缓存仍随 CODE_FP 失效，而显式冻结保持 frozen
+    assert track_key(project.score.tracks[0], 44100) != implicit_before
+    status = freeze_state(project.score.tracks[0], project.score, StemStore(project.root), 44100)
+    assert status["state"] == "frozen"
+
+
+def test_repair_stale_freezes_route_and_state_statuses(monkeypatch):
+    """ADR-0031：state 暴露 freeze_statuses，repair-stale 经命令层重冻过期轨。"""
+    import uuid
+    from fastapi.testclient import TestClient
+    from tsov.web import create_app
+    from unit._cleanup import rmtree_force
+
+    root = Path(__file__).resolve().parents[2]
+    out_dir = root / "output" / f"freeze-repair-{uuid.uuid4().hex[:10]}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("tsov.webapp.config.AGENT_SESSION_DIR", str(out_dir / "agent-sessions"))
+    try:
+        app = create_app(output_dir=out_dir)
+        client = TestClient(app)
+        score = Score(
+            title="repair test",
+            tempo=120,
+            tracks=[
+                Track(
+                    name="frozen_piano",
+                    instrument=Instrument(program="piano"),
+                    notes=[Note(start=0.0, end=0.5, pitch_midi=60, pitch_hz=261.63, velocity=0.8)],
+                ),
+                Track(
+                    name="live_chords",
+                    instrument=Instrument(program="piano"),
+                    notes=[Note(start=0.0, end=0.5, pitch_midi=64, pitch_hz=329.63, velocity=0.8)],
+                ),
+            ],
+        )
+        assert client.post("/api/projects", json={"name": "p1", "score": score.to_dict()}).status_code == 200
+        res_freeze = client.post("/api/projects/p1/freeze", json={"track": 0, "force": False})
+        assert res_freeze.status_code == 200, res_freeze.text
+
+        # 模拟旧版/过期冻结指纹（如 FREEZE_VERSION 升级前留下的旧 hash）
+        proj = app.state.tsov.get_project("p1")
+        proj.score.tracks[0].freeze["content_hash"] = "00000000dead"
+        proj.save()
+
+        st_before = client.get("/api/projects/p1/state").json()
+        assert st_before["freeze_statuses"] == {"0": "stale"}
+
+        repaired = client.post("/api/projects/p1/freeze/repair-stale")
+        assert repaired.status_code == 200, repaired.text
+        body = repaired.json()
+        assert body["ok"] is True
+        assert [item["track"] for item in body["repaired"]] == [0]
+        assert body["failed"] == []
+        assert body["state"]["freeze_statuses"] == {"0": "frozen"}
+    finally:
+        rmtree_force(out_dir)

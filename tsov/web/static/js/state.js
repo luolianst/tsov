@@ -43,6 +43,7 @@ export const store = {
   error: '',
   toast: '',
   warnings: [],                /* P62a（10-14）：插件静音警告（渲染响应 / 导出拦截；警告卡 + CDP 观测） */
+  freezeStatuses: {},          /* ADR-0031：冻结轨健康态 {trackIdx: "frozen"|"stale"|"missing"} */
 
   /* 卷帘视图 */
   view: { pxPerSec: 90, pxPerSemi: 14, scrollSec: 0, midiTop: 84 },
@@ -195,6 +196,7 @@ export function setState(s, opts) {
   store.gitLog = s.git_log || [];
   store.history = s.history || { can_undo: false, can_redo: false };
   store.chat = s.chat || null;   // 批I：当前会话（指示条/面板）
+  store.freezeStatuses = (s.freeze_statuses && typeof s.freeze_statuses === 'object') ? s.freeze_statuses : {};
   if (s.live_sync) setLiveSync(s.live_sync);
   if (keep && store.score && store.score.tracks[keep.track]) {
     const n = store.score.tracks[keep.track].notes.length;

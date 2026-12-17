@@ -56,6 +56,7 @@ export const api = {
     { track, force: !!force }),
   unfreeze: (project, track) => post('/api/projects/' + encodeURIComponent(project) + '/unfreeze', { track }),
   freezeInfo: (project, track) => req('/api/projects/' + encodeURIComponent(project) + '/freeze?track=' + encodeURIComponent(track)),
+  repairStaleFreeze: (project) => post('/api/projects/' + encodeURIComponent(project) + '/freeze/repair-stale', {}),
   listProjects: () => req('/api/projects'),
   createProject: (name, score) => post('/api/projects', { name, score: score || null }),
   importCandidates: () => req('/api/import-candidates'),

@@ -18,7 +18,7 @@ sample=..\libs\VSCO2-CE\Strings\Viola Section\susvib\ViolaEns_susvib_A3_v2_1-PB-
 **修**：新增 `_opcodes(line)`——值取「到下一个 `key=` 之前」的整段（不是到第一个空白），引号值仍然剥引号。
 
 验证（同一份真实 sfz）：修前 `regions 27 / missing 12` → 修后 `regions 27 / missing 0`。
-新增单测 `tests/unit/test_host_sources.py::test_sfz_sample_path_with_spaces`。
+新增单测 `tests/unit/host/test_host_sources.py::test_sfz_sample_path_with_spaces`。
 
 ### 2. Contrabass 轨指向一个**没有采样**的 VPO 副本
 
@@ -53,7 +53,7 @@ POST /api/projects/night-passage/render
 `render.wav` 15:53:45 刷新 → 「试听」可播。
 宿主 `POST /play` 仍是 409（设计与现状），但前端现在会自动回落到试听。
 
-`pytest tests/unit/test_host_sources.py` → **9 passed**。
+`pytest tests/unit/host/test_host_sources.py` → **9 passed**。
 
 ## 仍未解决（记录在案）
 
@@ -64,6 +64,6 @@ POST /api/projects/night-passage/render
 ## 复跑
 
 ```bash
-tsov/.venv/Scripts/python.exe -m pytest tests/unit/test_host_sources.py -q
+tsov/.venv/Scripts/python.exe -m pytest tests/unit/host/test_host_sources.py -q
 curl -s -X POST http://127.0.0.1:8790/api/projects/night-passage/render -H 'Content-Type: application/json' -d '{}'
 ```

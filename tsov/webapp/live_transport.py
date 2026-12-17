@@ -404,11 +404,14 @@ class LiveTransport:
         self._release_timer: threading.Timer | None = None   # 延迟释放设备（P86k）
         self._loop: tuple[float, float] | None = None
         self._last_error = ""
+        self._last_ensure_timing: dict[str, float] = {}
         self._device_type = ""
         self._block_size = _resolve_live_block_size()
         self._pending_block_size: int | None = None
         self._block_restart_inflight = False
         self._play_gen = 0        # stop() 只释放「本代」设备：新起播后到的 stop 不杀设备
+        self._invalidate_seq = 0
+        self._client_invalidate_seq = 0
         self._idle_timer: threading.Timer | None = None   # 停播后的常驻回收计时器
         self._metronome_enabled: bool = False
 
@@ -579,14 +582,58 @@ class LiveTransport:
         )
         return tuple(tracks), buses, master
 
+    def _attach_project_live(
+        self,
+        project,
+        client: HostClient,
+        selected: list[int],
+        *,
+        seed_baseline: bool = True,
+    ) -> None:
+        """Bind project edits to the active sidecar with the exact selected track map."""
+
+        if project is None:
+            return
+        attach = getattr(project, "attach_live", None)
+        if callable(attach):
+            attach(client)
+        project._live_sync_callback = self.sync_live_state
+        bridge = getattr(project, "_live_bridge", None)
+        if bridge is not None and getattr(bridge, "client", None) is client:
+            if seed_baseline and int(getattr(client, "revision", 0)) > 0:
+                seed = getattr(bridge, "seed_baseline", None)
+                if callable(seed):
+                    seed(project.score, selected_tracks=selected)
+                    return
+            set_selected = getattr(bridge, "set_selected_tracks", None)
+            if callable(set_selected):
+                set_selected(selected, reset_baseline=not seed_baseline)
+
+    @staticmethod
+    def _sync_bridge(
+        project,
+        client: HostClient,
+        selected: list[int],
+        *,
+        force_full: bool = False,
+    ) -> bool:
+        bridge = getattr(project, "_live_bridge", None)
+        if bridge is None or getattr(bridge, "client", None) is not client:
+            return False
+        set_selected = getattr(bridge, "set_selected_tracks", None)
+        if callable(set_selected):
+            set_selected(selected, reset_baseline=force_full)
+        bridge.sync(project.score)
+        return True
+
     def _sync_project_now(self, project, project_rev: int) -> None:
         """Lifecycle-locked canonical sync: sidecar graph + manifest + metronome."""
 
         with self._lifecycle_lock:
             client = self._ensure_client(project)
-            bridge = getattr(project, "_live_bridge", None)
-            if bridge is not None and getattr(bridge, "client", None) is client:
-                bridge.sync(project.score)
+            with self._session_lock:
+                selected = list(self._selected)
+            self._sync_bridge(project, client, selected)
             client.set_metronome(
                 self._metronome_enabled,
                 tempo=float(project.score.tempo),
@@ -1163,6 +1210,8 @@ class LiveTransport:
     def _prewarm_vst3_param_cache(self, project) -> None:
         requests: list[tuple[str, dict | None]] = []
         for track in getattr(project.score, "tracks", None) or []:
+            if getattr(track, "freeze", None):
+                continue
             inst = getattr(track, "instrument", None)
             program = str(getattr(inst, "program", "") or "")
             if program.startswith("vst3:"):
@@ -1190,6 +1239,7 @@ class LiveTransport:
             resolve_vst3_params_batch(requests)
 
     def _manifest_for(self, project) -> tuple[list[dict[str, Any]], list[int]]:
+        self._validate_live_sources(project)
         self._prewarm_vst3_param_cache(project)
         tracks: list[dict[str, Any]] = []
         master_effects: list[dict[str, Any]] = []
@@ -2185,9 +2235,23 @@ class LiveTransport:
         raise last_exc or RuntimeError("live sidecar 启动失败")
 
     def _ensure_client(self, project) -> HostClient:
+        def record_phase(name: str, started_at: float) -> None:
+            self._last_ensure_timing[name] = round(
+                (time.perf_counter() - started_at) * 1000,
+                1,
+            )
+
         with self._lifecycle_lock:
+            self._last_ensure_timing = {
+                "manifest_ms": 0.0,
+                "patch_ms": 0.0,
+                "hot_ms": 0.0,
+                "bridge_ms": 0.0,
+                "sidecar_ms": 0.0,
+            }
             self.activate_project(project)
             with self._session_lock:
+                start_invalidate_seq = self._invalidate_seq
                 existing_client = self._client
                 existing_name = self._project_name
                 previous_tracks = list(self._manifest_tracks)
@@ -2198,7 +2262,9 @@ class LiveTransport:
 
             if existing_client is not None and existing_name == project.name:
                 self._validate_live_sources(project)
+                manifest_started = time.perf_counter()
                 tracks, selected = self._manifest_for(project)
+                record_phase("manifest_ms", manifest_started)
                 with self._session_lock:
                     buses = list(self._manifest_buses)
                     master_effects = list(self._manifest_master_effects)
@@ -2207,6 +2273,7 @@ class LiveTransport:
                     master_effects,
                     buses,
                 )
+                patch_started = time.perf_counter()
                 ops = self._compile_graph_patch(
                     previous_tracks,
                     tracks,
@@ -2368,10 +2435,12 @@ class LiveTransport:
                                     })
                                     raise LiveSyncError(error)
 
+                record_phase("patch_ms", patch_started)
                 if requires_rebuild or patch_error is not None:
                     if not requires_rebuild and not self._graph_patch_unsupported(patch_error):
                         raise LiveSyncError(str(patch_error))
                     saved_states = self._save_editor_states_for_rebuild(existing_client)
+                    sidecar_started = time.perf_counter()
                     try:
                         new_client, new_manifest, used_type = self._start_sidecar(
                             project,
@@ -2394,6 +2463,7 @@ class LiveTransport:
                         })
                         raise LiveSyncError(error) from exc
 
+                    record_phase("sidecar_ms", sidecar_started)
                     old_manifest = existing_manifest
                     old_project = self._project
                     self._commit_client(
@@ -2405,6 +2475,7 @@ class LiveTransport:
                         buses,
                         master_effects,
                         selected,
+                        invalidate_seq=start_invalidate_seq,
                     )
                     try:
                         existing_client.transport("stop")
@@ -2432,6 +2503,7 @@ class LiveTransport:
                     })
                     return new_client
 
+                hot_started = time.perf_counter()
                 try:
                     self._apply_manifest_hot_updates(
                         existing_client,
@@ -2454,16 +2526,55 @@ class LiveTransport:
                     raise LiveSyncError(
                         f"live hot-update failed: {type(exc).__name__}: {exc}"
                     ) from exc
+                record_phase("hot_ms", hot_started)
 
+                structural_graph_ops = any(
+                    str(op.get("op") or "")
+                    in {
+                        "add_track",
+                        "remove_track",
+                        "move_tracks",
+                        "add_bus",
+                        "remove_bus",
+                    }
+                    for op in ops
+                )
+                bridge = getattr(project, "_live_bridge", None)
+                bridge_attached = (
+                    bridge is not None
+                    and getattr(bridge, "client", None) is existing_client
+                )
+                reattached = False
+                if (
+                    not bridge_attached
+                    and getattr(project, "_live_client", None) is not existing_client
+                ):
+                    self._attach_project_live(
+                        project,
+                        existing_client,
+                        selected,
+                        seed_baseline=False,
+                    )
+                    reattached = True
+                elif getattr(project, "_live_client", None) is existing_client:
+                    project._live_sync_callback = self.sync_live_state
                 bridge = getattr(project, "_live_bridge", None)
                 if bridge is not None and getattr(bridge, "client", None) is existing_client:
-                    bridge.sync(project.score)
+                    bridge_started = time.perf_counter()
+                    self._sync_bridge(
+                        project,
+                        existing_client,
+                        selected,
+                        force_full=structural_graph_ops or reattached,
+                    )
+                    record_phase("bridge_ms", bridge_started)
                 if existing_manifest is not None:
                     self._write_manifest_atomic(
                         existing_manifest,
                         self._manifest_document(tracks, master_effects, buses),
                     )
                 with self._session_lock:
+                    self._project = project
                     self._manifest_tracks = tracks
                     self._manifest_buses = buses
                     self._manifest_master_effects = master_effects
@@ -2476,11 +2587,16 @@ class LiveTransport:
             if existing_client is not None:
                 self._shutdown_client()
 
+            with self._session_lock:
+                cold_invalidate_seq = self._invalidate_seq
+            manifest_started = time.perf_counter()
             tracks, selected = self._manifest_for(project)
+            record_phase("manifest_ms", manifest_started)
             with self._session_lock:
                 buses = list(self._manifest_buses)
                 master_effects = list(self._manifest_master_effects)
             self._prune_assets(project, tracks)
+            sidecar_started = time.perf_counter()
             client, manifest, used_type = self._start_sidecar(
                 project,
                 tracks=tracks,
@@ -2488,6 +2604,7 @@ class LiveTransport:
                 master_effects=master_effects,
                 selected=selected,
             )
+            record_phase("sidecar_ms", sidecar_started)
             self._commit_client(
                 project,
                 client,
@@ -2497,6 +2614,7 @@ class LiveTransport:
                 buses,
                 master_effects,
                 selected,
+                invalidate_seq=cold_invalidate_seq,
             )
             return client
 
@@ -2510,13 +2628,13 @@ class LiveTransport:
         buses: list[dict[str, Any]],
         master_effects: list[dict[str, Any]],
         selected: list[int],
+        *,
+        invalidate_seq: int | None = None,
     ) -> None:
         self._device_type = used_type
         if len(self._device_types()) > 1 and used_type != self._device_types()[0]:
             self._last_error = f"独占设备不可用，已回退 {used_type}（共享模式）"
-        if len(selected) == len(project.score.tracks):
-            project.attach_live(client)
-            project._live_sync_callback = self.sync_live_state
+        self._attach_project_live(project, client, selected, seed_baseline=True)
         current_state_signatures = self._state_signatures(
             tracks,
             master_effects,
@@ -2533,6 +2651,9 @@ class LiveTransport:
             self._manifest_state_signatures = current_state_signatures
             self._selected = selected
             self._project_structure_signature = self._score_structure_signature(project)
+            self._client_invalidate_seq = int(
+                self._invalidate_seq if invalidate_seq is None else invalidate_seq
+            )
 
     def _shutdown_client(self, *, send_stop: bool = True) -> None:
         with self._lifecycle_lock:
@@ -2555,6 +2676,7 @@ class LiveTransport:
                 self._manifest_state_signatures = {}
                 self._selected = []
                 self._project_structure_signature = None
+                self._client_invalidate_seq = 0
                 self._pending_block_size = None
                 self._live_sync_status = {
                     "state": "idle",
@@ -2892,7 +3014,7 @@ class LiveTransport:
                 tempo=float(project.score.tempo),
                 time_signature=str(project.score.time_signature),
             )
-            project.attach_live(client)
+            self._attach_project_live(project, client, selected, seed_baseline=True)
 
     def _apply_pending_block_size_now(self) -> None:
         """Apply a playback-deferred block-size restart once the host is idle."""
@@ -3122,10 +3244,18 @@ class LiveTransport:
         loop: tuple[float, float] | None = None,
         metronome: bool | None = None,
     ) -> dict:
+        play_started = time.perf_counter()
+        sync_started = time.perf_counter()
         self._apply_pending_block_size_now()
         self._ensure_latest_live_sync(project)
+        sync_wait_ms = round((time.perf_counter() - sync_started) * 1000, 1)
+
+        lock_wait_started = time.perf_counter()
         with self._lifecycle_lock:
-            t0 = time.perf_counter()
+            lock_wait_ms = round(
+                (time.perf_counter() - lock_wait_started) * 1000,
+                1,
+            )
             if metronome is not None:
                 self._metronome_enabled = bool(metronome)
             with self._session_lock:
@@ -3136,16 +3266,30 @@ class LiveTransport:
             with self._session_lock:
                 self._play_gen += 1
             self._cancel_idle_shutdown()
+
+            self._last_ensure_timing = {}
+            ensure_started = time.perf_counter()
             client = self._ensure_client(project)
-            t_ensure = time.perf_counter() - t0
+            ensure_ms = round((time.perf_counter() - ensure_started) * 1000, 1)
+            ensure_detail = dict(self._last_ensure_timing or {})
+
+            acquire_started = time.perf_counter()
+            acquire_retried = False
+            acquire_retry_reason = ""
             try:
                 self._acquire_device(client)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 # sidecar 活着但设备开不回来（被别的独占程序占了等）→ 换新进程重试一次
+                acquire_retried = True
+                acquire_retry_reason = (
+                    f"{type(exc).__name__}: {exc}".replace("\n", " ")
+                )
                 self._shutdown_client()
                 client = self._ensure_client(project)
                 self._acquire_device(client)
-            t_acquire = time.perf_counter() - t0 - t_ensure
+            acquire_ms = round((time.perf_counter() - acquire_started) * 1000, 1)
+
+            transport_started = time.perf_counter()
             self._loop = loop
             self._stop.clear()
             sample_rate = float(client.info.get("sampleRate", 44100.0))
@@ -3168,12 +3312,26 @@ class LiveTransport:
                     daemon=True,
                 )
                 self._thread.start()
+            transport_ms = round(
+                (time.perf_counter() - transport_started) * 1000,
+                1,
+            )
             duration = score_duration(project.score, project.root)
             latency_samples = int(client.info.get("outputLatencySamples", 0) or 0)
             # 诊断：起播耗时分解（冷/温 + ensure/acquire），排查「卡启动引擎」
-            print(f"[live] play {project.name}: total={(time.perf_counter() - t0) * 1000:.0f}ms "
-                  f"client={'warm' if had_client else 'cold'} "
-                  f"ensure={t_ensure * 1000:.0f}ms acquire={t_acquire * 1000:.0f}ms", flush=True)
+            total_ms = round((time.perf_counter() - play_started) * 1000, 1)
+            print(
+                f"[live] play {project.name}: total={total_ms:.1f}ms "
+                f"client={'warm' if had_client else 'cold'} "
+                f"sync_wait={sync_wait_ms:.1f}ms lock_wait={lock_wait_ms:.1f}ms "
+                f"ensure={ensure_ms:.1f}ms"
+                f"(manifest={float(ensure_detail.get('manifest_ms', 0.0)):.1f},"
+                f"sidecar={float(ensure_detail.get('sidecar_ms', 0.0)):.1f}) "
+                f"acquire={acquire_ms:.1f}ms retried={acquire_retried} "
+                f"acquire_retry_reason={acquire_retry_reason or 'none'} "
+                f"transport={transport_ms:.1f}ms",
+                flush=True,
+            )
             payload = {
                 "ok": True,
                 "mode": "live",
@@ -3183,6 +3341,16 @@ class LiveTransport:
                 "outputLatencySamples": latency_samples,
                 "device_type": self._device_type,
                 "device_fallback": bool(self._device_type and self._device_type != self._device_types()[0]),
+                "timing_ms": {
+                    "sync_wait_ms": sync_wait_ms,
+                    "lock_wait_ms": lock_wait_ms,
+                    "ensure_ms": ensure_ms,
+                    "acquire_ms": acquire_ms,
+                    "acquire_retried": acquire_retried,
+                    "transport_ms": transport_ms,
+                    "total_ms": total_ms,
+                    "ensure_detail": ensure_detail,
+                },
             }
             self.bus.publish(project.name, "playback_start", {
                 "duration": duration, "start": float(start),
@@ -3196,6 +3364,7 @@ class LiveTransport:
         第一次 Play 的冷启动（起进程 + 开独占设备 + 装载 N 个 SF2 + 推图，实测 1–7s）
         挪到「打开工程」之后；用户点宿主时只剩 acquire_device（~0.1s）。
         """
+        total_started = time.perf_counter()
         with self._session_lock:
             client_now = self._client
             current_name = self._project_name
@@ -3206,6 +3375,9 @@ class LiveTransport:
             if client_now is not None and current_name == project.name:
                 self._ensure_latest_live_sync(project)
                 return {"ok": True, "warmed": True, "reason": "already"}
+            param_started = time.perf_counter()
+            self._prewarm_vst3_param_cache(project)
+            param_ms = round((time.perf_counter() - param_started) * 1000, 1)
             self._ensure_latest_live_sync(project)
             with self._lifecycle_lock:
                 with self._session_lock:
@@ -3213,7 +3385,6 @@ class LiveTransport:
                     current_name = self._project_name
                 if client_now is not None and current_name == project.name:
                     return {"ok": True, "warmed": True, "reason": "already"}
-                t0 = time.perf_counter()
                 client = self._ensure_client(project)
                 # 预热只留 sidecar 进程与活图在内存，立刻释放独占设备，避免打开/刷新工程后锁死 GP-50 抢占浏览器试听
                 if self._release_timer is not None:
@@ -3226,7 +3397,12 @@ class LiveTransport:
                     play_gen = self._play_gen
                 if still_current:
                     self._schedule_idle_shutdown(client, play_gen)
-                print(f"[live] prewarm {project.name}: {(time.perf_counter() - t0) * 1000:.0f}ms", flush=True)
+                total_ms = round((time.perf_counter() - total_started) * 1000, 1)
+                print(
+                    f"[live] prewarm {project.name}: param={param_ms:.1f}ms "
+                    f"total={total_ms:.1f}ms",
+                    flush=True,
+                )
                 return {"ok": True, "warmed": True}
         except Exception as exc:  # noqa: BLE001 —— 预热失败不影响正常播放路径
             self._last_error = f"{type(exc).__name__}: {exc}"
@@ -3362,6 +3538,9 @@ class LiveTransport:
             current_name = self._project_name
             if project_name and current_name not in ("", project_name):
                 return {"ok": False, "reason": "other_project"}
+            self._invalidate_seq += 1
+            invalidate_seq = self._invalidate_seq
+            target_client = self._client
         if project_name:
             worker = self._worker_for(project_name, create=False)
             if worker is not None:
@@ -3380,7 +3559,14 @@ class LiveTransport:
             with self._lifecycle_lock:
                 with self._session_lock:
                     active_name = self._project_name
+                    current_client = self._client
+                    client_seq = self._client_invalidate_seq
                 if project_name and active_name not in ("", project_name):
+                    return
+                if current_client is None:
+                    return
+                # Do not kill a sidecar whose manifest was read after this invalidate().
+                if current_client is not target_client and client_seq >= invalidate_seq:
                     return
                 self._shutdown_client()
 
@@ -4142,7 +4328,7 @@ class LiveTransport:
                     client.transport("seek", position=max(0, playhead))
                     client.transport("play")
                 if project is not None:
-                    project.attach_live(client)
+                    self._attach_project_live(project, client, selected, seed_baseline=True)
             except Exception as exc:  # noqa: BLE001
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 return {"ok": False, "reason": "restart_failed", "error": self._last_error}

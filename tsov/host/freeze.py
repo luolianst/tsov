@@ -22,7 +22,7 @@ from .effect import effect_tail_seconds
 from .mix import render_track_source
 from .session import HostSession
 
-FREEZE_VERSION = 1
+FREEZE_VERSION = 2
 
 
 class FreezeError(RuntimeError):
@@ -34,11 +34,16 @@ def track_content_end(track: Track) -> float:
 
 
 def freeze_fingerprint(track: Track, score: Score, samplerate: int) -> str:
-    """冻结内容指纹：track_key（音源/参数/效果/音符/渲染代码）+ tempo/拍号。"""
+    """冻结内容指纹（ADR-0031）：与源码字节 CODE_FP / 内存编辑器代际解耦。"""
     payload = {
         "v": FREEZE_VERSION,
         "sr": int(samplerate),
-        "track": track_key(track, int(samplerate)),
+        "track": track_key(
+            track,
+            int(samplerate),
+            include_code_fp=False,
+            include_plugin_epoch=False,
+        ),
         "tempo": round(float(score.tempo), 6),
         "time_signature": str(score.time_signature),
     }
@@ -111,7 +116,12 @@ def render_freeze_asset(
             audio = audio[:n_frames]
 
     store = store or StemStore(project.root)
-    asset_id = track_key(track, int(samplerate))
+    asset_id = track_key(
+        track,
+        int(samplerate),
+        include_code_fp=False,
+        include_plugin_epoch=False,
+    )
     store.save(asset_id, audio, int(samplerate))
     fingerprint = freeze_fingerprint(track, score, int(samplerate))
     return {

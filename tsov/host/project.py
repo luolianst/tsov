@@ -107,14 +107,24 @@ class Project:
             project._disk_mtime = 0
         return project
 
-    def attach_live(self, client, *, sync_callback=None) -> "Project":
+    def attach_live(
+        self,
+        client,
+        *,
+        sync_callback=None,
+        selected_tracks=None,
+    ) -> "Project":
         """绑定 sidecar IPC 客户端；之后每次 apply_batch/apply_score/undo/redo 同步活图。"""
         self._live_client = client
         self._live_sync_callback = sync_callback
         # LiveTransport loads the initial graph before attaching; seed the bridge
         # baseline so subsequent edits go through E1 patch instead of a full snapshot.
         from .live import LiveBridge
-        self._live_bridge = LiveBridge(client, self.score if int(getattr(client, "revision", 0)) > 0 else None)
+        self._live_bridge = LiveBridge(
+            client,
+            self.score if int(getattr(client, "revision", 0)) > 0 else None,
+            selected_tracks=selected_tracks,
+        )
         return self
 
     def _sync_live(self) -> dict | None:

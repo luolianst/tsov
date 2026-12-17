@@ -121,6 +121,63 @@ For the deeper story — why a command layer, why AGPL, how the agent loop works
 
 ## Status: v0.1 (prototype)
 
+Music evaluation (2026-12-14) — Three arrangements rendered and reviewed. The second variation of the shared theme was left unfinished.
+
+Song production (2026-12-14) — Aligned seven accompaniment tracks with the first chorus of 《破晓共鸣》 and checked the Japanese vocal draft against all 81 original chorus notes.
+Mapped the Japanese vocal draft to 177 melody positions, verified 175 sung notes in SynthV and auditioned the dry vocal export.
+
+2026-12-15 — Imported the hand-tuned vocal for 《破晓共鸣》 at 0 s, muted the MIDI guide and verified the chorus mix with live-host drums.
+Auditioned a second eight-bar intro with a bass pickup, open strumming on both guitars, high piano arpeggios and a full-bar drum fill.
+The third draft sustains the bass pickup and changes the guitar strumming every two bars in response to drum fills.
+Tested a two-beat triplet ending in bar 12 and compared sustained and sliding bass pickups.
+Added a sliding bass pickup and paired both guitars with kick and crash accents on the closing triplet.
+Archived the v5 intro session and prepared the arrangement handoff for AGY.
+Completed the bars 13–28 verse/pre-chorus arrangement for 《破晓共鸣》—including bars 24–27 syncopated push variations and a smoothed bar 12→13 vocal transition—converted T6 guitar strums to direct re-triggered chord rolls (plus T10 overlap cleanup and live drum verification), and bounced the finalized half-song v1 master (`65.273s`, 24-bit, `Dawn-v1-full.wav`).
+Completed the full-song v2 arrangement of 《破晓共鸣》 across bars 1–119 (168 BPM, 11 tracks) — refining the intro drum ramp (bars 1–4), `#C minor` Ride-driven interlude (bars 45–53), half-time-to-push verse 2 / pre-chorus 2 with 1/16 syncopation alignment enforced in `AGENTS.md` (bars 54–72), smooth bar 72→73 `E major` modulation + repeated chorus 2 tag (bars 73–89), staggered Bridge entries for clean guitar/drums/bass/distorted guitars (bars 90–103), and direct chorus 3 finale ending (bars 104–119) — and bounced both 24-bit/44.1kHz full masters (`173.000s`, `Dawn-v2-full-guide.wav` & `Dawn-v2-full.wav`).
+
+2026-12-15 — 《破晓共鸣》已整理歌曲级共创记录与日语全曲试唱稿，逐音对照覆盖 501 个旋律音位。后半人声尚未合成。
+
+2026-12-16 — 《破晓共鸣》原工程采用 Teto V3 全曲人声，保留旧版归档，第三副歌改由清音吉他主导。见 ADR-0045。
+
+2026-12-16 — 《破晓共鸣》V10 完成前奏三击、预副歌一上行与副歌二渐隐的分段对听。见 ADR-0046。
+
+2026-12-16 — 《破晓共鸣》V11 在手绘 G2 上试用 G 大三和弦，延长乐队渐隐至桥段。见 ADR-0047。
+
+2026-12-16 — 《破晓共鸣》进入混音阶段，实时宿主导出 Mix 01。见 ADR-0048。
+
+2026-12-16 — 《破晓共鸣》Mix 02 完成分轨均衡、轻压缩与 PianoPhysics 分段补偿，导出全曲及等响度选段。见 ADR-0049。
+
+2026-12-16 — 《破晓共鸣》Mix 02B 在原工程单独提高三段副歌钢琴，见 ADR-0049 补记。
+
+2026-12-16 — 《破晓共鸣》Mix 02C 已从实时宿主导出全曲，前两段副歌钢琴较 02B 各回落 1 dB。
+
+2026-12-16 — 《破晓共鸣》Mix 03 已导出全曲与三段对照，间奏钢琴呼应前奏，新增共享短混响并调整鼓组与人声。
+
+2026-12-16 — 《破晓共鸣》Mix 03 暂定为发布候选 RC1，已归档工程与核听版 WAV。
+
+2026-12-16 — 秀场脸配乐《造物狂欢曲》（暂名）已建工程，进入主旋律创作。
+
+2026-12-16 — 《造物狂欢曲》20:54 即兴已续扒到第 100 小节，作为候选素材。
+
+2026-12-16 — 《造物狂欢曲》已整理第 77–93 小节琶音，保留原节奏。
+
+2026-12-16 — 《造物狂欢曲》第 3–18 小节完成首版真人哼唱、钢琴和独奏小提琴编配，前两小节预留高潮闪回。
+
+2026-12-16 — 《造物狂欢曲》开篇更新为低音提琴托底、小提琴渐入接唱，编曲钢琴暂用 Kontakt。
+
+2026-12-16 — 《造物狂欢曲》第 19–26 小节加入主题 B、碎拍鼓组和 Vital 贝斯。
+
+2026-12-17 — 《造物狂欢曲》第 19–26 小节改为主题 A 二倍速器乐答句，已核听。
+
+2026-12-17 — 《造物狂欢曲》答句增补三组弦乐、二分重拍和结尾上滑贝斯。
+
+Unit tests are grouped by feature. Run a single group with `python -m pytest tests/unit/host` or run the full suite with `python -m pytest`. See [ADR-0032](docs/decisions/0032-仓库归档与测试分域.md).
+
+The workbench loads native ES modules from `tsov/web/static/js/main.js`. Editor tools, agent panels and shared interactions live under `editor/`, `agent/` and `ui/` respectively.
+
+- **Repository cleanup (2026-12-13).** New verification and development artifacts go under ignored `work/` subdirectories; existing project paths and formal pipeline outputs remain stable. Eight local verification packages were moved to `work/verify/`, while tracked P86 evidence stays at its historical paths.
+- **Archive review (2026-12-14).** Two more report folders moved to `work/verify/`. Ten empty test and temporary directories were set aside under `work/tmp/`. Project and runtime paths stayed in place.
+
 tsov is young, and honest about it. The full pipeline already runs end to end (hum → transcribed MIDI → agent arrangement → mix → mastered export — see the demo), but:
 
 - **UI language: Chinese / English (switchable).** Pick 中文 or English under ⚙ Settings → 语言 / Language (or open the app with `?lang=en`). The [glossary](docs/glossary.md) maps every UI term to English (and to its DAW equivalent).
@@ -149,3 +206,21 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Issues and small PRs are welcome; for bi
 <sub>Built on the shoulders of: [FluidSynth](https://www.fluidsynth.org/) · [pedalboard](https://github.com/spotify/pedalboard) · [librosa](https://librosa.org/) · [pretty_midi](https://github.com/craffel/pretty-midi) · [FastAPI](https://fastapi.tiangolo.com/) · [MCP](https://modelcontextprotocol.io) · [RMVPE](https://github.com/Dream-High/RMVPE) · [GAME](https://github.com/openvpi/GAME) · [demucs](https://github.com/facebookresearch/demucs) · [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) · [ADTOF](https://github.com/xavriley/ADTOF-pytorch) · [YourMT3](https://github.com/mimbres/YourMT3) — and an agent that never sleeps.</sub>
 
 > **2026-10-21 收档**：夜航（Night Passage）停写，词曲与工程证据归档到桌面 `tsov-全时期留档-2026-09-20/05-夜航收档-2026-10-21/`（仓库内不留归档点），说明见 `docs/tasks/收档-2026-10-21-夜航.md`。tsov 工具链保留（本日闭合实时宿主 P86b–P86k 七个根因）。工程列表已清理：18GB→3.9GB，只留 5 个对照工程（output 内缓存/日志/测试录音一并清）。
+
+2026-12-16 — 《破晓共鸣》全曲人声 V3 编配试听副本已导出，原工程保留。
+
+2026-12-16 — 《破晓共鸣》原工程采用 V3 末副歌，更新开头和两处主歌鼓点，已导出 V4 试听。
+
+2026-12-16 — 《破晓共鸣》V5 开场及第二副歌尾句已同步原工程。
+
+2026-12-16 — 《破晓共鸣》完成前两段副歌钢琴回调，见 ADR-0049。
+
+2026-12-17 — 《造物狂欢曲》答句改为 1.5 倍速度，中低弦与摇滚鼓版已核听。
+
+2026-12-17 — 《造物狂欢曲》三声桶鼓接独奏版已核听。
+
+2026-12-17 — 《造物狂欢曲》已接即兴 23–28，核听桶鼓引拍与失真吉他入口。
+
+2026-12-17 — 《造物狂欢曲》延长贝斯上滑与第 31 小节对位版已核听。
+
+2026-12-17 — 《造物狂欢曲》第 31 小节双哼唱替换版已核听。

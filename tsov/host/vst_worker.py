@@ -469,7 +469,12 @@ class VstWorker:
         check_request_abort(cancel_event, deadline, f"{cmd} 启动 worker")
         if not self._alive():          # 崩溃/未启动 → 自动重启
             self.start()
-        check_request_abort(cancel_event, deadline, f"{cmd} 等待 worker 就绪")
+            try:
+                check_request_abort(cancel_event, deadline, f"{cmd} 等待 worker 就绪")
+            except (VstWorkerCancelled, VstWorkerTimeout):
+                # 冷启动已创建进程，但请求尚未登记到 _pending。
+                self._kill()
+                raise
         rid = self._next_id
         self._next_id += 1
         q: queue.Queue = queue.Queue()

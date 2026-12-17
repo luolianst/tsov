@@ -9,6 +9,7 @@ structure changes, and incremental ``patch`` ops for subsequent edits.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from ..core.score import Bus, Score
@@ -34,7 +35,12 @@ def _automation_points(
     }
 
 
-def score_to_graph(score: Score, *, sample_rate: float = 44100.0) -> dict[str, Any]:
+def score_to_graph(
+    score: Score,
+    *,
+    sample_rate: float = 44100.0,
+    selected_tracks: Sequence[int] | None = None,
+) -> dict[str, Any]:
     """Convert a Score into the sidecar's realtime mix graph."""
 
     folders_def = getattr(score, "folders", None) or {}
@@ -117,6 +123,13 @@ def score_to_graph(score: Score, *, sample_rate: float = 44100.0) -> dict[str, A
             }
         )
 
+    if selected_tracks is not None:
+        tracks = [
+            tracks[int(index)]
+            for index in selected_tracks
+            if 0 <= int(index) < len(tracks)
+        ]
+
     buses = []
     for bus in getattr(score, "buses", None) or []:
         buses.append(
@@ -143,6 +156,9 @@ def score_to_graph(score: Score, *, sample_rate: float = 44100.0) -> dict[str, A
     }
 
 
+_UNSET = object()
+
+
 class LiveBridge:
     """Incremental score -> sidecar graph bridge (S2.2/S2.5).
 
@@ -152,16 +168,57 @@ class LiveBridge:
     LiveTransport's manifest RPC hot path.
     """
 
-    def __init__(self, client: Any, score: Score | None = None) -> None:
+    def __init__(
+        self,
+        client: Any,
+        score: Score | None = None,
+        *,
+        selected_tracks: Sequence[int] | None = None,
+    ) -> None:
         self.client = client
+        self._selected_tracks: tuple[int, ...] | None = (
+            tuple(int(index) for index in selected_tracks)
+            if selected_tracks is not None
+            else None
+        )
         self._last: dict[str, Any] | None = None
         if score is not None and int(getattr(client, "revision", 0)) > 0:
             # The caller has already loaded this score (LiveTransport does this
             # before attach_live); use it as the diff baseline.
-            self._last = score_to_graph(
-                score,
-                sample_rate=float((getattr(client, "info", {}) or {}).get("sampleRate", 44100.0)),
+            self.seed_baseline(score, selected_tracks=self._selected_tracks)
+
+    def seed_baseline(
+        self,
+        score: Score,
+        *,
+        selected_tracks: Sequence[int] | None = _UNSET,
+    ) -> None:
+        if selected_tracks is not _UNSET:
+            self._selected_tracks = (
+                tuple(int(index) for index in selected_tracks)
+                if selected_tracks is not None
+                else None
             )
+        self._last = score_to_graph(
+            score,
+            sample_rate=float((getattr(self.client, "info", {}) or {}).get("sampleRate", 44100.0)),
+            selected_tracks=self._selected_tracks,
+        )
+
+    def set_selected_tracks(
+        self,
+        selected_tracks: Sequence[int] | None,
+        *,
+        reset_baseline: bool = False,
+    ) -> None:
+        normalized = (
+            tuple(int(index) for index in selected_tracks)
+            if selected_tracks is not None
+            else None
+        )
+        if reset_baseline or normalized != self._selected_tracks:
+            self._last = None
+        self._selected_tracks = normalized
 
     @property
     def revision(self) -> int:
@@ -244,9 +301,23 @@ class LiveBridge:
             })
         return ops
 
-    def sync(self, score: Score) -> dict[str, Any]:
+    def sync(
+        self,
+        score: Score,
+        *,
+        selected_tracks: Sequence[int] | None = _UNSET,
+        force_full: bool = False,
+    ) -> dict[str, Any]:
+        if selected_tracks is not _UNSET:
+            self.set_selected_tracks(selected_tracks, reset_baseline=force_full)
+        elif force_full:
+            self._last = None
         sample_rate = float((getattr(self.client, "info", {}) or {}).get("sampleRate", 44100.0))
-        current = score_to_graph(score, sample_rate=sample_rate)
+        current = score_to_graph(
+            score,
+            sample_rate=sample_rate,
+            selected_tracks=self._selected_tracks,
+        )
 
         if self._last is None:
             result = self.client.load_graph(current, revision=self.revision)

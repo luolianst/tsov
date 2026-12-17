@@ -623,10 +623,14 @@ function renderTracks(el) {
     top.appendChild(s);
     top.appendChild(eye);
     if (tr.freeze) {
+      const fStatus = (store.freezeStatuses && store.freezeStatuses[String(ti)]) || 'frozen';
+      const isStale = fStatus !== 'frozen';
       const fr = document.createElement('span');
-      fr.className = 'track-freeze';
-      fr.textContent = '❄';
-      fr.title = t('已冻结：源侧锁定，混音仍可调（右键解冻/重冻）');
+      fr.className = 'track-freeze' + (isStale ? ' is-stale' : '');
+      fr.textContent = isStale ? '❄!' : '❄';
+      fr.title = isStale
+        ? t('冻结资产已过期/缺失：请右键重新冻结或解冻')
+        : t('已冻结：源侧锁定，混音仍可调（右键解冻/重冻）');
       top.appendChild(fr);
     }
 

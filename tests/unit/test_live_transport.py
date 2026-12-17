@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -1182,3 +1183,371 @@ def test_stream_playhead_publishes_stereo_master_peaks(monkeypatch):
     for key, expected_val in expected_core.items():
         assert ev_data[key] == expected_val
     assert ev_data["block_size"] == transport._block_size
+
+
+def test_play_returns_timing_with_monkeypatched_ensure_client(monkeypatch):
+    class _AliveThread:
+        def is_alive(self):
+            return True
+
+    class _Client:
+        info = {"sampleRate": 48000.0, "outputLatencySamples": 128}
+
+        def transport(self, action, **params):
+            return {"ok": True}
+
+        def set_metronome(self, enabled, tempo=None, time_signature=None):
+            return {"ok": True}
+
+    project = _Project(
+        Score(
+            tracks=[
+                Track(
+                    name="piano",
+                    instrument=Instrument(program="piano"),
+                    notes=[_note()],
+                )
+            ]
+        ),
+        Path("."),
+    )
+    client = _Client()
+    transport = LiveTransport(EventBus())
+    transport._thread = _AliveThread()
+    monkeypatch.setattr(transport, "_ensure_client", lambda _p: client)
+    monkeypatch.setattr(transport, "_acquire_device", lambda _client: None)
+
+    result = transport.play(project)
+
+    timing = result["timing_ms"]
+    for key in (
+        "sync_wait_ms",
+        "lock_wait_ms",
+        "ensure_ms",
+        "acquire_ms",
+        "transport_ms",
+        "total_ms",
+    ):
+        assert isinstance(timing[key], (int, float))
+        assert timing[key] >= 0
+    assert timing["acquire_retried"] is False
+    assert timing["ensure_detail"] == {}
+
+
+def test_play_marks_acquire_retry_after_device_rebuild(monkeypatch):
+    class _AliveThread:
+        def is_alive(self):
+            return True
+
+    class _Client:
+        info = {"sampleRate": 44100.0, "outputLatencySamples": 0}
+
+        def transport(self, action, **params):
+            return {"ok": True}
+
+        def set_metronome(self, enabled, tempo=None, time_signature=None):
+            return {"ok": True}
+
+    project = _Project(
+        Score(
+            tracks=[
+                Track(
+                    name="piano",
+                    instrument=Instrument(program="piano"),
+                    notes=[_note()],
+                )
+            ]
+        ),
+        Path("."),
+    )
+    client = _Client()
+    transport = LiveTransport(EventBus())
+    transport._thread = _AliveThread()
+    ensure_calls = []
+    acquire_calls = []
+    shutdown_calls = []
+
+    def _ensure(_project):
+        ensure_calls.append(True)
+        return client
+
+    def _acquire(_client):
+        acquire_calls.append(True)
+        if len(acquire_calls) == 1:
+            raise RuntimeError("device busy")
+
+    monkeypatch.setattr(transport, "_ensure_client", _ensure)
+    monkeypatch.setattr(transport, "_acquire_device", _acquire)
+    monkeypatch.setattr(
+        transport,
+        "_shutdown_client",
+        lambda **_kwargs: shutdown_calls.append(True),
+    )
+
+    result = transport.play(project)
+
+    assert result["timing_ms"]["acquire_retried"] is True
+    assert len(ensure_calls) == 2
+    assert len(acquire_calls) == 2
+    assert shutdown_calls == [True]
+
+
+def test_prewarm_parses_vst3_params_without_holding_lifecycle_lock(monkeypatch):
+    class _Client:
+        info = {"sampleRate": 44100.0}
+
+        def transport(self, action, **params):
+            return {"ok": True}
+
+    project = _Project(
+        Score(
+            tracks=[
+                Track(
+                    name="piano",
+                    instrument=Instrument(program="piano"),
+                    notes=[_note()],
+                )
+            ]
+        ),
+        Path("."),
+    )
+    client = _Client()
+    transport = LiveTransport(EventBus())
+    probe = {}
+
+    def _prewarm_params(_project):
+        def _probe_lock():
+            acquired = transport._lifecycle_lock.acquire(blocking=False)
+            probe["acquired"] = acquired
+            if acquired:
+                transport._lifecycle_lock.release()
+
+        thread = threading.Thread(target=_probe_lock)
+        thread.start()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+
+    def _ensure(_project):
+        transport._client = client
+        transport._project = project
+        transport._project_name = project.name
+        return client
+
+    monkeypatch.setattr(transport, "_prewarm_vst3_param_cache", _prewarm_params)
+    monkeypatch.setattr(transport, "_ensure_client", _ensure)
+    monkeypatch.setattr(transport, "_schedule_idle_shutdown", lambda *_args: None)
+
+    result = transport.prewarm(project)
+
+    assert result["ok"] is True
+    assert probe == {"acquired": True}
+
+
+def test_mute_syncs_after_cold_start_with_empty_track_and_hot_add_track(
+    tmp_path, monkeypatch
+):
+    """Regression: cold start with an empty track must still attach LiveBridge
+    and keep melody mute/notes synced across hot add/move/remove track edits."""
+
+    from tsov.host.command import EditBatch
+    from tsov.host.project import Project
+
+    class _SidecarClient:
+        def __init__(self, track_count: int) -> None:
+            self.info = {"sampleRate": 44100.0}
+            self.revision = 0
+            self.graph_rev = 0
+            self.tracks: list[dict] = [
+                {"mute": False, "notes": []} for _ in range(track_count)
+            ]
+            self.graph_patch_ops: list[list[dict]] = []
+            self.patches: list[list[dict]] = []
+            self.loads: list[dict] = []
+
+        def load_graph(self, graph: dict, revision: int = 0) -> dict:
+            incoming = list(graph.get("tracks") or [])
+            if len(incoming) > len(self.tracks):
+                raise RuntimeError(
+                    "graph has more tracks than the sidecar manifest (restart required)"
+                )
+            for idx, item in enumerate(incoming):
+                self.tracks[idx] = {
+                    "name": item.get("name"),
+                    "mute": bool(item.get("mute", False)),
+                    "notes": list(item.get("notes") or []),
+                }
+            self.loads.append(graph)
+            self.revision = int(revision) + 1
+            return {"ok": True, "revision": self.revision}
+
+        def patch(self, ops: list[dict], revision: int = 0) -> dict:
+            for op in ops:
+                kind = op.get("op")
+                idx = int(op.get("track", -1))
+                assert 0 <= idx < len(self.tracks)
+                if kind == "set_track_mix":
+                    self.tracks[idx]["mute"] = bool(op.get("mute", False))
+                elif kind == "set_notes":
+                    self.tracks[idx]["notes"] = list(op.get("notes") or [])
+            self.patches.append(list(ops))
+            self.revision = int(revision) + 1
+            return {"ok": True, "revision": self.revision}
+
+        def graph_patch(self, ops: list[dict], **_kwargs) -> dict:
+            self.graph_patch_ops.append(list(ops))
+            for op in ops:
+                kind = op.get("op")
+                if kind == "add_track":
+                    at = int(op.get("at", len(self.tracks)))
+                    self.tracks.insert(at, {"name": None, "mute": False, "notes": []})
+                elif kind == "remove_track":
+                    idx = int(op["expected_index"])
+                    self.tracks.pop(idx)
+                elif kind == "move_tracks":
+                    order = [int(i) for i in op["order"]]
+                    self.tracks = [self.tracks[i] for i in order]
+            self.graph_rev += 1
+            return {"ok": True, "graph_rev": self.graph_rev}
+
+        def set_metronome(self, _enabled: bool, **_kwargs) -> dict:
+            return {"ok": True}
+
+        def transport(self, _action: str, **_kwargs) -> dict:
+            return {"ok": True}
+
+        def stop(self) -> None:
+            return None
+
+    score = Score(
+        title="carnival",
+        tempo=170.0,
+        tracks=[
+            Track(name="melody", instrument=Instrument(program="piano"), notes=[_note(64)]),
+            Track(name="轨道 2", instrument=Instrument(program="piano"), notes=[]),
+        ],
+    )
+    proj = Project.create("carnival", score, parent=tmp_path)
+    transport = LiveTransport(EventBus())
+    created: list[_SidecarClient] = []
+
+    def _fake_start_sidecar(project, *, tracks, buses, master_effects, selected):
+        from tsov.host.live import score_to_graph
+
+        client = _SidecarClient(len(tracks))
+        graph = score_to_graph(project.score, sample_rate=44100.0, selected_tracks=selected)
+        client.load_graph(graph, revision=0)
+        manifest = tmp_path / "live-manifest.json"
+        manifest.write_text("[]", encoding="utf-8")
+        created.append(client)
+        return client, manifest, "Windows Audio"
+
+    monkeypatch.setattr(transport, "_start_sidecar", _fake_start_sidecar)
+    monkeypatch.setattr(transport, "_validate_live_sources", lambda _project: None)
+    monkeypatch.setattr(transport, "_prune_assets", lambda _project, _tracks: 0)
+
+    # 1. Cold start while 轨道 2 is empty (selected=[0], len(tracks)=2)
+    client = transport._ensure_client(proj)
+    assert len(created) == 1
+    assert proj._live_client is client
+    assert proj._live_bridge is not None
+    assert proj._live_sync_callback == transport.sync_live_state
+    assert len(client.tracks) == 1
+    assert client.tracks[0]["mute"] is False
+
+    # 2. Mute melody while 轨道 2 is still empty -> incremental patch hits engine track 0
+    res = proj.apply_batch(
+        EditBatch("静音").add("set_track_mix", track=0, value={"mute": True})
+    )
+    assert res["applied"] == 1
+    assert client.tracks[0]["mute"] is True
+
+    # 3. Add a note to empty 轨道 2 -> graph_patch adds engine track 1, load_graph syncs both
+    res = proj.apply_batch(
+        EditBatch("加音符").add(
+            "set_notes",
+            track=1,
+            value=[{"start": 0.0, "end": 0.5, "pitch_midi": 60, "velocity": 0.8}],
+        )
+    )
+    assert res["applied"] == 1
+    transport._ensure_latest_live_sync(proj)
+    assert len(client.tracks) == 2
+    assert client.tracks[0]["name"] == "melody"
+    assert client.tracks[0]["mute"] is True
+    assert client.tracks[1]["name"] == "轨道 2"
+    assert client.tracks[1]["mute"] is False
+    assert len(client.tracks[1]["notes"]) == 1
+
+    # 4. Reorder track 0 -> 1 (轨道 2 becomes track 0, melody becomes track 1)
+    res = proj.apply_batch(EditBatch("排序").add("move_track", track=0, value={"to": 1}))
+    assert res["applied"] == 1
+    transport._ensure_latest_live_sync(proj)
+    assert [t["name"] for t in client.tracks] == ["轨道 2", "melody"]
+    assert [t["mute"] for t in client.tracks] == [False, True]
+
+    # 5. Remove note from 轨道 2 (becomes empty again, selected=[1]) -> no track-count error
+    res = proj.apply_batch(EditBatch("删音符").add("set_notes", track=0, value=[]))
+    assert res["applied"] == 1
+    transport._ensure_latest_live_sync(proj)
+    assert len(client.tracks) == 1
+    assert client.tracks[0]["name"] == "melody"
+    assert client.tracks[0]["mute"] is True
+
+    # 6. Unmute melody (score track 1 -> engine track 0)
+    res = proj.apply_batch(
+        EditBatch("取消静音").add("set_track_mix", track=1, value={"mute": False})
+    )
+    assert res["applied"] == 1
+    assert client.tracks[0]["mute"] is False
+    transport._shutdown_client(send_stop=False)
+
+
+def test_restart_for_block_size_preserves_sync_callback_and_selected_map(tmp_path):
+    from tsov.host.project import Project
+
+    class _Client:
+        def __init__(self) -> None:
+            self.info = {"sampleRate": 44100.0}
+            self.revision = 0
+            self.block_size = 256
+            self.loads: list[dict] = []
+
+        def state(self) -> dict:
+            return {"playhead": 0}
+
+        def restart(self) -> None:
+            self.revision = 0
+
+        def load_graph(self, graph: dict, revision: int = 0) -> dict:
+            self.loads.append(graph)
+            self.revision = int(revision) + 1
+            return {"ok": True, "revision": self.revision}
+
+        def transport(self, _action: str, **_kwargs) -> dict:
+            return {"ok": True}
+
+        def set_metronome(self, _enabled: bool, **_kwargs) -> dict:
+            return {"ok": True}
+
+    score = Score(
+        title="blk",
+        tracks=[
+            Track(name="empty", instrument=Instrument(program="piano"), notes=[]),
+            Track(name="melody", instrument=Instrument(program="piano"), notes=[_note(64)]),
+        ],
+    )
+    proj = Project.create("blk", score, parent=tmp_path)
+    client = _Client()
+    transport = LiveTransport(EventBus())
+    transport._client = client
+    transport._project = proj
+    transport._project_name = proj.name
+    transport._selected = [1]
+    transport._stop.set()
+
+    transport._restart_for_block_size(proj, client)
+
+    assert proj._live_sync_callback == transport.sync_live_state
+    assert proj._live_bridge is not None
+    assert proj._live_bridge._selected_tracks == (1,)
+    assert [t["name"] for t in client.loads[-1]["tracks"]] == ["melody"]

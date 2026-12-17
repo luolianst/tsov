@@ -438,7 +438,8 @@ class HostClient:
     def shutdown(self) -> None:
         if self.sock is not None:
             try:
-                self.request("shutdown", {"graceful": True})
+                # Teardown should release device & reply fast; never stall 30s on plugin DLLs.
+                self.request("shutdown", {"graceful": True}, timeout=3.0)
             except (HostError, OSError):
                 pass
         self._close_socket()
@@ -447,10 +448,10 @@ class HostClient:
         self.shutdown()
         if self.proc is not None:
             try:
-                self.proc.wait(timeout=5)
+                self.proc.wait(timeout=2.0)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
-                self.proc.wait(timeout=5)
+                self.proc.wait(timeout=2.0)
             self.proc = None
 
     def restart(self) -> dict[str, Any]:

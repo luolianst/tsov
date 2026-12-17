@@ -508,3 +508,64 @@ def test_ensure_latest_live_sync_does_not_hang_on_idle_stale_worker(monkeypatch)
         assert synced_revs[-1] == 5
     finally:
         transport.close()
+
+
+def test_invalidate_does_not_kill_sidecar_started_after_invalidate():
+    """Delayed tsov-live-invalidate must not kill a sidecar built after invalidate()."""
+
+    class _Client:
+        info = {"sampleRate": 44100.0}
+        revision = 1
+
+        def __init__(self) -> None:
+            self.stopped = threading.Event()
+
+        def transport(self, _action, **_kwargs):
+            return {"ok": True}
+
+        def stop(self):
+            self.stopped.set()
+
+    transport = LiveTransport(EventBus())
+    project = _memory_project()
+    new_client = _Client()
+    gate = threading.Event()
+
+    def _holder():
+        with transport._lifecycle_lock:
+            gate.wait(timeout=2.0)
+
+    holder_thread = threading.Thread(target=_holder, daemon=True)
+    holder_thread.start()
+    time.sleep(0.05)
+
+    try:
+        # Call invalidate() while _lifecycle_lock is busy, before new_client commits.
+        result = transport.invalidate("p")
+        assert result == {"ok": True}
+        with transport._session_lock:
+            seq_after_invalidate = transport._invalidate_seq
+
+        gate.set()
+        holder_thread.join(timeout=2.0)
+
+        # Simulate a new sidecar committed using a manifest built after invalidate().
+        with transport._lifecycle_lock:
+            transport._commit_client(
+                project,
+                new_client,
+                Path("tmp/fake-manifest.json"),
+                "Exclusive",
+                [],
+                [],
+                [],
+                [],
+                invalidate_seq=seq_after_invalidate,
+            )
+
+        time.sleep(0.1)
+        assert transport._client is new_client
+        assert not new_client.stopped.is_set()
+    finally:
+        gate.set()
+        transport.close()

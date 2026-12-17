@@ -696,6 +696,14 @@ function renderSrc() {
   sel.onchange = () => post(t('音源 ') + (sel.value || t('默认')), [{ op: 'set_instrument', track: cur.index, value: { program: sel.value } }]);
   row1.appendChild(l1);
   row1.appendChild(sel);
+  if (String(inst.program || '').startsWith('vst3:')) {
+    const bEd = document.createElement('button');
+    bEd.id = 'btn-src-open-plugin';
+    bEd.textContent = t('打开插件界面');
+    bEd.title = t('打开该轨的插件界面（实时宿主中修改参数直接生效，无需重渲）');
+    bEd.onclick = () => openPluginEditor(cur.index);
+    row1.appendChild(bEd);
+  }
 
   const row2 = document.createElement('div');
   row2.className = 'src-row';

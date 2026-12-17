@@ -5580,9 +5580,11 @@ int runIpcServer(const juce::String& manifestPath,
                             editorManager.closeAll();
                             engine.stop();
                             engine.releaseDevice();
+#if ! defined(_WIN32)
                             engine.close();
                             engine.clearTracks();
                             engine.clearBuses();
+#endif
                             running.store(false);
                             listener.close();
                             juce::MessageManager::getInstance()->stopDispatchLoop();
@@ -5622,9 +5624,13 @@ int runIpcServer(const juce::String& manifestPath,
         serverThread.join();
 
     editorManager.closeAll();
+    engine.stop();
+    engine.releaseDevice();
+#if ! defined(_WIN32)
     engine.close();
     engine.clearTracks();
     engine.clearBuses();
+#endif
 
     std::cout << "ipc_shutdown=ok" << std::endl;
     std::cout.flush();
