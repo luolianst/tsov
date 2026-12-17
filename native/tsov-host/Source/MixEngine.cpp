@@ -2967,20 +2967,31 @@ bool MixEngine::offlineBounce(const OfflineBounceRequest& req,
     auto createWriter = [&](const juce::File& file)
         -> std::unique_ptr<juce::AudioFormatWriter>
     {
+        // P116: JUCE File::createOutputStream() opens existing files without truncating,
+        // corrupting the RIFF header on repeated bounces to the same path. Remove & truncate.
+        if (file.existsAsFile() && ! file.deleteFile())
+        {
+            error = "cannot overwrite existing WAV output: " + file.getFullPathName();
+            return {};
+        }
         auto fileStream = file.createOutputStream();
         if (fileStream == nullptr || fileStream->failedToOpen())
         {
             error = "cannot create WAV output: " + file.getFullPathName();
             return {};
         }
+        fileStream->setPosition(0);
+        fileStream->truncate();
 
         std::unique_ptr<juce::OutputStream> stream = std::move(fileStream);
+        const auto sampleFormat = req.bitDepth == 32
+            ? juce::AudioFormatWriterOptions::SampleFormat::floatingPoint
+            : juce::AudioFormatWriterOptions::SampleFormat::integral;
         const auto options = juce::AudioFormatWriterOptions{}
             .withSampleRate(sampleRateNow)
             .withNumChannels(2)
             .withBitsPerSample(req.bitDepth)
-            .withSampleFormat(
-                juce::AudioFormatWriterOptions::SampleFormat::integral);
+            .withSampleFormat(sampleFormat);
         auto writer = wavFormat.createWriterFor(stream, options);
         if (writer == nullptr)
             error = "WAV writer creation failed: " + file.getFullPathName();
@@ -3728,6 +3739,32 @@ bool MixEngine::runParallelRenderAndOfflineBounceSelfTest(juce::String& error)
         || decoded.getMagnitude(1, 0, decoded.getNumSamples()) < 0.49f)
     {
         error = "offline bounce WAV samples were not mixed correctly";
+        return false;
+    }
+    reader.reset();
+
+    // P116: repeat bounce to the exact same path with different bit depth & duration.
+    OfflineBounceRequest overwriteReq;
+    overwriteReq.outWavPath = request.outWavPath;
+    overwriteReq.durationSec = 0.03;
+    overwriteReq.bitDepth = 24;
+    OfflineBounceResult overwriteRes;
+    if (! engine.offlineBounce(overwriteReq, overwriteRes, bounceError))
+    {
+        error = "offline bounce overwrite failed: " + bounceError;
+        return false;
+    }
+    std::unique_ptr<juce::InputStream> overwriteInput = mixFile.createInputStream();
+    std::unique_ptr<juce::AudioFormatReader> overwriteReader(
+        wavFormat.createReaderFor(overwriteInput.release(), true));
+    const auto expectedOverwriteSamples =
+        (juce::int64) std::llround(overwriteReq.durationSec * sampleRate);
+    if (overwriteReader == nullptr
+        || overwriteReader->numChannels != 2
+        || overwriteReader->bitsPerSample != 24
+        || overwriteReader->lengthInSamples != expectedOverwriteSamples)
+    {
+        error = "offline bounce overwrite WAV header verification failed";
         return false;
     }
 

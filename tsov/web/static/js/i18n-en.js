@@ -1268,5 +1268,7 @@ export const EN = {
   '冻结失败：': 'Freeze failed: ',
   '调节音频缓冲失败：': 'Failed to adjust live buffer: ',
   '已调大音频缓冲到 512 样本。': 'Live buffer increased to 512 samples.',
+  '关闭弹窗/菜单 · 回智能指针 · 清选区 · 退单轨': 'Close modal/menu · Smart tool · Clear selection · Exit single track',
+  '取消音符选区': 'Clear note selection',
   '）': ')',
 };

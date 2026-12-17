@@ -59,8 +59,12 @@ export function init(els) {
       btn.addEventListener('click', () => setTool(id));
     }
   }
+  if (gridSel && store.snapGrid && GRID_MAP[store.snapGrid]) {
+    gridSel.value = store.snapGrid;
+  }
   renderBar();
   bus.on('tool', renderBar);
+  bus.on('view', renderBar);
   bus.on('state', () => { renderBar(); renderChips(); });
 
   snapChk.addEventListener('change', setSnapFromBar);
@@ -103,6 +107,7 @@ export function renderBar() {
     if (btn) btn.classList.toggle('on', store.tool === id);
   }
   if (snapChk) snapChk.checked = !!store.snapFrac;
+  if (gridSel && store.snapGrid && GRID_MAP[store.snapGrid]) gridSel.value = store.snapGrid;
   if (autoChk) autoChk.checked = !!store.autoLane.open;
   if (autoSel) autoSel.value = store.autoLane.param;
 }
@@ -165,8 +170,9 @@ export function cancelTool() {
 
 function setSnapFromBar() {
   const on = !!(snapChk && snapChk.checked);
-  setSnap(on ? gridFrac() : 0);
-  toast(on ? (t('吸附开：网格 ') + gridLabel()) : t('吸附关'));
+  const g = gridLabel();
+  setSnap(on ? gridFrac() : 0, g);
+  toast(on ? (t('吸附开：网格 ') + g) : t('吸附关'));
 }
 
 /* ---- 量化（选区 / 整轨 + Swing）---- */

@@ -46,6 +46,14 @@ function snapT(t, e) {
   if (!(b > 0)) return Math.max(0, t);
   return Math.max(0, Math.round(t / b) * b);
 }
+/* P122：标尺左键定位默认吸附到小节格；Shift=拍级吸附；Alt=临时自由 */
+function snapBarT(t, e) {
+  if (e && e.altKey) return Math.max(0, t);
+  if (e && e.shiftKey) return snapT(t, null);
+  const bar = beatSec() * beatsPerBar();
+  if (!(bar > 0)) return Math.max(0, t);
+  return Math.max(0, Math.round(t / bar) * bar);
+}
 
 /* P83：单轨显式冻结（UI1）——服务层停播/渲染/命令落库，前端只触发与提示。 */
 function canFreezeTrack(tr) {
@@ -1294,9 +1302,10 @@ export function init(rulerCanvas, trackListEl, segmentsInfoEl, metaInfoEl, opts)
   canvas.addEventListener('mousedown', (e) => {
     if (e.offsetX < KEYS_W) return;
     const tp = Math.max(0, tOf(e.offsetX));
-    if (e.button === 0) {                     /* 左键：按下即定位；拖动持续跟手（同一 seekTo 逻辑） */
-      rdrag = { mode: 'seek', t0: tp, last: 0 };
-      seekTo(tp);
+    if (e.button === 0) {                     /* 左键：按下即定位（P122 小节格吸附，Shift=拍，Alt=自由）；拖动持续跟手 */
+      const ts = snapBarT(tp, e);
+      rdrag = { mode: 'seek', t0: ts, last: 0 };
+      seekTo(ts);
       return;
     }
     if (e.button !== 2) return;
@@ -1326,11 +1335,11 @@ export function init(rulerCanvas, trackListEl, segmentsInfoEl, metaInfoEl, opts)
     const r = canvas.getBoundingClientRect();
     if (e.clientY < r.top - 60 || e.clientY > r.bottom + 60) return;
     const traw = Math.max(0, tOf(e.clientX - r.left));
-    if (rdrag.mode === 'seek') {              /* 跟手定位（~60fps 节流） */
+    if (rdrag.mode === 'seek') {              /* 跟手定位（~60fps 节流；P122 小节格吸附，Shift=拍，Alt=自由） */
       const now = performance.now();
       if (now - rdrag.last < 16) return;
       rdrag.last = now;
-      seekTo(traw);
+      seekTo(snapBarT(traw, e));
       return;
     }
     const t = snapT(traw, e);                 /* UI 修正轮3：拍级吸附（Alt = 自由） */
@@ -1349,8 +1358,9 @@ export function init(rulerCanvas, trackListEl, segmentsInfoEl, metaInfoEl, opts)
     if (!rdrag) return;
     const d = rdrag;
     rdrag = null;
-    if (d.mode === 'seek') {                  /* 左键：松手收尾精准定位一次 */
-      seekTo(Math.max(0, tOf(e.clientX - canvas.getBoundingClientRect().left)));
+    if (d.mode === 'seek') {                  /* 左键：松手收尾精准定位一次（P122 同步小节格吸附） */
+      const traw = Math.max(0, tOf(e.clientX - canvas.getBoundingClientRect().left));
+      seekTo(snapBarT(traw, e));
       return;
     }
     if (!d.moved) return;                     /* 右键单击（未拖动）：不动 */

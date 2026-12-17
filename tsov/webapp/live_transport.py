@@ -339,28 +339,38 @@ def _audio_asset_for(project, track, index: int, samplerate: int) -> Path:
         if not abs_path.is_file():
             raise LiveUnsupported(f"音频文件不存在：{track.name} / {rel}")
         resolved.append({**cl, "path": abs_path})
+    sr = int(samplerate)
     digest = hashlib.sha256(
-        json.dumps(clips, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        json.dumps(
+            {"sr": sr, "clips": clips},
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
     ).hexdigest()[:12]
     out_dir = project.root.parent / ".tsov-live"
     out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / f"{project.name}-audio-{index}-{digest}.wav"
+    path = out_dir / f"{project.name}-audio-{index}-{sr}-{digest}.wav"
 
     fresh = path.is_file() and path.stat().st_size > 44
     if fresh:
         try:
             target_mtime = path.stat().st_mtime_ns
-            fresh = all(src["path"].stat().st_mtime_ns <= target_mtime for src in resolved)
-        except OSError:
+            # P119：缓存复用必须同时校验采样率与源文件 mtime，防止 44.1↔48kHz 错用旧率缓存
+            fresh = (
+                int(sf.info(str(path)).samplerate) == sr
+                and all(src["path"].stat().st_mtime_ns <= target_mtime for src in resolved)
+            )
+        except Exception:  # noqa: BLE001 — 损坏或不可读缓存直接重建
             fresh = False
     if fresh:
         return path.resolve()
 
-    source = AudioClipSource(clips=resolved, samplerate=samplerate)
+    source = AudioClipSource(clips=resolved, samplerate=sr)
     duration = float(score_duration(project.score, project.root))
-    n_frames = max(1, int(round((duration + 1.0) * samplerate)))
-    audio = np.asarray(source.render([], samplerate, n_frames), dtype=np.float32)
-    sf.write(str(path), audio, int(samplerate), subtype="FLOAT", format="WAV")
+    n_frames = max(1, int(round((duration + 1.0) * sr)))
+    audio = np.asarray(source.render([], sr, n_frames), dtype=np.float32)
+    sf.write(str(path), audio, sr, subtype="FLOAT", format="WAV")
     return path.resolve()
 
 
@@ -650,21 +660,52 @@ class LiveTransport:
     def _ensure_latest_live_sync(self, project) -> None:
         project_rev = int(getattr(project, "_rev", 0) or 0)
         worker = self._worker_for(project.name, create=False)
+        prior_degraded = False
         if worker is not None:
             try:
                 timeout = float(os.environ.get("TSOV_LIVE_SYNC_TIMEOUT", "30"))
             except ValueError:
                 timeout = 30.0
-            worker.wait_for_pending(project_rev, timeout)
+            try:
+                worker.wait_for_pending(project_rev, timeout)
+            except LiveSyncError as exc:
+                # P128：先前某次后台同步失败落入 degraded 时，不永久锁死 503，
+                # 在点播/导出前做一次受控自愈（先直同步，仍坏且无开窗则重建一次 sidecar）。
+                msg = str(exc)
+                if "timeout" in msg or "cancelled" in msg:
+                    raise
+                prior_degraded = True
         elif project_rev <= 0:
             return
         with self._session_lock:
             synced = int(self._synced_rev)
             client = self._client
             current_name = self._project_name
-        if client is not None and current_name == project.name and synced >= project_rev:
+        if (
+            not prior_degraded
+            and client is not None
+            and current_name == project.name
+            and synced >= project_rev
+        ):
             return
-        self._sync_project_now(project, project_rev)
+        try:
+            self._sync_project_now(project, project_rev)
+        except (LiveSyncError, HostError) as first_exc:
+            with self._session_lock:
+                broken_client = self._client if self._project_name == project.name else None
+            if broken_client is None or self._has_open_editor(broken_client):
+                raise LiveSyncError(str(first_exc)) from first_exc
+            self._shutdown_client(send_stop=False)
+            try:
+                self._sync_project_now(project, project_rev)
+            except (LiveSyncError, HostError) as retry_exc:
+                raise LiveSyncError(str(retry_exc)) from retry_exc
+        self._publish_live_sync(project.name, {
+            "state": "ready",
+            "pending_rev": 0,
+            "synced_rev": max(project_rev, int(self._synced_rev)),
+            "error": None,
+        })
 
     @staticmethod
     def _numeric_params(raw: dict | None) -> dict[str, float]:
@@ -1355,7 +1396,9 @@ class LiveTransport:
                         slot_uid=f"{track_identity['uid']}:source",
                         state_path=state_path,
                     )
-                    if not saved.is_file():
+                    # P127：Kontakt 等多音色宿主容器禁止跨轨/跨工程回退读取全局共享 editor_state_path，
+                    # 防止新挂或清空预设后被旧音色强行覆盖。
+                    if not saved.is_file() and "kontakt" not in plugin.name.lower():
                         saved = editor_state_path(str(plugin))
                     if saved.is_file():
                         state_path = str(saved.resolve())
@@ -1375,19 +1418,19 @@ class LiveTransport:
                 plugin = _resolve_plugin(f"vst3:{_DEFAULT_SFIZZ}")
                 if plugin is None or not plugin.exists():
                     raise LiveUnsupported("sfizz VST3 不可用，无法实时播放 SFZ 轨")
-                if state_path is None:
-                    raw_sfz = program[len("sfz:"):].strip()
-                    if not raw_sfz:
-                        raise LiveUnsupported(f"SFZ 轨路径为空：{track.name}")
-                    sfz_path = Path(raw_sfz)
-                    if not sfz_path.is_absolute():
-                        sfz_path = project.root / sfz_path
-                    try:
-                        state_path = str(ensure_sfizz_state(sfz_path))
-                    except (FileNotFoundError, ValueError, OSError) as exc:
-                        raise LiveUnsupported(
-                            f"SFZ 轨无法生成 sfizz 实时状态（{track.name}）：{exc}"
-                        ) from exc
+                # P127：SFZ 轨始终按当前 sfz 路径生成 sfizz state，避免被换源残留的 VST3 preset 劫持
+                raw_sfz = program[len("sfz:"):].strip()
+                if not raw_sfz:
+                    raise LiveUnsupported(f"SFZ 轨路径为空：{track.name}")
+                sfz_path = Path(raw_sfz)
+                if not sfz_path.is_absolute():
+                    sfz_path = project.root / sfz_path
+                try:
+                    state_path = str(ensure_sfizz_state(sfz_path))
+                except (FileNotFoundError, ValueError, OSError) as exc:
+                    raise LiveUnsupported(
+                        f"SFZ 轨无法生成 sfizz 实时状态（{track.name}）：{exc}"
+                    ) from exc
                 item.update({"type": "vst3", "plugin": str(plugin), "state": state_path})
             else:
                 program_number = _gm_program_number(program)
@@ -1994,7 +2037,8 @@ class LiveTransport:
                 })
                 continue
             old_idx, old = old_pair
-            if self._manifest_source_signature(old) != self._manifest_source_signature(item):
+            state_cleared = bool(old.get("state")) and not item.get("state")
+            if self._manifest_source_signature(old) != self._manifest_source_signature(item) or state_cleared:
                 source = dict(item)
                 source.pop("effects", None)
                 ops.append({
@@ -2769,22 +2813,23 @@ class LiveTransport:
 
     def _release_delay(self) -> float:
         try:
-            return max(0.0, float(os.environ.get("TSOV_LIVE_RELEASE_DELAY", "10")))
+            # P126：默认停播/暂停即刻释放音频驱动（0s），避免长时间独占声卡影响外部软件；
+            # 仍保留 TSOV_LIVE_RELEASE_DELAY 环境变量按需开启延迟保活。
+            return max(0.0, float(os.environ.get("TSOV_LIVE_RELEASE_DELAY", "0")))
         except ValueError:
-            return 10.0
+            return 0.0
 
     def _schedule_release(self) -> None:
-        """停播/预热后**延迟**释放设备（P86k）：短时间内的重播不必重开设备。
-
-        GP-50 独占设备重开一次实测 ~700ms；留住时 Play 只要 2ms。
-        超时后 `_release_if_idle` 才真正 release（独占设备不长期占着）。
-        """
+        """停播/暂停后释放设备（P126 默认即时释放，可由 TSOV_LIVE_RELEASE_DELAY 调整延迟）。"""
         if self._release_timer is not None:
             self._release_timer.cancel()
             self._release_timer = None
         delay = self._release_delay()
         if delay <= 0:
-            self._release_device()
+            with self._session_lock:
+                client = self._client
+            if client is not None and not self._has_open_editor(client):
+                self._release_device()
             return
         timer = threading.Timer(delay, self._release_if_idle)
         timer.daemon = True
@@ -2820,8 +2865,9 @@ class LiveTransport:
         th.start()
         th.join(timeout=0.5)
         if th.is_alive():
-            # 设备释放卡住时不能拖住 Web 请求；下次 Play 的 acquire 会显式报错。
+            # P126：驱动释放 0.5s 无响应时不再吞错继续占坑，强制关闭 sidecar 交还声卡。
             self._last_error = "release_device timed out"
+            self._shutdown_client(send_stop=False)
             return
         result = outcome.get("result")
         if not isinstance(result, dict) or not result.get("ok"):
@@ -3179,6 +3225,13 @@ class LiveTransport:
             self._pending_block_size = None
         return {"ok": True, "block_size": size, "restarted": True}
 
+    def selected_tracks_for(self, project_name: str) -> list[int]:
+        """Return engine->score track index mapping for the currently bound project."""
+        with self._session_lock:
+            if self._project_name != project_name:
+                return []
+            return list(self._selected)
+
     def bounce_offline(
         self,
         project: Any,
@@ -3507,8 +3560,15 @@ class LiveTransport:
             th = threading.Thread(target=_send, name="tsov-live-stop", daemon=True)
             th.start()
             th.join(timeout=1.0)
+            stop_timed_out = th.is_alive()
+        else:
+            stop_timed_out = False
         if project_name:
             self.bus.publish(project_name, "playback_stop", {"mode": "live"})
+        if stop_timed_out and client is not None:
+            # S6 / P126：sidecar 连 stop 都已卡死，直接关停交还音频驱动，不再叠加等待 release_device。
+            self._shutdown_client(send_stop=False)
+            return {"ok": True}
         # 设备释放：试听切入或显式要求时立刻释放；常规停播沿用延迟释放（P86k）保重播手感。
         with self._session_lock:
             still_current = client is not None and self._client is client and self._play_gen == gen

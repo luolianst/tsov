@@ -774,8 +774,8 @@ function boot() {
     $('tools-bar').hidden = true;
     $('lanes').hidden = false;
     $('roll').hidden = true;
-    const rc = $('stage-body').getBoundingClientRect();
-    fitView(rc.width, rc.height);
+    /* P121：退回总谱时保留当前水平滚动与缩放，不再强制 fitView 重置回起点 */
+    setView({ scrollSec: Math.max(0, store.view.scrollSec || 0) });
     lanes.resizeNow();
   }
   $('btn-back-lanes').addEventListener('click', backToLanes);
@@ -904,7 +904,7 @@ function boot() {
   $('keys-close').addEventListener('click', () => toggleKeys(false));
 
   const reg = registerAction;
-  reg({ id: 'cancel', keys: 'Escape', allowInInput: true, group: t('全局 / 对话'), label: t('关闭弹窗/菜单 · 回智能指针 · 退单轨'), ctx: 'global', run: () => {
+  reg({ id: 'cancel', keys: 'Escape', allowInInput: true, group: t('全局 / 对话'), label: t('关闭弹窗/菜单 · 回智能指针 · 清选区 · 退单轨'), ctx: 'global', run: () => {
     if (isDialogOpen()) { closeActiveDialog(); return true; }
     closeMenus(null);
     timeline.closeBmMenu();
@@ -913,6 +913,10 @@ function boot() {
     if (!$('dlg-del').hidden) { $('dlg-del').hidden = true; return true; }
     if (!dlgKeys.hidden) { dlgKeys.hidden = true; return true; }
     if (tools.cancelTool()) return true;
+    if (store.viewMode === 'single' && store.selection && store.selection.indices && store.selection.indices.length) {
+      setSelection(store.singleTrack, []);
+      return true;
+    }
     backToLanes();
     return true;
   }});
@@ -963,6 +967,11 @@ function boot() {
     const all = tr.notes.map((_, i) => i);
     setSelection(ti, all);
     return all.length;
+  }});
+  reg({ id: 'deselect_notes', keys: 'Ctrl+Shift+A', group: t('单轨工具与选区'), label: t('取消音符选区'), ctx: 'single', run: () => {
+    if (!store.selection || !store.selection.indices || !store.selection.indices.length) return false;
+    setSelection(store.singleTrack, []);
+    return true;
   }});
   reg({ id: 'quantize', keys: 'Q', group: t('单轨工具与选区'), label: t('量化选区 / 整轨'), ctx: 'single', run: () => tools.doQuantize() });
   reg({ id: 'nudge_left', keys: 'ArrowLeft', group: t('单轨工具与选区'), label: t('左微推一格'), ctx: 'single', run: () => tools.nudge(-tools.gridStepSec()) });

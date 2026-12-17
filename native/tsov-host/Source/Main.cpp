@@ -1129,13 +1129,23 @@ bool parsePerfEvents(const juce::var& value,
         if (kind == "cc1" || kind == "cc11" || kind == "cc64")
         {
             const auto cc = kind == "cc1" ? 1 : (kind == "cc11" ? 11 : 64);
+            // P120: live.py sends normalized [0.0, 1.0] CC curves; values > 1.0 keep
+            // raw 7-bit integer compatibility for direct callers / selftest.
+            const auto scaled = (rawValue >= 0.0 && rawValue <= 1.0)
+                ? (rawValue * 127.0)
+                : rawValue;
             message = juce::MidiMessage::controllerEvent(
-                1, cc, juce::jlimit(0, 127, (int) std::llround(rawValue)));
+                1, cc, juce::jlimit(0, 127, (int) std::llround(scaled)));
         }
         else if (kind == "bend")
         {
+            // P120: live.py sends normalized [-1.0, 1.0] bend (-1/0/1 -> 0/8192/16383);
+            // values > 1.0 keep raw 14-bit pitch-wheel compatibility.
+            const auto scaled = (rawValue >= -1.0 && rawValue <= 1.0)
+                ? ((rawValue + 1.0) * 8192.0)
+                : rawValue;
             message = juce::MidiMessage::pitchWheel(
-                1, juce::jlimit(0, 16383, (int) std::llround(rawValue)));
+                1, juce::jlimit(0, 16383, (int) std::llround(scaled)));
         }
         else
         {
@@ -1610,16 +1620,37 @@ int runSelfTest(bool nullDevice)
     bend->setProperty("kind", "bend");
     bend->setProperty("value", 12000);
     perfJson.add(juce::var(bend));
+    // P120: verify normalized bend (-1/0/1 -> 0/8192/16383) and normalized CC11 (0.5 -> 64)
+    auto addPerf = [&perfJson](double t, const char* k, double v)
+    {
+        auto* o = new juce::DynamicObject();
+        o->setProperty("time", t);
+        o->setProperty("kind", k);
+        o->setProperty("value", v);
+        perfJson.add(juce::var(o));
+    };
+    addPerf(0.6, "bend", -1.0);
+    addPerf(0.7, "bend", 0.0);
+    addPerf(0.8, "bend", 1.0);
+    addPerf(0.9, "cc11", 0.5);
     std::vector<tsov::MixPerfEvent> parsedPerf;
     juce::String perfError;
     if (! parsePerfEvents(juce::var(perfJson), parsedPerf, 48000.0, perfError)
-        || parsedPerf.size() != 2
+        || parsedPerf.size() != 6
         || parsedPerf[0].sample != 12000
         || ! parsedPerf[0].message.isControllerOfType(11)
         || parsedPerf[0].message.getControllerValue() != 96
         || parsedPerf[1].sample != 24000
         || ! parsedPerf[1].message.isPitchWheel()
-        || parsedPerf[1].message.getPitchWheelValue() != 12000)
+        || parsedPerf[1].message.getPitchWheelValue() != 12000
+        || ! parsedPerf[2].message.isPitchWheel()
+        || parsedPerf[2].message.getPitchWheelValue() != 0
+        || ! parsedPerf[3].message.isPitchWheel()
+        || parsedPerf[3].message.getPitchWheelValue() != 8192
+        || ! parsedPerf[4].message.isPitchWheel()
+        || parsedPerf[4].message.getPitchWheelValue() != 16383
+        || ! parsedPerf[5].message.isControllerOfType(11)
+        || parsedPerf[5].message.getControllerValue() != 64)
     {
         line("perf_events_parse=failed: " + perfError);
         return 1;
@@ -2034,9 +2065,11 @@ int runMixEngine(bool nullDevice,
             std::cerr << "manifest load failed: " << manifestError << std::endl;
             return 6;
         }
-        if (specs.size() > 16)
+        // P129: raise live manifest track limit from 16 to 128 for large arrangements.
+        constexpr size_t kMaxManifestTracks = 128;
+        if (specs.size() > kMaxManifestTracks)
         {
-            std::cerr << "manifest has too many tracks (max 16)" << std::endl;
+            std::cerr << "manifest has too many tracks (max 128)" << std::endl;
             return 6;
         }
     }
@@ -2986,9 +3019,11 @@ int runIpcServer(const juce::String& manifestPath,
         std::cerr << "manifest load failed: " << manifestError << std::endl;
         return 6;
     }
-    if (specs.size() > 16)
+    // P129: raise live manifest track limit from 16 to 128 for large arrangements.
+    constexpr size_t kMaxManifestTracks = 128;
+    if (specs.size() > kMaxManifestTracks)
     {
-        std::cerr << "manifest track count invalid" << std::endl;
+        std::cerr << "manifest track count invalid (max 128)" << std::endl;
         return 6;
     }
 

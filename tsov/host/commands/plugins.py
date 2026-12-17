@@ -67,11 +67,16 @@ def _apply_set_instrument(track, c: EditCommand) -> str | None:
 
         if program not in GM_PROGRAMS:
             return f"未知音色名 {program!r}（GM 名 / vst3:<路径> / sfz:<路径>，或空串=默认）"
+    prev_program = str(getattr(track.instrument, "program", "") or "").strip()
     track.instrument.program = program
     if "soundfont" in v:
         track.instrument.soundfont = str(v.get("soundfont") or "").strip()
     # S4.1：手动改 program = 脱离全局库身份；清掉旧 source_id，避免工程指向错误音源
     track.instrument.source_id = ""
+    # P127：更换音源（program 改变）时清空旧 preset 与 params，避免残留 Kontakt 等旧 .state 污染新音源/SFZ
+    if program != prev_program:
+        track.instrument.preset = None
+        track.instrument.params = {}
     # S4.2：切到 VST3/SFZ 时 SF2 soundfont 不再适用；GM 程序保留轨级 soundfont
     if program.startswith(("vst3:", "sfz:")):
         track.instrument.soundfont = ""

@@ -1104,9 +1104,15 @@ export function init(rollCanvas) {
         if (hit.edge === 'right') drag.mode = 'resize-right';
       }
     } else {
+      /* P124：当前已有音符选区（含全选）时，点空白先快速退出选中态，不误建新音符 */
+      const createTrack = r ? r.ti : (store.viewMode === 'single' ? store.singleTrack : (store.selection.track || 0));
+      if (store.selection && store.selection.indices && store.selection.indices.length > 0) {
+        setSelection(createTrack, []);
+        draw();
+        return;
+      }
       /* 铅笔：创建新音符（默认时长 = 半拍，可拖动拉长）
          v0.2 C2：单轨态建到区域所属轨（上=主轨 / 下=副区）；总谱模式卷帘不可见 */
-      const createTrack = r ? r.ti : (store.viewMode === 'single' ? store.singleTrack : (store.selection.track || 0));
       setSelection(createTrack, []);
       const t0 = Math.max(0, snapT(tOf(e.offsetX)));
       const beat = 60 / tempo();

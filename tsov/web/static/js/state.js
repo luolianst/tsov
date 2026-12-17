@@ -71,10 +71,11 @@ export const store = {
   /* 批B B1-3：agent 本次改动过的轨（改动高亮；空 = 无标记） */
   agentTracks: new Set(),
 
-  /* M-V3：标注队列（[{ann:{index,action,value}, label}]，随下条对话发送）+ 写谱吸附比例（0=关/0.5=1/8/0.25=1/16） */
+  /* M-V3：标注队列（[{ann:{index,action,value}, label}]，随下条对话发送）+ 写谱吸附比例（0=关/0.5=1/8/0.25=1/16；P123 持久化） */
   pendingAnnotations: [],
   pendingRefs: [],             /* v0.2 批D（P6）：对象引用队列（拖入对话栏；只读上下文通道） */
-  snapFrac: 0,
+  snapFrac: Math.max(0, Number(_savedStr('tsov.snapFrac', '0')) || 0),
+  snapGrid: _savedStr('tsov.snapGrid', '16'),
 
   /* M-V8 E1：定位工具包——循环区间 / 节拍器 / 书签选择 / 文件夹折叠（transport 态，不进谱） */
   loop: null,                  // {start, end} 秒；null = 无循环
@@ -792,8 +793,17 @@ export function clearRefs() {
   store.pendingRefs = [];
   bus.dispatch('refs');
 }
-/* M-V3：写谱吸附（比例=拍；0 关 / 0.5 →1/8 / 0.25 →1/16） */
-export function setSnap(frac) { store.snapFrac = Number(frac) || 0; dispatchView(); }
+/* M-V3 / P123：写谱吸附（比例=拍；0 关 / 0.5 →1/8 / 0.25 →1/16；写入 localStorage 记忆） */
+export function setSnap(frac, grid) {
+  const val = Math.max(0, Number(frac) || 0);
+  store.snapFrac = val;
+  try { localStorage.setItem('tsov.snapFrac', String(val)); } catch (e) { /* ignore */ }
+  if (grid != null && String(grid)) {
+    store.snapGrid = String(grid);
+    try { localStorage.setItem('tsov.snapGrid', store.snapGrid); } catch (e) { /* ignore */ }
+  }
+  dispatchView();
+}
 
 export function lowerBoundStart(byStart, targetSec) {
   if (!byStart || !byStart.length) return 0;
@@ -949,6 +959,7 @@ export function snapshot() {
     pendingUserActions: userActions.slice(),
     view: Object.assign({}, store.view),
     snapFrac: store.snapFrac,
+    snapGrid: store.snapGrid,
     pendingAnnotations: store.pendingAnnotations.slice(),
     refs: store.pendingRefs.slice(),   /* v0.2 批D（P6）：对象引用队列寻址数组（CDP 断言用） */
     agentBusy: store.agentBusy,
