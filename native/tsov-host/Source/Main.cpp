@@ -4080,10 +4080,12 @@ int runIpcServer(const juce::String& manifestPath,
                     return false;
                 spec.generation = requestedGeneration;
 
+                const auto activeRate = engine.sampleRate() > 0.0 ? engine.sampleRate() : sampleRate;
+                const auto activeBlock = engine.blockSize() > 0 ? engine.blockSize() : blockSize;
                 tsov::MixEngine::StagedTrackSource staged;
                 if (! buildStagedTrackSource(spec,
-                                             sampleRate,
-                                             blockSize,
+                                             activeRate,
+                                             activeBlock,
                                              false,
                                              staged,
                                              error))
@@ -4118,10 +4120,12 @@ int runIpcServer(const juce::String& manifestPath,
                 if (requestedUid.isNotEmpty())
                     spec.uid = requestedUid;
 
+                const auto activeRate = engine.sampleRate() > 0.0 ? engine.sampleRate() : sampleRate;
+                const auto activeBlock = engine.blockSize() > 0 ? engine.blockSize() : blockSize;
                 tsov::MixEngine::StagedTrackSource staged;
                 if (! buildStagedTrackSource(spec,
-                                             sampleRate,
-                                             blockSize,
+                                             activeRate,
+                                             activeBlock,
                                              false,
                                              staged,
                                              error))
@@ -4145,8 +4149,8 @@ int runIpcServer(const juce::String& manifestPath,
                     const auto& effectSpec = spec.effects[(size_t) effectIndex];
                     auto slot = buildStagedEffectSlot(
                         effectSpec,
-                        sampleRate,
-                        blockSize,
+                        activeRate,
+                        activeBlock,
                         context + ".spec.effects[" + juce::String(effectIndex) + "]",
                         error);
                     if (slot == nullptr)

@@ -5,10 +5,11 @@
 - 前 8 字节为 uint64(5)，随后 uint32(len(sfz_utf8) + 1) + `sfz_path\\0` + 77 字节默认参数尾；
 - 按规范化 SFZ 路径哈希隔离生成 `output/.tsov-editor/sfizz-auto-<sha1_12>.state`，
   避免所有 SFZ 轨共用同一 `editor_state_path(sfizz)` 互相覆盖。
-- 2026-12-17 规避（sfizz 1.2.3 挂音回归 `sfizz-ui #132`）：含非零 `delay_random` 的 SFZ
-  在紧邻音符命中块边界时会丢失 `noteOff`，导致带循环点的 sustain 采样持续长音；
-  `ensure_sfizz_state()` 自动在同目录生成剔除 `delay_random` 且重映射采样路径的
-  `sfizz-safe-<sha1_12>.sfz` 代理文件，原外部音色库零改动。
+- 2026-12-17 规避（sfizz 1.2.3 挂音回归 `sfizz-ui #132`）：含非零 `delay_random` / `delay` /
+  `delay_cc*` / `delay_oncc*` 的 SFZ 在紧邻短音或音符短于延时层时，`noteOff` 会先于延时起音到达
+  而被吞掉，导致带循环点的 sustain 采样持续长音；`ensure_sfizz_state()` 自动在同目录生成剔除
+  note-level `delay*` opcode 且重映射采样路径的 `sfizz-safe-<sha1_12>.sfz` 代理文件，
+  原外部音色库零改动（保留 `ampeg_delay` / `pitchlfo_delay` 等包络与 LFO opcode）。
 
 本模块为纯工具层，仅依赖标准库与 `core.atomic`，不引入 FastAPI / Web 依赖（ADR-0020）。
 """
@@ -40,8 +41,8 @@ _DEFAULT_SFIZZ_CANDIDATES = (
     _ROOT / "vendor" / "vst3" / "sfizz.vst3",
 )
 _ICOMP_RE = re.compile(r"<IComponent>([^<]+)</IComponent>")
-_DELAY_RANDOM_RE = re.compile(
-    r"(?<![A-Za-z0-9_])delay_random\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))",
+_DELAY_OPCODE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])delay(?:_random|_(?:on)?cc\d+)?\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))",
     re.IGNORECASE,
 )
 _OPCODE_ASSIGN_RE = re.compile(r"(?<![A-Za-z0-9_])(sample|default_path)\s*=", re.IGNORECASE)
@@ -245,7 +246,7 @@ def _rewrite_sfz_line_paths(code: str, sfz_dir: Path, sample_base: Path) -> tupl
 
 
 def sanitize_sfz_for_sfizz(text: str, sfz_dir: Path) -> str | None:
-    """若 SFZ 含非零 `delay_random`，返回剔除该 opcode 且路径绝对化的代理文本；否则返回 None。"""
+    """若 SFZ 含非零 `delay` / `delay_random` / `delay_cc*`，返回剔除该族 opcode 且路径绝对化的代理文本；否则返回 None。"""
     stripped_any = False
     sample_base = sfz_dir.resolve()
     out_lines: list[str] = []
@@ -257,7 +258,7 @@ def sanitize_sfz_for_sfizz(text: str, sfz_dir: Path) -> str | None:
         else:
             code, comment_suffix = raw_line, ""
 
-        def _strip_delay_random(match: re.Match[str]) -> str:
+        def _strip_delay_opcode(match: re.Match[str]) -> str:
             nonlocal stripped_any
             try:
                 val = float(match.group(1))
@@ -268,7 +269,7 @@ def sanitize_sfz_for_sfizz(text: str, sfz_dir: Path) -> str | None:
             stripped_any = True
             return ""
 
-        new_code = _DELAY_RANDOM_RE.sub(_strip_delay_random, code)
+        new_code = _DELAY_OPCODE_RE.sub(_strip_delay_opcode, code)
         if new_code != code:
             new_code = re.sub(r"[ \t]{2,}", " ", new_code).strip()
             if new_code and comment_suffix:

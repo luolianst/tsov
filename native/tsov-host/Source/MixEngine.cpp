@@ -43,6 +43,17 @@ size_t midiCapacityFor(size_t eventCount)
     return juce::jmax<size_t>(kMidiPanicReserveBytes, eventCount * 64 + 256);
 }
 
+size_t eventCursorForSample(const std::vector<tsov::MixTimedEvent>& events, int64_t sample)
+{
+    return (size_t) std::distance(
+        events.begin(),
+        std::lower_bound(events.begin(), events.end(), sample,
+                         [](const tsov::MixTimedEvent& event, int64_t value)
+                         {
+                             return event.sample < value;
+                         }));
+}
+
 thread_local int audioRenderDepth = 0;
 } // namespace
 
@@ -1682,8 +1693,23 @@ void MixEngine::setTrackMute(int index, bool mute)
         if (index >= 0 && index < (int) controlTracks.size())
             track = controlTracks[(size_t) index];
     }
-    if (track != nullptr)
-        track->mute.store(mute);
+    if (track == nullptr)
+        return;
+
+    const bool wasMuted = track->mute.load(std::memory_order_acquire);
+    if (mute && ! wasMuted)
+    {
+        track->pendingAllNotesOff.store(true, std::memory_order_release);
+        if (track->sf2 != nullptr)
+            track->sf2->allNotesOff();
+    }
+    else if (! mute && wasMuted)
+    {
+        const juce::SpinLock::ScopedLockType eventLock(track->eventsLock);
+        track->eventCursor = eventCursorForSample(
+            track->events, playhead.load(std::memory_order_acquire));
+    }
+    track->mute.store(mute, std::memory_order_release);
 }
 
 void MixEngine::setTrackEditorOpen(int trackIndex, bool open)
@@ -1748,14 +1774,8 @@ void MixEngine::setNotes(int index,
 
     // Live edits only affect future triggers (N1): skip events already behind
     // the current playhead instead of replaying the whole track.
-    const auto target = playhead.load();
-    track.eventCursor = (size_t) std::distance(
-        track.events.begin(),
-        std::lower_bound(track.events.begin(), track.events.end(), target,
-                         [](const MixTimedEvent& event, int64_t value)
-                         {
-                             return event.sample < value;
-                         }));
+    track.eventCursor = eventCursorForSample(
+        track.events, playhead.load(std::memory_order_acquire));
 }
 
 MixEngine::MixTrackMixInfo MixEngine::trackMixInfo(int index) const
@@ -2503,7 +2523,9 @@ std::shared_ptr<MixEngine::Track> MixEngine::cloneTrackForSourceReplacement(
         const juce::SpinLock::ScopedLockType eventLock(oldTrack->eventsLock);
         replacement->notes = oldTrack->notes;
         replacement->events = oldTrack->events;
-        replacement->eventCursor = oldTrack->eventCursor;
+        replacement->eventCursor = eventCursorForSample(
+            replacement->events, playhead.load(std::memory_order_acquire));
+        replacement->midi.ensureSize(midiCapacityFor(replacement->events.size()));
     }
     {
         const juce::SpinLock::ScopedLockType mixLock(oldTrack->mixLock);
@@ -2558,7 +2580,11 @@ std::shared_ptr<MixEngine::Track> MixEngine::cloneTrackForEffectEdit(
         const juce::SpinLock::ScopedLockType eventLock(oldTrack->eventsLock);
         replacement->notes = oldTrack->notes;
         replacement->events = oldTrack->events;
-        replacement->eventCursor = oldTrack->eventCursor;
+        replacement->eventCursor = eventCursorForSample(
+            replacement->events, playhead.load(std::memory_order_acquire));
+        replacement->activeNotes = oldTrack->activeNotes;
+        replacement->sustainPedal = oldTrack->sustainPedal;
+        replacement->midi.ensureSize(midiCapacityFor(replacement->events.size()));
     }
     {
         const juce::SpinLock::ScopedLockType mixLock(oldTrack->mixLock);
@@ -2774,6 +2800,9 @@ void MixEngine::play()
                 continue;
             const juce::SpinLock::ScopedLockType lock(track->eventsLock);
             track->eventCursor = 0;
+            track->pendingAllNotesOff.store(true, std::memory_order_release);
+            if (track->sf2 != nullptr)
+                track->sf2->allNotesOff();
         }
     }
     playing = true;
@@ -2825,13 +2854,7 @@ void MixEngine::resetEventCursorsTo(int64_t sample)
         if (track == nullptr)
             continue;
         const juce::SpinLock::ScopedLockType lock(track->eventsLock);
-        track->eventCursor = (size_t) std::distance(
-            track->events.begin(),
-            std::lower_bound(track->events.begin(), track->events.end(), sample,
-                             [](const MixTimedEvent& event, int64_t value)
-                             {
-                                 return event.sample < value;
-                             }));
+        track->eventCursor = eventCursorForSample(track->events, sample);
         track->pendingAllNotesOff.store(true);
         if (track->sf2 != nullptr)
             track->sf2->allNotesOff();
@@ -4189,13 +4212,13 @@ void MixEngine::audioDeviceAboutToStart(juce::AudioIODevice* device)
     if (! allPrepared && snapshot != nullptr && ! snapshot->tracks.empty() && actualBlockSize.load() > 0)
     {
         juce::AudioBuffer<float> warmup(2, actualBlockSize.load());
-        const auto wasPlaying = playing.load();
+        const auto wasPlaying = playing.load(std::memory_order_acquire);
         const auto savedPlayhead = playhead.load(std::memory_order_acquire);
-        playing = true;
+        playing.store(false, std::memory_order_release);
         renderBlock(warmup, actualBlockSize.load());
-        playing = wasPlaying;
         playhead.store(savedPlayhead, std::memory_order_release);
         resetEventCursorsTo(savedPlayhead);
+        playing.store(wasPlaying, std::memory_order_release);
     }
 }
 

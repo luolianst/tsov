@@ -195,16 +195,16 @@ def test_real_sfizz_renders_audible_audio_from_synthesized_state(tmp_path):
     assert float(np.max(np.abs(audio))) > 0.05
 
 
-def test_sanitize_sfz_for_sfizz_noop_without_active_delay_random(tmp_path):
+def test_sanitize_sfz_for_sfizz_noop_without_active_delay(tmp_path):
     plain = (
-        "// delay_random=0.012\n"
-        "<group> delay_random=0 delay=0.09 pitchlfo_delay=1\n"
+        "// delay_random=0.012 delay=0.09\n"
+        "<group> delay_random=0 delay=0 delay_cc1=0.0 ampeg_delay=0.2 amplfo_delay=0.5 pitchlfo_delay=1\n"
         "<region> sample=..\\libs\\a.wav key=60\n"
     )
     assert sanitize_sfz_for_sfizz(plain, tmp_path) is None
 
 
-def test_sanitize_sfz_strips_delay_random_and_resolves_paths(tmp_path):
+def test_sanitize_sfz_strips_delay_opcodes_and_resolves_paths(tmp_path):
     sfz_dir = tmp_path / "Strings"
     sfz_dir.mkdir()
     text = (
@@ -213,14 +213,19 @@ def test_sanitize_sfz_strips_delay_random_and_resolves_paths(tmp_path):
         '#include "common.sfz"\n'
         '<group> delay_random=0.012 ampeg_release=1.6\n'
         'delay=0.09\n'
-        'pitchlfo_delay=1\n'
+        'delay_cc1=0.08 delay_oncc1=0.05\n'
+        'ampeg_delay=0.2 amplfo_delay=0.5 pitchlfo_delay=1\n'
         '<region> sample=susvib\\4 A-PB.wav lokey=55 hikey=55 // keep comment\n'
         '<region> sample=*sine key=60\n'
     )
     sanitized = sanitize_sfz_for_sfizz(text, sfz_dir)
     assert sanitized is not None
     assert "delay_random" not in sanitized
-    assert "delay=0.09" in sanitized
+    assert "delay=0.09" not in sanitized
+    assert "delay_cc1" not in sanitized
+    assert "delay_oncc1" not in sanitized
+    assert "ampeg_delay=0.2" in sanitized
+    assert "amplfo_delay=0.5" in sanitized
     assert "pitchlfo_delay=1" in sanitized
     assert "default_path" not in sanitized
     expected_inc = str((sfz_dir / "common.sfz").resolve())
@@ -228,6 +233,22 @@ def test_sanitize_sfz_strips_delay_random_and_resolves_paths(tmp_path):
     assert f'#include "{expected_inc}"' in sanitized
     assert f"sample={expected_wav} lokey=55 hikey=55 // keep comment" in sanitized
     assert "sample=*sine key=60" in sanitized
+
+
+def test_sanitize_sfz_strips_plain_delay_without_delay_random(tmp_path):
+    sfz_dir = tmp_path / "Brass"
+    sfz_dir.mkdir()
+    sfz = sfz_dir / "trombone-SEC-accent.sfz"
+    sfz.write_text(
+        "<group>\ndelay=0.10\n<region> sample=3_C.wav key=48\n",
+        encoding="utf-8",
+    )
+    st = ensure_sfizz_state(sfz, out_dir=tmp_path / "states")
+    embedded = Path(parse_sfizz_state_path(st.read_bytes()))
+    assert embedded.name.startswith("sfizz-safe-")
+    proxy_text = embedded.read_text(encoding="utf-8")
+    assert "delay=0.10" not in proxy_text
+    assert str((sfz_dir / "3_C.wav").resolve()) in proxy_text
 
 
 def test_ensure_sfizz_state_generates_idempotent_safe_proxy_for_delay_random(tmp_path):
