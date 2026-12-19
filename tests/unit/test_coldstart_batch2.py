@@ -275,6 +275,85 @@ def test_b1_bounce_offline_wakes_all_pending_progressive_tracks(tmp_path, monkey
     ]
 
 
+def test_b1_bounce_offline_cold_start_wakes_all_progressive_tracks(tmp_path, monkeypatch):
+    """P134: 冷启动 _client 为空时 bounce_offline 须先启动 sidecar 再同步唤醒全部 progressive 轨。"""
+    plugin = tmp_path / "Heavy.vst3"
+    plugin.mkdir()
+    monkeypatch.setenv("TSOV_LIVE_LAZY_MUTED", "1")
+    monkeypatch.setenv("TSOV_LIVE_PROGRESSIVE", "1")
+    monkeypatch.setenv("TSOV_LIVE_PROGRESSIVE_MIN_HEAVY", "4")
+    monkeypatch.setenv("TSOV_LIVE_PROGRESSIVE_INITIAL", "1")
+    monkeypatch.setattr(lt, "_resolve_plugin", lambda prog: plugin if "Heavy" in prog else None)
+
+    score = Score(
+        title="cold-bounce-wake",
+        tracks=[
+            Track(name=f"v{i}", instrument=Instrument(program=f"vst3:{plugin}"), notes=[_note(60 + i)])
+            for i in range(4)
+        ],
+    )
+    proj = _Project(score, tmp_path)
+    transport = LiveTransport(EventBus())
+    events: list[str] = []
+
+    class _ColdBounceClient:
+        def __init__(self):
+            self.info = {"sampleRate": 44100.0, "blockSize": 256}
+            self.patches = []
+            self.bounced = False
+
+        def state(self):
+            return {"playing": False, "playhead": 0, "sampleRate": 44100.0}
+
+        def editor_status(self):
+            return {"open": False, "windows": []}
+
+        def transport(self, action, **kwargs):
+            return {"ok": True}
+
+        def set_metronome(self, *args, **kwargs):
+            pass
+
+        def graph_patch(self, ops, **kwargs):
+            events.append(f"patch:{len(ops)}")
+            self.patches.append(list(ops))
+            return {"ok": True, "graph_rev": 2}
+
+        def offline_bounce(self, out_wav, **kwargs):
+            events.append("bounce")
+            assert transport._progressive_pending_tracks == []
+            assert all(t["type"] == "vst3" for t in transport._manifest_tracks)
+            self.bounced = True
+            _write_tone_wav(Path(out_wav))
+            return {"ok": True}
+
+    created: list[_ColdBounceClient] = []
+
+    def _fake_start_sidecar(project, *, tracks, buses, master_effects, selected):
+        events.append("start_sidecar")
+        assert [t["type"] for t in tracks] == ["vst3", "dormant", "dormant", "dormant"]
+        client = _ColdBounceClient()
+        created.append(client)
+        manifest = tmp_path / "manifest.json"
+        manifest.write_text("[]", encoding="utf-8")
+        return client, manifest, "WASAPI"
+
+    monkeypatch.setattr(transport, "_start_sidecar", _fake_start_sidecar)
+    out_wav = tmp_path / "cold-out.wav"
+    res = transport.bounce_offline(proj, out_wav=str(out_wav), duration=0.2)
+    assert res["ok"] is True
+    assert len(created) == 1
+    assert created[0].bounced is True
+    assert events[0] == "start_sidecar"
+    assert events[-1] == "bounce"
+    all_ops = [op["op"] for patch in created[0].patches for op in patch]
+    assert all_ops == [
+        "replace_track_source",
+        "replace_track_source",
+        "replace_track_source",
+    ]
+
+
 # ---------------- B2：预览快照（生成 / 指纹过期 / GC 隔离 / 导出联动 / 音频流） ----------------
 
 

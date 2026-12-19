@@ -248,8 +248,27 @@ void BuiltinEffect::prepare(double newSampleRate, int newBlockSize)
             limiter.prepare(spec);
             break;
         case Kind::brickwall:
-            brickwall.prepare(spec);
+        {
+            brickwallOversampling = std::make_unique<juce::dsp::Oversampling<float>>(
+                (size_t) maxChannels,
+                2, // 4x oversampling
+                juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple,
+                true);
+            brickwallOversampling->initProcessing((size_t) blockSize);
+            const auto osRate = sampleRate * 4.0;
+            brickwallDelayLength = juce::jmax(1, (int) std::llround(osRate * 0.0015)); // 1.5 ms lookahead
+            const auto ringSize = (size_t) brickwallDelayLength;
+            brickwallDelayL.assign(ringSize, 0.0f);
+            brickwallDelayR.assign(ringSize, 0.0f);
+            brickwallMinDequeIdx.assign(ringSize + 2, 0);
+            brickwallMinDequeVal.assign(ringSize + 2, 1.0f);
+            brickwallWritePos = 0;
+            brickwallSampleCounter = 0;
+            brickwallDequeHead = 0;
+            brickwallDequeTail = 0;
+            brickwallEnvGain = 1.0f;
             break;
+        }
         case Kind::phaser:
             phaser.prepare(spec);
             break;
@@ -290,7 +309,15 @@ void BuiltinEffect::reset()
             limiter.reset();
             break;
         case Kind::brickwall:
-            brickwall.reset();
+            if (brickwallOversampling != nullptr)
+                brickwallOversampling->reset();
+            std::fill(brickwallDelayL.begin(), brickwallDelayL.end(), 0.0f);
+            std::fill(brickwallDelayR.begin(), brickwallDelayR.end(), 0.0f);
+            brickwallWritePos = 0;
+            brickwallSampleCounter = 0;
+            brickwallDequeHead = 0;
+            brickwallDequeTail = 0;
+            brickwallEnvGain = 1.0f;
             break;
         case Kind::phaser:
             phaser.reset();
@@ -383,9 +410,15 @@ void BuiltinEffect::applyPendingParams() noexcept
             limiter.setRelease(p1);
             break;
         case Kind::brickwall:
-            brickwall.setThreshold(p0);
-            brickwall.setRelease(p1);
+        {
+            const auto ceilingDb = juce::jlimit(-60.0f, 0.0f, p0);
+            const auto releaseMs = juce::jlimit(0.1f, 5000.0f, p1);
+            brickwallCeilingLinear = juce::Decibels::decibelsToGain(ceilingDb);
+            const auto osRate = juce::jmax(1.0, sampleRate * 4.0);
+            const auto releaseSamples = osRate * ((double) releaseMs * 0.001);
+            brickwallReleaseCoeff = (float) std::exp(-1.0 / juce::jmax(1.0, releaseSamples));
             break;
+        }
         case Kind::phaser:
             phaser.setRate(p0);
             phaser.setDepth(p1);
@@ -495,15 +528,89 @@ void BuiltinEffect::processFilter(juce::AudioBuffer<float>& buffer)
 void BuiltinEffect::processLimiter(juce::AudioBuffer<float>& buffer)
 {
     const auto channels = juce::jmin(maxChannels, buffer.getNumChannels());
-    if (channels <= 0)
+    const auto numSamples = buffer.getNumSamples();
+    if (channels <= 0 || numSamples <= 0)
         return;
 
     auto block = juce::dsp::AudioBlock<float>(buffer).getSubsetChannelBlock(0, (size_t) channels);
-    juce::dsp::ProcessContextReplacing<float> context(block);
     if (kind == Kind::limiter)
+    {
+        juce::dsp::ProcessContextReplacing<float> context(block);
         limiter.process(context);
-    else
-        brickwall.process(context);
+        return;
+    }
+
+    const auto ceiling = brickwallCeilingLinear;
+    const auto releaseCoeff = brickwallReleaseCoeff;
+    const auto delayLen = brickwallDelayLength;
+    if (brickwallOversampling == nullptr || delayLen <= 0)
+    {
+        for (int ch = 0; ch < channels; ++ch)
+        {
+            auto* data = buffer.getWritePointer(ch);
+            for (int i = 0; i < numSamples; ++i)
+                data[i] = juce::jlimit(-ceiling, ceiling, data[i]);
+        }
+        return;
+    }
+
+    auto osBlock = brickwallOversampling->processSamplesUp(block);
+    const auto osSamples = (int) osBlock.getNumSamples();
+    auto* osL = osBlock.getChannelPointer(0);
+    auto* osR = channels > 1 ? osBlock.getChannelPointer(1) : nullptr;
+    const auto dequeCap = (int) brickwallMinDequeIdx.size();
+
+    for (int i = 0; i < osSamples; ++i)
+    {
+        const auto inL = osL[i];
+        const auto inR = osR != nullptr ? osR[i] : inL;
+        const auto absPeak = juce::jmax(std::abs(inL), std::abs(inR));
+        const auto requiredGain = absPeak > ceiling ? (ceiling / absPeak) : 1.0f;
+
+        // Sliding window minimum over lookahead delayLen prevents overshoot with zero heap alloc.
+        const auto curIdx = brickwallSampleCounter++;
+        while (brickwallDequeHead != brickwallDequeTail
+               && brickwallMinDequeIdx[(size_t) brickwallDequeHead] <= curIdx - delayLen)
+        {
+            brickwallDequeHead = (brickwallDequeHead + 1) % dequeCap;
+        }
+        while (brickwallDequeHead != brickwallDequeTail)
+        {
+            const auto prevTail = (brickwallDequeTail - 1 + dequeCap) % dequeCap;
+            if (brickwallMinDequeVal[(size_t) prevTail] >= requiredGain)
+                brickwallDequeTail = prevTail;
+            else
+                break;
+        }
+        brickwallMinDequeIdx[(size_t) brickwallDequeTail] = curIdx;
+        brickwallMinDequeVal[(size_t) brickwallDequeTail] = requiredGain;
+        brickwallDequeTail = (brickwallDequeTail + 1) % dequeCap;
+
+        const auto targetGain = brickwallMinDequeVal[(size_t) brickwallDequeHead];
+        if (targetGain < brickwallEnvGain)
+            brickwallEnvGain = targetGain;
+        else
+            brickwallEnvGain = targetGain + releaseCoeff * (brickwallEnvGain - targetGain);
+
+        const auto outL = brickwallDelayL[(size_t) brickwallWritePos] * brickwallEnvGain;
+        const auto outR = brickwallDelayR[(size_t) brickwallWritePos] * brickwallEnvGain;
+        brickwallDelayL[(size_t) brickwallWritePos] = inL;
+        brickwallDelayR[(size_t) brickwallWritePos] = inR;
+        brickwallWritePos = (brickwallWritePos + 1) % delayLen;
+
+        osL[i] = juce::jlimit(-ceiling, ceiling, outL);
+        if (osR != nullptr)
+            osR[i] = juce::jlimit(-ceiling, ceiling, outR);
+    }
+
+    brickwallOversampling->processSamplesDown(block);
+    // Clamp tiny half-band reconstruction overshoot so sample peak stays <= ceiling_db.
+    for (int ch = 0; ch < channels; ++ch)
+    {
+        auto* data = buffer.getWritePointer(ch);
+        for (int i = 0; i < numSamples; ++i)
+            data[i] = juce::jlimit(-ceiling, ceiling, data[i]);
+    }
 }
 
 void BuiltinEffect::processPhaser(juce::AudioBuffer<float>& buffer)

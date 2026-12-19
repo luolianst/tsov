@@ -3009,6 +3009,7 @@ struct MessageThreadCall
 };
 
 thread_local std::atomic<bool>* activeMessageThreadCancellation = nullptr;
+std::atomic<const char*> activeMessageThreadOp { "" };
 
 bool messageThreadCallCancelled()
 {
@@ -3018,7 +3019,8 @@ bool messageThreadCallCancelled()
 
 bool runOnMessageThread(std::function<void()> function,
                         juce::String& error,
-                        int timeoutMs = 15000)
+                        int timeoutMs = 15000,
+                        const char* opName = nullptr)
 {
     auto* messageManager = juce::MessageManager::getInstance();
     if (messageManager->isThisTheMessageThread())
@@ -3041,7 +3043,7 @@ bool runOnMessageThread(std::function<void()> function,
 
     auto call = std::make_shared<MessageThreadCall>();
     call->function = std::move(function);
-    if (! juce::MessageManager::callAsync([call]
+    if (! juce::MessageManager::callAsync([call, opName]
         {
             if (call->cancelled.load(std::memory_order_acquire))
             {
@@ -3050,6 +3052,9 @@ bool runOnMessageThread(std::function<void()> function,
             }
             auto* previousCancellation = activeMessageThreadCancellation;
             activeMessageThreadCancellation = &call->cancelled;
+            const char* previousOp = activeMessageThreadOp.exchange(
+                opName != nullptr ? opName : "message_thread_op",
+                std::memory_order_acq_rel);
             try
             {
                 call->function();
@@ -3062,6 +3067,7 @@ bool runOnMessageThread(std::function<void()> function,
             {
                 call->error = "unknown exception on message thread";
             }
+            activeMessageThreadOp.store(previousOp, std::memory_order_release);
             activeMessageThreadCancellation = previousCancellation;
 
             call->done.signal();
@@ -3074,7 +3080,13 @@ bool runOnMessageThread(std::function<void()> function,
     if (! call->done.wait(juce::jmax(0, timeoutMs)))
     {
         call->cancelled.store(true, std::memory_order_release);
-        error = "message thread timeout";
+        const char* busy = activeMessageThreadOp.load(std::memory_order_acquire);
+        error = (busy != nullptr && busy[0] != '\0')
+            ? juce::String("message thread timeout (busy: ") + busy + ")"
+            : juce::String("message thread timeout");
+        std::cerr << "[tsov-host] " << error << " op="
+                  << (opName != nullptr ? opName : "unknown")
+                  << " timeout_ms=" << timeoutMs << std::endl;
         return false;
     }
     if (call->error.isNotEmpty())
@@ -5321,7 +5333,7 @@ int runIpcServer(const juce::String& manifestPath,
                             {
                                 engine.stop();
                                 engine.releaseDevice();
-                            }, uiError);
+                            }, uiError, 15000, "release_device");
                             if (ran)
                             {
                                 result->setProperty("ok", true);
@@ -5714,7 +5726,7 @@ int runIpcServer(const juce::String& manifestPath,
                                                                  juce::File(state->path),
                                                                  saveError))
                                     state->error = saveError;
-                            }, uiError);
+                            }, uiError, 15000, "save_state");
                             if (! ran)
                                 response = makeError(id, -32603, "message thread: " + uiError);
                             else if (state->error.isNotEmpty())
@@ -5782,12 +5794,28 @@ int runIpcServer(const juce::String& manifestPath,
                                     state->pluginName = pin->getTrack()->name;
                                 else if (slot != nullptr)
                                     state->pluginName = slot->name;
+                                const auto stateFile = juce::File(state->path);
+                                const auto stateBytes = stateFile.getSize();
+                                const auto t0 = juce::Time::getMillisecondCounterHiRes();
                                 juce::String loadError;
                                 if (! tsov::PluginHost::loadState(*plugin,
-                                                                 juce::File(state->path),
+                                                                 stateFile,
                                                                  loadError))
                                     state->error = loadError;
-                            }, uiError);
+                                const auto elapsedMs =
+                                    juce::Time::getMillisecondCounterHiRes() - t0;
+                                if (state->error.isNotEmpty() || elapsedMs >= 1000.0)
+                                {
+                                    std::cerr << "[tsov-host] load_state track="
+                                              << state->trackIndex
+                                              << " bytes=" << stateBytes
+                                              << " elapsed_ms=" << elapsedMs
+                                              << (state->error.isNotEmpty()
+                                                      ? (" error=" + state->error)
+                                                      : juce::String())
+                                              << std::endl;
+                                }
+                            }, uiError, 15000, "load_state");
                             if (! ran)
                                 response = makeError(id, -32603, "message thread: " + uiError);
                             else if (state->error.isNotEmpty())

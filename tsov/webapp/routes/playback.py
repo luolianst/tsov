@@ -80,6 +80,7 @@ def _persist_editor_state(
     track: int,
     fx_index: int,
     state_path: str,
+    saved_in_process: bool = False,
 ) -> dict:
     """Persist a closed editor state through EditBatch and hot-sync the sidecar."""
 
@@ -141,6 +142,7 @@ def _persist_editor_state(
             int(track),
             int(fx_index),
             path_text,
+            saved_in_process=saved_in_process,
         )
     except Exception as exc:  # noqa: BLE001 - preserve score, surface IPC/plugin error
         raise HTTPException(
@@ -235,6 +237,44 @@ def _watch_editor_close(
             state_path = str(opened.get("state_path") or "").strip()
             persisted = False
             if state_path:
+                # P133: 若 recent_closed 明确记录同一窗口已在活进程内完成 saveState，
+                # 通知 sync_editor_state 仅登记签名并跳过冗余 load_state 回推。
+                saved_in_process = False
+                try:
+                    wanted_path = str(Path(state_path).expanduser().resolve())
+                except OSError:
+                    wanted_path = state_path
+                opened_win_uid = str(opened.get("window_uid") or "").strip()
+                opened_slot_uid = str(opened.get("slot_uid") or "").strip()
+                opened_gen = opened.get("instance_generation")
+                for rec in reversed(status.get("recent_closed") or []):
+                    if not isinstance(rec, dict):
+                        continue
+                    if not (rec.get("save_attempted") and rec.get("saved_ok")):
+                        continue
+                    rec_path_raw = str(rec.get("state_path") or "").strip()
+                    if not rec_path_raw:
+                        continue
+                    try:
+                        rec_path = str(Path(rec_path_raw).expanduser().resolve())
+                    except OSError:
+                        rec_path = rec_path_raw
+                    if rec_path != wanted_path:
+                        continue
+                    rec_win_uid = str(rec.get("window_uid") or "").strip()
+                    rec_slot_uid = str(rec.get("slot_uid") or "").strip()
+                    rec_gen = rec.get("instance_generation")
+                    if (
+                        (opened_win_uid and rec_win_uid == opened_win_uid)
+                        or (
+                            opened_slot_uid
+                            and rec_slot_uid == opened_slot_uid
+                            and (opened_gen is None or rec_gen == opened_gen)
+                        )
+                        or (not opened_win_uid and not opened_slot_uid)
+                    ):
+                        saved_in_process = True
+                        break
                 try:
                     current_project = state.get_project(proj.name)
                     _persist_editor_state(
@@ -244,6 +284,7 @@ def _watch_editor_close(
                         track=track,
                         fx_index=fx_index,
                         state_path=state_path,
+                        saved_in_process=saved_in_process,
                     )
                     persisted = True
                 except Exception:  # noqa: BLE001 -- one close event, no duplicate commits

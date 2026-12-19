@@ -1010,6 +1010,70 @@ def test_sync_editor_state_deduplicates_matching_state_signature(tmp_path):
     assert len(fake.load_state_calls) == 1
 
 
+def test_sync_editor_state_key_matches_hot_update_and_skips_in_process_reload(tmp_path):
+    """P133: 乐器轨签名键须与 _state_signatures/_apply_manifest_hot_updates 一致，且同进程关窗免重载。"""
+    import time
+    from tsov.webapp.live_transport import LiveTransport
+    from tsov.webapp.state import EventBus
+
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    project = _Project(_score(plugin, None, master=False), tmp_path)
+    state_file = tmp_path / "inst.state"
+    state_file.write_bytes(b"v1-state")
+    project.score.tracks[0].instrument.preset = {"kind": "state", "path": str(state_file)}
+
+    fake = _FakeClient()
+    transport = LiveTransport(EventBus())
+    _bind_transport(transport, project, fake, tmp_path / "manifest.json")
+
+    # 模拟 JUCE 关窗在进程内刚完成 saveState 并改写磁盘文件
+    time.sleep(0.01)
+    state_file.write_bytes(b"v2-in-process-saved")
+    res = transport.sync_editor_state(
+        project,
+        "instrument",
+        0,
+        0,
+        str(state_file),
+        saved_in_process=True,
+    )
+    transport._cancel_idle_shutdown()
+    assert res["ok"] is True
+    assert res.get("saved_in_process") is True
+    assert len(fake.load_state_calls) == 0
+
+    # 紧接着走 _apply_manifest_hot_updates（模拟 /live/bounce）：键名命中，0 次 load_state
+    tracks, _ = transport._manifest_for(project)
+    cur_sigs = transport._state_signatures(tracks, [], [])
+    actions = transport._apply_manifest_hot_updates(
+        fake,
+        transport._manifest_tracks,
+        tracks,
+        [],
+        [],
+        dict(transport._manifest_state_signatures),
+        cur_sigs,
+    )
+    assert actions == []
+    assert len(fake.load_state_calls) == 0
+
+    # 若外部进程修改了磁盘 .state 文件，仍应触发 1 次 load_state
+    time.sleep(0.01)
+    state_file.write_bytes(b"v3-external-replaced-state")
+    cur_sigs_ext = transport._state_signatures(tracks, [], [])
+    actions_ext = transport._apply_manifest_hot_updates(
+        fake,
+        transport._manifest_tracks,
+        tracks,
+        [],
+        [],
+        dict(transport._manifest_state_signatures),
+        cur_sigs_ext,
+    )
+    assert any(a.endswith(":state") for a in actions_ext)
+    assert len(fake.load_state_calls) == 1
+
+
 def test_host_client_start_preserves_pre_exit_error_lines(tmp_path, monkeypatch):
     import tsov.host.host_client as hc
     from tsov.host.host_client import HostClient, HostError

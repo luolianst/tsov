@@ -4,6 +4,8 @@
 
 #include <array>
 #include <atomic>
+#include <memory>
+#include <vector>
 
 namespace tsov
 {
@@ -86,7 +88,21 @@ private:
     juce::dsp::Gain<float> gainProcessor;
     std::array<juce::dsp::IIR::Filter<float>, maxChannels> filters;
     juce::dsp::Limiter<float> limiter;
-    juce::dsp::Limiter<float> brickwall;
+    // P136: brickwall uses dedicated zero-makeup 4x oversampled lookahead true-peak limiting
+    // instead of juce::dsp::Limiter (+3.75 dB / -thresholddB auto makeup gain).
+    std::unique_ptr<juce::dsp::Oversampling<float>> brickwallOversampling;
+    std::vector<float> brickwallDelayL;
+    std::vector<float> brickwallDelayR;
+    std::vector<int> brickwallMinDequeIdx;
+    std::vector<float> brickwallMinDequeVal;
+    int brickwallDelayLength = 1;
+    int brickwallWritePos = 0;
+    int brickwallSampleCounter = 0;
+    int brickwallDequeHead = 0;
+    int brickwallDequeTail = 0;
+    float brickwallEnvGain = 1.0f;
+    float brickwallCeilingLinear = 1.0f;
+    float brickwallReleaseCoeff = 0.999f;
     juce::dsp::Phaser<float> phaser;
 
     float distortionDrive = juce::Decibels::decibelsToGain(25.0f);

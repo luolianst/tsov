@@ -121,7 +121,7 @@ For the deeper story — why a command layer, why AGPL, how the agent loop works
 
 ## Status: v0.1 (prototype)
 
-Trailer planning (2026-12-19) — The editing plan for *Creation Carnival* follows the 61-track arrangement from the opening hum to the final reprise.
+Trailer (2026-12-19) — *Creation Carnival* has a 148-second Chinese animatic at 1080p60 with guide vocals and simulated interface sequences. All 8,880 frames decoded successfully.
 
 Music evaluation (2026-12-14) — Three arrangements rendered and reviewed. The second variation of the shared theme was left unfinished.
 
@@ -322,3 +322,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Issues and small PRs are welcome; for bi
 2026-12-18 — 《造物狂欢曲》953 版在 101 小节后半重写重音鼓花，叠加高一及两八度弦乐与管钟，Braamamma 全长压缩到约 1.45 秒，汽笛推子 0.83。
 
 2026-12-18 — 《造物狂欢曲》954 版新增三轨混声合唱，汽笛升一八度并下调约 6.3 dB，收弱第 100 小节滚奏，第 101 小节后半鼓花重写，落在 102 小节第一声管钟。
+
+2026-12-19 — 导出链路稳定性与母带对齐修复（P133–P137）：修复冷启动 `live/bounce` 漏等渐进热身、乐器轨 `.state` 签名键错位与关窗自写自载、`BuiltinEffect` `brickwall` 替换为零自动增益 4× 过采样真峰限幅、`offline_bounce` 默认超时提至 `600s`；实锤并将 `creation-carnival` `track[55]` 触发 Spitfire Keyswitch 的低音 `MIDI 30/31/33/35` 升八度，端到端冷启 R1 / 热态 R2 双轮验证均 `I=-15.3 LUFS / LRA=11.4 LU / SPK=-2.11 dBFS / TPK=-2.0 dBTP` 且零掉轨。

@@ -301,6 +301,10 @@ void MixEngine::consumeRenderJob(uint64_t generation)
                 if (track->buffer.getNumChannels() > 0)
                     track->buffer.clear();
                 track->peak.store(0.0f, std::memory_order_relaxed);
+                static std::atomic<int> workerErrLogs { 0 };
+                if (workerErrLogs.fetch_add(1, std::memory_order_relaxed) < 16)
+                    std::cerr << "[tsov-host] processTrackStage exception (worker) track="
+                              << trackIndex << " name=" << track->name << std::endl;
             }
         }
 
@@ -4891,6 +4895,10 @@ void MixEngine::renderBlockInternal(
                     if (track->buffer.getNumChannels() > 0)
                         track->buffer.clear();
                     track->peak.store(0.0f, std::memory_order_relaxed);
+                    static std::atomic<int> fallbackErrLogs { 0 };
+                    if (fallbackErrLogs.fetch_add(1, std::memory_order_relaxed) < 16)
+                        std::cerr << "[tsov-host] processTrackStage exception (serial) track="
+                                  << i << " name=" << track->name << std::endl;
                 }
             }
         }

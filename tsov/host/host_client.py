@@ -420,7 +420,7 @@ class HostClient:
         duration: float | None = None,
         bit_depth: int = 16,
         tracks: list[int] | None = None,
-        timeout: float = 180.0,
+        timeout: float = 600.0,
     ) -> dict[str, Any]:
         """Render through the already-mounted live host graph."""
 

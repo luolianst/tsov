@@ -3943,8 +3943,10 @@ class LiveTransport:
             raise ValueError("start must be finite")
         self._ensure_latest_live_sync(project)
         with self._lifecycle_lock:
-            self._wake_all_progressive_tracks(project)
+            # P134: 冷启动时须先拉起 sidecar（可能入队 progressive_pending_tracks），
+            # 再同步唤醒全部未决休眠轨，否则首轮 offline_bounce 会把未唤醒轨渲成静音。
             client = self._ensure_client(project)
+            self._wake_all_progressive_tracks(project)
         if duration is None:
             duration = max(0.001, float(score_duration(project.score, project.root)))
         try:
@@ -4834,6 +4836,7 @@ class LiveTransport:
         *,
         slot_uid: str | None = None,
         instance_generation: int | None = None,
+        saved_in_process: bool = False,
     ) -> dict[str, Any]:
         """Acknowledge an in-process save, invalidate caches, and keep the PID."""
 
@@ -4910,7 +4913,10 @@ class LiveTransport:
                 )
             slot_uid = slot_uid or resolved_slot_uid
             instance_generation = instance_generation or generation
-            state_key = (host_target, slot_uid, 0)
+            # P133: 乐器轨在 _state_signatures / _apply_manifest_hot_updates 中以
+            # ("track", track_uid, 0) 为键（不含 ":source" 后缀），统一键名避免缓存永不命中。
+            sig_uid = owner_uid if host_target == "track" else slot_uid
+            state_key = (host_target, sig_uid, 0)
             try:
                 src_stat = source.resolve().stat()
                 source_sig: tuple[str, int, int] | None = (
@@ -4922,7 +4928,18 @@ class LiveTransport:
                 source_sig = None
             with self._session_lock:
                 previous_signature = self._manifest_state_signatures.get(state_key)
-            if (
+            if saved_in_process:
+                # P133: 关窗时同一活进程刚执行 saveState 写出磁盘文件，无需再把大状态回推给主线程。
+                loaded = {
+                    "ok": True,
+                    "already_synced": True,
+                    "saved_in_process": True,
+                    "path": str(source.resolve()),
+                }
+                if source_sig is not None:
+                    with self._session_lock:
+                        self._manifest_state_signatures[state_key] = source_sig
+            elif (
                 source_sig is not None
                 and previous_signature == source_sig
             ):
