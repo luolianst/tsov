@@ -126,7 +126,7 @@ def test_host_client_offline_bounce_rpc_contract(monkeypatch):
             "bit_depth": 24,
             "tracks": [0, 2],
         },
-        "timeout": 180.0,
+        "timeout": 600.0,
     }
 
 
@@ -698,6 +698,7 @@ def test_live_editor_watch_persists_once_after_close(web_env, monkeypatch):
             "track": 0,
             "fx_index": 0,
             "state_path": str(web_env["out_dir"] / "editor.state"),
+            "saved_in_process": False,
         }
     ]
 

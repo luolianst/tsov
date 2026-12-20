@@ -118,7 +118,7 @@ def test_freeze_track_uses_injected_project_root(monkeypatch):
             }
 
         monkeypatch.setattr("tsov.host.freeze.render_freeze_asset", fake_freeze)
-        store = ProjectStore(ws, allow_write=True)
+        store = ProjectStore(ws, allow_write=True, web_guard="off")
 
         async def case():
             async with _client(store) as session:
@@ -183,7 +183,7 @@ def test_mcp_open_editor_applies_completed_state_instead_of_early_return(monkeyp
         _write_score(root / "score.json", _vst_score(plugin))
         worker = _FakeWorker(plugin, state, close=True)
         _install_fake_worker(monkeypatch, worker)
-        store = ProjectStore(ws, allow_write=True)
+        store = ProjectStore(ws, allow_write=True, web_guard="off")
 
         async def case():
             async with _client(store) as session:
@@ -220,7 +220,7 @@ def test_pending_editor_flushes_before_next_project_read(monkeypatch):
         _write_score(root / "score.json", _vst_score(plugin))
         worker = _FakeWorker(plugin, state, close=False)
         _install_fake_worker(monkeypatch, worker)
-        store = ProjectStore(ws, allow_write=True)
+        store = ProjectStore(ws, allow_write=True, web_guard="off")
 
         async def case():
             async with _client(store) as session:
@@ -348,7 +348,7 @@ def test_heavy_mcp_injects_budget_controls_and_editor_schema(monkeypatch):
         monkeypatch.setattr(tc, "tool_analyze_levels", fake_analyze)
         monkeypatch.setenv("TSOV_MCP_RENDER_BUDGET", "7")
         before = time.monotonic()
-        store = ProjectStore(ws, allow_write=True)
+        store = ProjectStore(ws, allow_write=True, web_guard="off")
 
         async def case():
             async with _client(store) as session:
