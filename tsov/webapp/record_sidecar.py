@@ -77,7 +77,9 @@ class RecordSidecar:
             target.parent.mkdir(parents=True, exist_ok=True)
             out_dir = project.root.parent / ".tsov-record"
             out_dir.mkdir(parents=True, exist_ok=True)
-            manifest = out_dir / f"{project.name}-{uuid.uuid4().hex[:8]}.json"
+            # P138：manifest 文件名只用 ASCII（同 live_transport：tsov-host 的 argv 在
+            # Windows 上按 ANSI 读取，中文项目名会乱码 → manifest not found）。
+            manifest = out_dir / f"rec-{uuid.uuid4().hex[:8]}.json"
             manifest.write_text("[]", encoding="utf-8")
             client = HostClient(
                 manifest,

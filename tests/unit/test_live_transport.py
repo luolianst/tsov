@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1552,3 +1553,39 @@ def test_restart_for_block_size_preserves_sync_callback_and_selected_map(tmp_pat
     assert proj._live_bridge is not None
     assert proj._live_bridge._selected_tracks == (1,)
     assert [t["name"] for t in client.loads[-1]["tracks"]] == ["melody"]
+
+
+# ---------------- P138：中文工程名 manifest 路径 + 空工程提示 ----------------
+
+
+def test_p138_live_manifest_filename_stays_ascii_for_non_ascii_project(tmp_path, monkeypatch):
+    """tsov-host 的 C++ main 在 Windows 上按 ANSI 读 argv：manifest 文件名必须纯 ASCII。"""
+
+    import tsov.webapp.live_transport as live_transport_mod
+
+    recorded: list[Path] = []
+
+    class _FakeHostClient:
+        def __init__(self, manifest, **_kwargs):
+            recorded.append(Path(manifest))
+
+        def start(self):
+            raise RuntimeError("fake host unavailable")
+
+        def stop(self):
+            return None
+
+    monkeypatch.setattr(live_transport_mod, "HostClient", _FakeHostClient)
+    project = SimpleNamespace(name="狂欢曲重录", root=tmp_path / "狂欢曲重录")
+    transport = LiveTransport(EventBus())
+    with pytest.raises(RuntimeError, match="fake host unavailable"):
+        transport._start_sidecar(
+            project,
+            tracks=[{"type": "audio", "path": "x.wav", "name": "录音"}],
+            buses=[],
+            master_effects=[],
+            selected=[0],
+        )
+    assert recorded, "HostClient 未被构造"
+    assert recorded[0].name.isascii(), recorded[0].name
+    assert recorded[0].parent.name == ".tsov-live"

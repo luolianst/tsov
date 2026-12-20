@@ -29,6 +29,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 namespace
@@ -37,6 +38,25 @@ void line(const juce::String& text)
 {
     std::cout << text << std::endl;
 }
+
+#if defined(_WIN32)
+// P138：Windows 上 main(int, char**) 的 argv 是 ANSI/GBK 字节，juce::String 按 UTF-8
+// 解读会把中文路径变成乱码（manifest not found）。改用宽字符命令行还原 Unicode 参数。
+std::vector<juce::String> commandLineArguments()
+{
+    std::vector<juce::String> args;
+    int count = 0;
+    LPWSTR* wideArgs = CommandLineToArgvW(GetCommandLineW(), &count);
+    if (wideArgs != nullptr)
+    {
+        args.reserve((size_t) count);
+        for (int i = 0; i < count; ++i)
+            args.emplace_back(juce::String(wideArgs[i]));
+        LocalFree(wideArgs);
+    }
+    return args;
+}
+#endif
 
 struct ScopedPluginCacheCleanup
 {
@@ -5974,46 +5994,57 @@ int main(int argc, char** argv)
     int inputChannels = 0;
     int testNote = 60;
 
-    for (int i = 1; i < argc; ++i)
+#if defined(_WIN32)
+    const std::vector<juce::String> args = commandLineArguments();
+    const int argCount = (int) args.size();
+#else
+    std::vector<juce::String> args;
+    args.reserve((size_t) argc);
+    for (int i = 0; i < argc; ++i)
+        args.emplace_back(juce::String::fromUTF8(argv[i]));
+    const int argCount = argc;
+#endif
+
+    for (int i = 1; i < argCount; ++i)
     {
-        const std::string arg(argv[i]);
+        const juce::String& arg = args[(size_t) i];
         if (arg == "--selftest") selfTest = true;
         else if (arg == "--list-devices") devices = true;
         else if (arg == "--run") run = true;
         else if (arg == "--scan-vst3") scanVst3Flag = true;
-        else if (arg == "--plugin-test" && i + 1 < argc) pluginTestPath = juce::String(argv[++i]);
-        else if (arg == "--plugin-live" && i + 1 < argc)
+        else if (arg == "--plugin-test" && i + 1 < argCount) pluginTestPath = args[(size_t) ++i];
+        else if (arg == "--plugin-live" && i + 1 < argCount)
         {
-            pluginLivePath = juce::String(argv[++i]);
+            pluginLivePath = args[(size_t) ++i];
             run = true;
         }
-        else if (arg == "--plugin-editor" && i + 1 < argc)
-            pluginEditorPath = juce::String(argv[++i]);
-        else if (arg == "--mix-test" && i + 1 < argc)
-            mixTestPath = juce::String(argv[++i]);
-        else if (arg == "--mix-manifest" && i + 1 < argc) mixManifestPath = juce::String(argv[++i]);
-        else if (arg == "--record" && i + 1 < argc) recordPath = juce::String(argv[++i]);
-        else if (arg == "--state" && i + 1 < argc) statePath = juce::String(argv[++i]);
-        else if (arg == "--tracks" && i + 1 < argc) mixTracks = std::stoi(argv[++i]);
-        else if (arg == "--mix-gain" && i + 1 < argc) mixGain = std::stod(argv[++i]);
-        else if (arg == "--crash-after" && i + 1 < argc) crashAfter = std::stod(argv[++i]);
+        else if (arg == "--plugin-editor" && i + 1 < argCount)
+            pluginEditorPath = args[(size_t) ++i];
+        else if (arg == "--mix-test" && i + 1 < argCount)
+            mixTestPath = args[(size_t) ++i];
+        else if (arg == "--mix-manifest" && i + 1 < argCount) mixManifestPath = args[(size_t) ++i];
+        else if (arg == "--record" && i + 1 < argCount) recordPath = args[(size_t) ++i];
+        else if (arg == "--state" && i + 1 < argCount) statePath = args[(size_t) ++i];
+        else if (arg == "--tracks" && i + 1 < argCount) mixTracks = std::stoi(args[(size_t) ++i].toStdString());
+        else if (arg == "--mix-gain" && i + 1 < argCount) mixGain = std::stod(args[(size_t) ++i].toStdString());
+        else if (arg == "--crash-after" && i + 1 < argCount) crashAfter = std::stod(args[(size_t) ++i].toStdString());
         else if (arg == "--serve") serve = true;
-        else if (arg == "--port" && i + 1 < argc) ipcPort = std::stoi(argv[++i]);
+        else if (arg == "--port" && i + 1 < argCount) ipcPort = std::stoi(args[(size_t) ++i].toStdString());
         else if (arg == "--monitor") monitorInput = true;
-        else if (arg == "--input-channels" && i + 1 < argc) inputChannels = std::stoi(argv[++i]);
-        else if (arg == "--device" && i + 1 < argc)
+        else if (arg == "--input-channels" && i + 1 < argCount) inputChannels = std::stoi(args[(size_t) ++i].toStdString());
+        else if (arg == "--device" && i + 1 < argCount)
         {
-            const std::string value(argv[++i]);
+            const juce::String value = args[(size_t) ++i];
             if (value == "null") nullDevice = true;
-            else deviceSubstring = juce::String(value);
+            else deviceSubstring = value;
         }
-        else if (arg == "--device-type" && i + 1 < argc) deviceTypeSubstring = juce::String(argv[++i]);
-        else if (arg == "--duration" && i + 1 < argc) duration = std::stod(argv[++i]);
-        else if (arg == "--tone" && i + 1 < argc) toneHz = std::stod(argv[++i]);
-        else if (arg == "--gain" && i + 1 < argc) gain = std::stod(argv[++i]);
-        else if (arg == "--sample-rate" && i + 1 < argc) sampleRate = std::stod(argv[++i]);
-        else if (arg == "--block-size" && i + 1 < argc) blockSize = std::stoi(argv[++i]);
-        else if (arg == "--note" && i + 1 < argc) testNote = std::stoi(argv[++i]);
+        else if (arg == "--device-type" && i + 1 < argCount) deviceTypeSubstring = args[(size_t) ++i];
+        else if (arg == "--duration" && i + 1 < argCount) duration = std::stod(args[(size_t) ++i].toStdString());
+        else if (arg == "--tone" && i + 1 < argCount) toneHz = std::stod(args[(size_t) ++i].toStdString());
+        else if (arg == "--gain" && i + 1 < argCount) gain = std::stod(args[(size_t) ++i].toStdString());
+        else if (arg == "--sample-rate" && i + 1 < argCount) sampleRate = std::stod(args[(size_t) ++i].toStdString());
+        else if (arg == "--block-size" && i + 1 < argCount) blockSize = std::stoi(args[(size_t) ++i].toStdString());
+        else if (arg == "--note" && i + 1 < argCount) testNote = std::stoi(args[(size_t) ++i].toStdString());
         else if (arg == "--version")
         {
             line("tsov-host 0.1.0 (JUCE " + juceVersion() + ")");
@@ -6026,7 +6057,7 @@ int main(int argc, char** argv)
         }
         else
         {
-            std::cerr << "unknown argument: " << arg << std::endl;
+            std::cerr << "unknown argument: " << arg.toStdString() << std::endl;
             printUsage();
             return 2;
         }

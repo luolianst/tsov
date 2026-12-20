@@ -44,6 +44,11 @@ target_link_libraries(tsov_host PRIVATE
     juce::juce_recommended_config_flags
     juce::juce_recommended_lto_flags)
 
+if(WIN32)
+    # P138：CommandLineToArgvW（Unicode argv 解析）
+    target_link_libraries(tsov_host PRIVATE shell32)
+endif()
+
 set_target_properties(tsov_host PROPERTIES
     OUTPUT_NAME "tsov-host"
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

@@ -2506,7 +2506,9 @@ class LiveTransport:
     ) -> tuple[HostClient, Path, str]:
         out_dir = project.root.parent / ".tsov-live"
         out_dir.mkdir(parents=True, exist_ok=True)
-        manifest = out_dir / f"{project.name}-{uuid.uuid4().hex[:8]}.json"
+        # P138：文件名保持纯 ASCII——tsov-host 的 C++ main 在 Windows 上拿 ANSI/GBK argv，
+        # 中文项目名进路径会被误读成乱码 → "manifest load failed: manifest not found"。
+        manifest = out_dir / f"manifest-{uuid.uuid4().hex[:8]}.json"
         self._write_manifest_atomic(
             manifest,
             self._manifest_document(tracks, master_effects, buses),

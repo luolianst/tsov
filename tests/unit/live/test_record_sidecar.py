@@ -84,3 +84,20 @@ def test_record_sidecar_rejects_second_start(tmp_path, monkeypatch):
             side.start(project, project.root / "b.wav", device="GP-50")
     finally:
         side.close()
+
+
+def test_p138_record_sidecar_manifest_filename_is_ascii_for_cjk_project(tmp_path, monkeypatch):
+    """中文项目名不得进 manifest 文件名（tsov-host argv 在 Windows 上按 ANSI 读取）。"""
+
+    FakeClient.instances.clear()
+    monkeypatch.setattr(rs, "HostClient", FakeClient)
+    project = SimpleNamespace(name="狂欢曲重录", root=tmp_path / "projects" / "狂欢曲重录")
+    project.root.mkdir(parents=True)
+    side = rs.RecordSidecar()
+    try:
+        side.start(project, project.root / "a.wav", device="GP-50")
+        manifest_name = FakeClient.instances[0].manifest.name
+        assert manifest_name.isascii(), manifest_name
+        assert manifest_name.startswith("rec-")
+    finally:
+        side.close()
