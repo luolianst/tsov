@@ -1795,7 +1795,9 @@ class LiveTransport:
                 "master_effects": master_effect_identities,
             }
         if not selected:
-            raise LiveUnsupported("工程没有可实时播放的 MIDI 轨")
+            raise LiveUnsupported(
+                "工程里还没有可播放的内容（空轨不发声）——先写音符、导入音频或录一段"
+            )
         return tracks, selected
 
     def _device_types(self) -> list[str]:

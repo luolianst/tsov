@@ -1589,3 +1589,13 @@ def test_p138_live_manifest_filename_stays_ascii_for_non_ascii_project(tmp_path,
     assert recorded, "HostClient 未被构造"
     assert recorded[0].name.isascii(), recorded[0].name
     assert recorded[0].parent.name == ".tsov-live"
+
+
+def test_p138_empty_project_play_error_mentions_playable_content(tmp_path):
+    transport = LiveTransport(EventBus())
+    project = _Project(
+        Score(tracks=[Track(name="melody", instrument=Instrument(program="piano"), notes=[])]),
+        tmp_path,
+    )
+    with pytest.raises(LiveUnsupported, match="还没有可播放的内容"):
+        transport._manifest_for(project)
