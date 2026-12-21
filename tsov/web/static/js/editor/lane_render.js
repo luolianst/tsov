@@ -67,7 +67,7 @@ export function createLane(descriptor) {
     const [lo, hi] = descriptor.range();
     const cBg = css('--bg-elev') || '#fff';
     const cGrid = css('--border') || '#ccc';
-    const cLine = css('--accent') || '#333';
+    const cLine = css('--accent-ink') || '#333';
     const cText = css('--muted') || '#666';
     const cHead = css('--text') || '#111';
 
@@ -141,7 +141,7 @@ export function createLane(descriptor) {
     const [lo, hi] = descriptor.range();
     const cBg = css('--bg-elev') || '#fff';
     const cGrid = css('--border') || '#ccc';
-    const cBar = css('--accent') || '#333';
+    const cBar = css('--accent-ink') || '#333';
     const cText = css('--muted') || '#666';
     const cHead = css('--text') || '#111';
     ctx.fillStyle = cBg;

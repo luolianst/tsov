@@ -109,3 +109,31 @@ def test_theme_js_ten_non_red_track_colors_and_scale_exports():
     assert "themeName()" in state_js
     assert "uiScale()" in state_js
     assert "trackColors()" in state_js
+
+
+def test_preview_theme_tokens_and_labels():
+    css = (STATIC_DIR / "css" / "app.css").read_text(encoding="utf-8")
+    js = (STATIC_DIR / "js" / "theme.js").read_text(encoding="utf-8")
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    light, dark = css.split(':root[data-theme="dark"]', 1)
+    for token, light_value, dark_value in (
+        ("--bg", "#ECE9E0", "#0A0B0D"),
+        ("--accent", "#B4F514", "#3864FF"),
+        ("--accent-ink", "#466D00", "#84A2FF"),
+    ):
+        assert f"{token}: {light_value}" in light
+        assert f"{token}: {dark_value}" in dark
+    assert "rollBg: '#ECE9E0'" in js
+    assert "rollBg: '#0A0B0D'" in js
+    assert "LIGHT · LIME" in html and "DARK · KLEIN" in html
+    assert ".rec-btn.recording { background: var(--err);" in css
+
+
+def test_preview_theme_native_controls_and_active_tabs():
+    css = (STATIC_DIR / "css" / "app.css").read_text(encoding="utf-8")
+    assert "color-scheme: light" in css and "color-scheme: dark" in css
+    assert "scrollbar-color: var(--border-strong) var(--bg-sunken)" in css
+    assert 'input[type="checkbox"], input[type="radio"] { accent-color: var(--accent-ink); }' in css
+    assert "#btn-play:not(.playing):not(:disabled)" in css
+    assert "#btn-play.playing { background: var(--text);" in css
+    assert ".sp-tab.active::after, .dock-tab.active::after" in css

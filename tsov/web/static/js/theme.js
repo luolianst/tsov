@@ -1,29 +1,29 @@
-/* theme.js —— UI v2.1 母版色板（10 色非红轨道色板 + 浅色默认/深色石墨 + UI 缩放）
+/* theme.js —— LIGHT · LIME / DARK · KLEIN（10 色轨道色板 + UI 缩放）
    canvas 绘制读这里（与 app.css 的 CSS 变量同源）；主题切换 = html[data-theme] */
 
 export const TRACK_COLORS_LIGHT = [
-  '#2563EB', // Cobalt Blue
-  '#0D9488', // Teal
-  '#A16207', // Gold Ochre
-  '#7C3AED', // Violet
-  '#059669', // Emerald
-  '#0284C7', // Sky Cyan
-  '#65A30D', // Olive Moss
-  '#9333EA', // Orchid
-  '#475569', // Cool Slate
-  '#0F766E', // Deep Pine
+  '#3869A8', // Blue
+  '#337C79', // Teal
+  '#886735', // Ochre
+  '#705F9D', // Violet
+  '#478063', // Green
+  '#367D9B', // Cyan
+  '#65803A', // Olive
+  '#835F89', // Orchid
+  '#475569', // Slate
+  '#286E65', // Pine
 ];
 export const TRACK_COLORS_DARK = [
-  '#60A5FA',
-  '#2DD4BF',
-  '#FACC15',
-  '#A78BFA',
-  '#34D399',
-  '#38BDF8',
-  '#A3E635',
-  '#C084FC',
-  '#94A3B8',
-  '#5EEAD4',
+  '#6998E5',
+  '#59AFA7',
+  '#C6A367',
+  '#9A89D0',
+  '#69AA86',
+  '#57A9CE',
+  '#9CB65D',
+  '#B28BB4',
+  '#91A1B7',
+  '#62B8AC',
 ];
 
 export const UI_SCALES = [0.9, 1, 1.15, 1.3];
@@ -66,11 +66,11 @@ export function trackColorFor(track, fallbackIdx = 0) {
 
 const P = {
   light: {
-    rollBg: '#FAFAF8', rowWhite: '#FFFFFF', rowBlack: '#F1F1EE',
-    barLine: '#C9C9C5', beatLine: '#ECECEA',
-    keyWhite: '#F1F1EE', keyBlack: '#3B3B38', keySep: '#E3E3DF', keyLabel: '#9B9B96',
-    rulerBg: '#F3F3F0', rulerText: '#5F5F5C', rulerTick: '#C9C9C5', rulerBar: '#3B3B38',
-    playhead: '#D93A2B', loopFill: '#141414', loopBar: '#3B3B38', selStroke: '#141414',
+    rollBg: '#ECE9E0', rowWhite: '#F5F2EA', rowBlack: '#E4E1D7',
+    barLine: '#B7B5A9', beatLine: '#DCD9CF',
+    keyWhite: '#E4E1D7', keyBlack: '#35382E', keySep: '#C9C6BA', keyLabel: '#626559',
+    rulerBg: '#E4E1D7', rulerText: '#53564C', rulerTick: '#B7B5A9', rulerBar: '#35382E',
+    playhead: '#4F7D00', loopFill: '#35382E', loopBar: '#515348', selStroke: '#111216',
     noteStroke: 'rgba(20,20,20,0.45)',
     diffDelFill: 'rgba(179,39,30,0.16)', diffDelStroke: 'rgba(179,39,30,0.75)',
     diffAddFill: '#2E7D4F', diffAddStroke: '#2E7D4F',
@@ -80,14 +80,14 @@ const P = {
     ghostFillCreate: 'rgba(46,125,79,0.22)', ghostStrokeCreate: '#2E7D4F',
     residual: 'rgba(20,20,20,0.35)',
     segPhrase: 'rgba(217,58,43,0.22)', segPause: 'rgba(20,20,20,0.10)', segBreath: 'rgba(20,20,20,0.05)',
-    selSoft: '#E9E9E5', panelBg: '#FAFAF8', laneLabel: '#9B9B96',
+    selSoft: '#DDE5C6', panelBg: '#ECE9E0', laneLabel: '#686B60',
   },
   dark: {
-    rollBg: '#1D1F21', rowWhite: '#212325', rowBlack: '#17181A',
-    barLine: '#383C40', beatLine: '#282B2E',
-    keyWhite: '#E9EBEC', keyBlack: '#101112', keySep: '#33373B', keyLabel: '#6B737A',
-    rulerBg: '#232527', rulerText: '#9AA2A8', rulerTick: '#383C40', rulerBar: '#6B737A',
-    playhead: '#FF5040', loopFill: '#E9EBEC', loopBar: '#9AA2A8', selStroke: '#E9EBEC',
+    rollBg: '#0A0B0D', rowWhite: '#101216', rowBlack: '#0D1015',
+    barLine: '#303641', beatLine: '#1B2029',
+    keyWhite: '#ECE9E2', keyBlack: '#08090B', keySep: '#303641', keyLabel: '#818A98',
+    rulerBg: '#101216', rulerText: '#A6ADB8', rulerTick: '#303641', rulerBar: '#818A98',
+    playhead: '#648CFF', loopFill: '#ECE9E2', loopBar: '#A6ADB8', selStroke: '#ECE9E2',
     noteStroke: 'rgba(0,0,0,0.5)',
     diffDelFill: 'rgba(255,80,64,0.22)', diffDelStroke: 'rgba(255,80,64,0.85)',
     diffAddFill: '#3FBF8F', diffAddStroke: '#3FBF8F',
@@ -97,7 +97,7 @@ const P = {
     ghostFillCreate: 'rgba(63,191,143,0.25)', ghostStrokeCreate: '#3FBF8F',
     residual: 'rgba(233,235,236,0.30)',
     segPhrase: 'rgba(255,80,64,0.30)', segPause: 'rgba(233,235,236,0.12)', segBreath: 'rgba(233,235,236,0.06)',
-    selSoft: '#26292C', panelBg: '#212325', laneLabel: '#6B737A',
+    selSoft: '#1C2947', panelBg: '#101216', laneLabel: '#818A98',
   },
 };
 

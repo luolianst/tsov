@@ -97,6 +97,8 @@ export const EN = {
   '每轨 MIDI（midi-stems/）': 'Per-track MIDI (midi-stems/)',
   '每轨 stems（stems/<轨>.wav）': 'Per-track stems (stems/<track>.wav)',
   '浅色（默认）': 'Light (default)',
+  'LIGHT · LIME（默认）': 'LIGHT · LIME (default)',
+  'DARK · KLEIN': 'DARK · KLEIN',
   '测试连接': 'Test connection',
   '深色': 'Dark',
   '混音 master（mix.wav）': 'Mix master (mix.wav)',
