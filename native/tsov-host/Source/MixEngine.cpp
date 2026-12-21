@@ -1243,22 +1243,35 @@ bool MixEngine::openDevice(juce::String& error)
 
         auto* type = deviceManager.getCurrentDeviceTypeObject();
         juce::String wanted;
-        if (type != nullptr && cfg.deviceSubstring.isNotEmpty())
+        if (type != nullptr)
         {
             type->scanForDevices();
-            for (const auto& name : type->getDeviceNames(false))
+            if (cfg.deviceSubstring.isNotEmpty())
             {
-                if (name.containsIgnoreCase(cfg.deviceSubstring))
+                for (const auto& name : type->getDeviceNames(false))
                 {
-                    wanted = name;
-                    break;
+                    if (name.containsIgnoreCase(cfg.deviceSubstring))
+                    {
+                        wanted = name;
+                        break;
+                    }
+                }
+                if (wanted.isEmpty())
+                {
+                    error = "output device not found: " + cfg.deviceSubstring;
+                    deviceManager.closeAudioDevice();
+                    return false;
                 }
             }
-            if (wanted.isEmpty())
+            else
             {
-                error = "output device not found: " + cfg.deviceSubstring;
-                deviceManager.closeAudioDevice();
-                return false;
+                // No explicit device (portable / no GP-50): pick the system default output for this device type
+                const auto outputs = type->getDeviceNames(false);
+                if (! outputs.isEmpty())
+                {
+                    const auto defaultIndex = juce::jlimit(0, outputs.size() - 1, type->getDefaultDeviceIndex(false));
+                    wanted = outputs[defaultIndex];
+                }
             }
         }
 

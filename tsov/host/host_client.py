@@ -29,7 +29,7 @@ class HostClient:
         *,
         host: str | Path | None = None,
         port: int = 8765,
-        device: str = "GP-50",
+        device: str = "",
         device_type: str = "Exclusive",
         sample_rate: float = 48000.0,
         block_size: int = 128,
@@ -63,7 +63,10 @@ class HostClient:
             "--mix-manifest", str(self.manifest),
             "--serve",
             "--port", str(self.port),
-            "--device", self.device,
+        ]
+        if self.device:
+            cmd += ["--device", self.device]
+        cmd += [
             "--device-type", self.device_type,
             "--sample-rate", str(self.sample_rate),
             "--block-size", str(self.block_size),
@@ -482,7 +485,7 @@ def _main() -> int:
     parser.add_argument("--duration", type=float, default=3.0)
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--device", default="GP-50")
+    parser.add_argument("--device", default="")
     parser.add_argument("--device-type", default="Exclusive")
     args = parser.parse_args()
 

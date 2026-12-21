@@ -1599,3 +1599,58 @@ def test_p138_empty_project_play_error_mentions_playable_content(tmp_path):
     )
     with pytest.raises(LiveUnsupported, match="还没有可播放的内容"):
         transport._manifest_for(project)
+
+
+def test_host_client_defaults_to_system_output_device():
+    """便携包/干净机没有 GP-50：HostClient 默认设备应为空串（由 tsov-host 选系统默认设备）。"""
+    assert HostClient("manifest.json").device == ""
+
+
+def test_start_sidecar_default_device_and_fallback(monkeypatch, tmp_path):
+    """未设 TSOV_LIVE_DEVICE → 传空设备；显式设备不存在 → 自动回落空设备再试。"""
+    import tsov.webapp.live_transport as live_transport_mod
+
+    seen_devices: list[str] = []
+
+    class _FakeHostClient:
+        def __init__(self, manifest, **kwargs):
+            self.device = str(kwargs.get("device") or "")
+            self.device_type = kwargs.get("device_type")
+            self.info = {"sampleRate": 44100.0}
+            seen_devices.append(self.device)
+
+        def start(self):
+            if self.device:
+                raise RuntimeError(f"manifest load failed: output device not found: {self.device}")
+
+        def load_graph(self, graph, revision=0):
+            self.graph = graph
+            return {"ok": True}
+
+        def stop(self):
+            return None
+
+    monkeypatch.setattr(live_transport_mod, "HostClient", _FakeHostClient)
+    monkeypatch.setattr(live_transport_mod.LiveTransport, "_device_types", lambda self: ["Windows Audio"])
+    monkeypatch.delenv("TSOV_LIVE_DEVICE", raising=False)
+    project = _Project(
+        Score(tracks=[Track(name="piano", instrument=Instrument(program="piano"), notes=[_note()])]),
+        tmp_path / "proj",
+    )
+    project.name = "p"
+    transport = LiveTransport(EventBus())
+    tracks = [{"type": "sf2", "name": "piano"}]
+    client, manifest, device_type = transport._start_sidecar(
+        project, tracks=tracks, buses=[], master_effects=[], selected=[0]
+    )
+    assert seen_devices == [""]
+    assert device_type == "Windows Audio"
+    manifest.unlink(missing_ok=True)
+
+    seen_devices.clear()
+    monkeypatch.setenv("TSOV_LIVE_DEVICE", "NoSuchDeviceXYZ")
+    client, manifest, _ = transport._start_sidecar(
+        project, tracks=tracks, buses=[], master_effects=[], selected=[0]
+    )
+    assert seen_devices == ["NoSuchDeviceXYZ", ""]
+    manifest.unlink(missing_ok=True)

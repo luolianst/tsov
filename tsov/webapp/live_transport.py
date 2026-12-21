@@ -2516,38 +2516,47 @@ class LiveTransport:
             self._manifest_document(tracks, master_effects, buses),
         )
 
-        device = os.environ.get("TSOV_LIVE_DEVICE", "GP-50")
+        # 便携包/干净机无 GP-50：未显式指定 TSOV_LIVE_DEVICE 时用空串让 tsov-host 选系统默认设备；
+        # 若显式指定了设备名但本机不存在（output device not found），自动回落默认设备再试一轮。
+        requested_device = os.environ.get("TSOV_LIVE_DEVICE", "").strip()
+        device_candidates = [requested_device]
+        if requested_device:
+            device_candidates.append("")
         sample_rate = float(os.environ.get("TSOV_LIVE_SAMPLE_RATE", "44100"))
         with self._session_lock:
             block_size = int(self._block_size)
         last_exc: Exception | None = None
         client: HostClient | None = None
-        for device_type in self._device_types():
-            client = HostClient(
-                manifest,
-                port=_free_port(),
-                device=device,
-                device_type=device_type,
-                sample_rate=sample_rate,
-                block_size=block_size,
-            )
-            try:
-                client.start()
-                graph = score_to_graph(
-                    project.score,
-                    sample_rate=float(client.info.get("sampleRate", 44100.0)),
+        for device_index, device in enumerate(device_candidates):
+            for device_type in self._device_types():
+                client = HostClient(
+                    manifest,
+                    port=_free_port(),
+                    device=device,
+                    device_type=device_type,
+                    sample_rate=sample_rate,
+                    block_size=block_size,
                 )
-                graph["tracks"] = [graph["tracks"][index] for index in selected]
-                client.load_graph(graph, revision=0)
-                self._last_loaded_graph = graph
-                return client, manifest, device_type
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
                 try:
-                    client.stop()
-                except Exception:  # noqa: BLE001
-                    pass
-                client = None
+                    client.start()
+                    graph = score_to_graph(
+                        project.score,
+                        sample_rate=float(client.info.get("sampleRate", 44100.0)),
+                    )
+                    graph["tracks"] = [graph["tracks"][index] for index in selected]
+                    client.load_graph(graph, revision=0)
+                    self._last_loaded_graph = graph
+                    return client, manifest, device_type
+                except Exception as exc:  # noqa: BLE001
+                    last_exc = exc
+                    try:
+                        client.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    client = None
+            if device_index + 1 < len(device_candidates):
+                if not (last_exc and "output device not found" in str(last_exc)):
+                    break
         manifest.unlink(missing_ok=True)
         raise last_exc or RuntimeError("live sidecar 启动失败")
 
