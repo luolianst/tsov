@@ -77,3 +77,15 @@ def test_copy_docs_public_keeps_docs_prefix(tmp_path: Path):
     n = mod.copy_docs_public(tmp_path, {"docs/glossary.md"})
     assert n == 1
     assert (tmp_path / "docs" / "glossary.md").is_file()
+
+
+def test_bundle_only_allows_release_host_and_public_docs(tmp_path: Path):
+    mod = _load_make_bundle()
+    assert mod.copy_docs_public(tmp_path, {"docs/tasks/private.md", "docs/archive/old.md"}) == 0
+    host = tmp_path / mod.HOST_EXE
+    host.parent.mkdir(parents=True)
+    host.write_bytes(b"test")
+    mod.gate_stage(tmp_path, set())
+    host.with_suffix(".pdb").touch()
+    with pytest.raises(SystemExit):
+        mod.gate_stage(tmp_path, set())

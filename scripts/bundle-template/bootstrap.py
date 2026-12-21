@@ -121,6 +121,12 @@ def check() -> int:
         print(f"[{'OK' if good else '缺失/失败'}] {label}{(' — ' + extra) if extra else ''}")
 
     mark(BASE_PY.is_file(), "python-base（自带的 Python 运行时）")
+    host = ROOT / "native" / "tsov-host" / "build" / "bin" / "Release" / "tsov-host.exe"
+    if host.is_file():
+        result = _run([str(host), "--selftest", "--device", "null"], timeout=90)
+        mark(result.returncode == 0 and "selftest=ok" in result.stdout, "原生音频宿主自检")
+    else:
+        mark(False, "原生音频宿主 tsov-host.exe")
     mark(VENV_PY.is_file(), "tsov 运行环境（tsov/.venv）")
     mark(GAME_PY.is_file(), "GAME 运行环境（vendor/GAME/.venv）")
 

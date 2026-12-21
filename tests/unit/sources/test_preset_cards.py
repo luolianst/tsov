@@ -108,7 +108,7 @@ def test_preset_card_library_crud_blob_and_safety(tmp_path, monkeypatch):
 
 
 def test_effect_chain_loads_vst3_raw_state_and_param_diff(tmp_path):
-    tal = Path("D:/My Project/the shape of voice/vendor/vst3/TAL-Chorus-LX.vst3")
+    tal = Path(__file__).resolve().parents[3] / "vendor/vst3/TAL-Chorus-LX.vst3"
     if not tal.exists():
         pytest.skip("vendor/vst3/TAL-Chorus-LX.vst3 不存在")
 

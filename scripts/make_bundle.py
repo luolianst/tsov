@@ -38,6 +38,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 TEMPLATE = REPO / "scripts" / "bundle-template"
+HOST_EXE = "native/tsov-host/build/bin/Release/tsov-host.exe"
 DEFAULT_STAGE = Path(os.environ.get("LOCALAPPDATA", "C:/")) / "hermes" / "cache" / "scratch" / "tsov-bundle"
 DESKTOP = Path(os.environ.get("USERPROFILE", "C:/")) / "Desktop"
 
@@ -84,7 +85,7 @@ def git_tracked_files() -> set[str]:
 def copy_docs_public(dst: Path, tracked: set[str]) -> int:
     """docs/ 只复制公开面（git 跟踪）文件到 dst（相对路径原样保留）；返回复制件数。"""
     n = 0
-    for rel in sorted(x for x in tracked if x.startswith("docs/")):
+    for rel in sorted(x for x in tracked if x.startswith("docs/") and not x.startswith(("docs/tasks/", "docs/archive/"))):
         src = REPO / rel
         if not src.is_file():
             print(f"      ⚠ 跟踪文件缺失，跳过：{rel}")
@@ -98,7 +99,7 @@ def copy_docs_public(dst: Path, tracked: set[str]) -> int:
 
 def gate_stage(name_root: Path, tracked: set[str]) -> None:
     """门禁：stage 内（除自带件/运行时外）不得出现非公开面（git 跟踪）文件。"""
-    allowed_extra = {"bootstrap.py", "启动tsov.bat", "使用说明.txt"}
+    allowed_extra = {"bootstrap.py", "启动tsov.bat", "使用说明.txt", HOST_EXE}
     skip_heads = {"python-base", "vendor", "ffmpeg"}
     bad: list[str] = []
     for dirpath, dirnames, filenames in os.walk(name_root):
@@ -300,6 +301,10 @@ def main() -> int:
     stage.mkdir(parents=True, exist_ok=True)
 
     print("[3/6] 复制程序本体 / 引擎 / 文档 …（几 GB，约 2–6 分钟）")
+    if not (REPO / HOST_EXE).is_file():
+        raise SystemExit(f"缺少 {HOST_EXE}，请先构建 Release 宿主")
+    (name_root / HOST_EXE).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO / HOST_EXE, name_root / HOST_EXE)
     tracked = git_tracked_files()
     for d in ROOT_DIRS:
         src = REPO / d

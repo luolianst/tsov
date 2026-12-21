@@ -1,1 +1,5 @@
 *.bat text eol=crlf
+
+/output export-ignore
+/docs/tasks export-ignore
+/docs/archive export-ignore
