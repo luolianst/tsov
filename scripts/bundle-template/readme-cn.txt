@@ -16,8 +16,8 @@ tsov 一键开箱包 v{VERSION}（最小可播包）—— 使用说明
   移动或改名了文件夹：照常双击启动即可，启动器每次会自愈内部路径。
 
 【试试公开示例】
-  docs\assets\carnival\Creation-Carnival.zip 是 16 轨钢琴示例工程。
-  把压缩包里的 Creation-Carnival 文件夹解压到本包 output\ 下，刷新工程列表后打开。
+  本包根目录自带「示例工程-Creation-Carnival.zip」（16 轨钢琴示例工程）。
+  把它解压到本包 output\ 下（得到 output\Creation-Carnival\score.json），刷新工程列表后打开。
   先独听第一轨 Theme A - Piano，再解除独听；试着改一个音再撤销；导出 MIDI / WAV 试听。
 
 【第一次使用：填一个 AI Key（对话/分析功能需要）】
@@ -48,7 +48,8 @@ tsov 一键开箱包 v{VERSION}（最小可播包）—— 使用说明
   tsov\               程序本体（源码 + tsov\.venv 最小运行环境）
   vendor\             音源：FluidSynth 音源 + FluidR3_GM 音色库
   ffmpeg\             音频处理（ffmpeg.exe + ffprobe.exe）
-  docs\               文档（功能表 / 术语表 / 示例工程等）
+  示例工程-Creation-Carnival.zip  公开示例工程（解压到 output\ 后刷新工程列表）
+  docs\               文档（功能表 / 术语表 / 示例素材等）
   licenses\           第三方组件许可与声明（含 THIRD_PARTY_NOTICES.md）
 
 【许可与声明】

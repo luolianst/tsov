@@ -53,6 +53,8 @@ DESKTOP = Path(os.environ.get("USERPROFILE", "C:/")) / "Desktop"
 # 根级白名单（绝不把 .env / output / knowledge / skills / samples / .git 带进去）
 ROOT_DIRS = ["tsov", "vendor", "scripts", "docs", "presets"]
 ROOT_FILES = ["README.md", "README.zh-CN.md", "LICENSE", "CONTRIBUTING.md", "pyproject.toml", ".env.example"]
+SAMPLE_ZIP_REL = "docs/assets/carnival/Creation-Carnival.zip"
+SAMPLE_ZIP_NAME = "示例工程-Creation-Carnival.zip"
 SKIP_DIRNAMES = {"__pycache__", ".pytest_cache", ".ruff_cache", ".git", ".github", "knowledge", "tests"}
 SKIP_FILENAMES = {".env", ".env.local", ".env.production"}
 
@@ -151,7 +153,7 @@ def copy_tracked_prefix(dst: Path, tracked: set[str], prefix: str) -> int:
 def gate_stage(name_root: Path, tracked: set[str]) -> None:
     """门禁：stage 内（除自带件/运行时外）不得出现非公开面（git 跟踪）文件。"""
     allowed_extra = {"bootstrap.py", "启动tsov.bat", "使用说明.txt", HOST_EXE,
-                     "THIRD_PARTY_NOTICES.md", "vendor/README.txt"}
+                     "THIRD_PARTY_NOTICES.md", "vendor/README.txt", SAMPLE_ZIP_NAME}
     skip_heads = {"python-base", "vendor", "ffmpeg"}
     bad: list[str] = []
     for dirpath, dirnames, filenames in os.walk(name_root):
@@ -540,16 +542,21 @@ def verify_zip_bat(out: Path, folder: str) -> None:
         entry = None
         for i in zf.infolist():
             n = i.filename
-            try:
-                n = n.encode("cp437").decode("gbk")  # bsdtar 中文名无 UTF-8 标志
-            except Exception:
-                pass
             if n == f"{folder}/启动tsov.bat":
+                entry = i
+                break
+            try:
+                alt = n.encode("cp437").decode("gbk")  # 兼容旧 bsdtar 无 UTF-8 标志包
+            except Exception:
+                alt = n
+            if alt == f"{folder}/启动tsov.bat":
                 entry = i
                 break
         if entry is None:
             raise SystemExit(f"zip 预验：包内找不到 {folder}/启动tsov.bat —— 中止交付")
         data = zf.read(entry)
+    if not (entry.flag_bits & 0x800):
+        raise SystemExit("zip 预验：中文文件名缺少 UTF-8 标志（Windows 资源管理器会乱码）—— 中止交付")
     crlf = data.count(b"\r\n")
     if crlf == 0 or data.count(b"\n") - crlf > 0:
         raise SystemExit("zip 预验：包内启动器行尾非法 —— 中止交付")
@@ -557,21 +564,20 @@ def verify_zip_bat(out: Path, folder: str) -> None:
 
 
 def make_zip(stage: Path, folder: str, out: Path) -> None:
+    """用 Python zipfile 打包（UTF-8 文件名自动带 0x800 标志，Windows 资源管理器中文不乱码）。
+
+    旧版用 Windows bsdtar 生成的 zip 中文名无 UTF-8 标志，资源管理器按 ANSI 解码会显示乱码
+    （如「启动tsov.bat」显示成残名、「使用说明.txt」显示成 `'  __  .txt`）——改走 zipfile。
+    """
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
         out.unlink()
-    bsdtar = Path("C:/WINDOWS/system32/tar.exe")
-    if bsdtar.is_file():
-        print(f"[zip] bsdtar → {out}")
-        r = subprocess.run([str(bsdtar), "-a", "-c", "-f", str(out), "-C", str(stage), folder])
-        if r.returncode == 0 and out.is_file():
-            return
-        print("[zip] bsdtar 失败，退回 zipfile …")
-    print(f"[zip] zipfile(压缩级 1) → {out}（较慢，请耐心）")
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+    print(f"[zip] zipfile(deflate level 1, UTF-8) → {out}")
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True) as zf:
         root = stage / folder
         for dirpath, dirnames, filenames in os.walk(root):
-            for fn in filenames:
+            dirnames.sort()
+            for fn in sorted(filenames):
                 p = Path(dirpath) / fn
                 zf.write(p, p.relative_to(stage).as_posix())
 
@@ -625,7 +631,11 @@ def main() -> int:
     (name_root / "使用说明.txt").write_text(
         (TEMPLATE / "readme-cn.txt").read_text(encoding="utf-8").replace("{VERSION}", version),
         encoding="utf-8")
-    print("      ✓ 启动器 / 使用说明 / bootstrap")
+    sample_zip = REPO / SAMPLE_ZIP_REL
+    if not sample_zip.is_file():
+        raise SystemExit(f"缺少公开示例工程压缩包：{SAMPLE_ZIP_REL}")
+    shutil.copy2(sample_zip, name_root / SAMPLE_ZIP_NAME)
+    print(f"      ✓ 启动器 / 使用说明 / bootstrap / 示例工程（{SAMPLE_ZIP_NAME}）")
 
     print("[4/7] 自带运行时：python-base + ffmpeg + 最小 venv …")
     base_src = locate_base_python()
