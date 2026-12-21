@@ -97,16 +97,25 @@ def fixup() -> None:
         except OSError:
             pass
     _ensure_standard_python(VENV)
-    # GAME venv：基座指向 + 接线（让它能看到主 venv 的 torch 等）
-    _rewrite_home(GAME_VENV / "pyvenv.cfg", base)
-    _write_if_changed(GAME_VENV / "Lib" / "site-packages" / "tsovvenv.pth",
-                      str(VENV / "Lib" / "site-packages") + "\n")
-    _ensure_standard_python(GAME_VENV)
+    # GAME venv：基座指向 + 接线（让它能看到主 venv 的 torch 等）；最小可播包不含 GAME 时跳过
+    if GAME_VENV.is_dir():
+        _rewrite_home(GAME_VENV / "pyvenv.cfg", base)
+        _write_if_changed(GAME_VENV / "Lib" / "site-packages" / "tsovvenv.pth",
+                          str(VENV / "Lib" / "site-packages") + "\n")
+        _ensure_standard_python(GAME_VENV)
+
+
+def _clean_env() -> dict[str, str]:
+    """去掉外部 Python 环境变量，避免宿主机器上的 PYTHONPATH 等污染便携包。"""
+    env = dict(os.environ)
+    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "PYTHONSTARTUP"):
+        env.pop(key, None)
+    return env
 
 
 def _run(cmd: list[str], timeout: float = 120.0) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                          errors="replace", timeout=timeout, cwd=str(ROOT))
+                          errors="replace", timeout=timeout, cwd=str(ROOT), env=_clean_env())
 
 
 def check() -> int:
@@ -128,15 +137,23 @@ def check() -> int:
     else:
         mark(False, "原生音频宿主 tsov-host.exe")
     mark(VENV_PY.is_file(), "tsov 运行环境（tsov/.venv）")
-    mark(GAME_PY.is_file(), "GAME 运行环境（vendor/GAME/.venv）")
+    if GAME_PY.is_file():
+        mark(True, "GAME 运行环境（vendor/GAME/.venv）")
+    else:
+        print("[跳过] GAME 运行环境（最小可播包不含转录引擎）")
 
     if VENV_PY.is_file():
         r = _run([str(VENV_PY), "-c", "import tsov; print(tsov.__file__)"])
         loc = (r.stdout or "").strip()
         in_root = bool(loc) and loc.lower().startswith(str(ROOT).lower())
         mark(r.returncode == 0 and in_root, "tsov 包导入", (loc or r.stderr.strip())[:200])
-        r = _run([str(VENV_PY), "-c", "import torch; print(torch.__version__, '| CUDA:', torch.cuda.is_available())"], timeout=300)
-        mark(r.returncode == 0, "torch（转录/渲染依赖）", (r.stdout.strip() or r.stderr.strip())[:200])
+        r = _run([str(VENV_PY), "-c", "import tsov.webapp.app as a; print('routes', len(a.ROUTE_MODULES))"], timeout=120)
+        mark(r.returncode == 0, "Web 壳导入（FastAPI 路由）", (r.stdout.strip() or r.stderr.strip())[:200])
+        if (VENV / "Lib" / "site-packages" / "torch").is_dir():
+            r = _run([str(VENV_PY), "-c", "import torch; print(torch.__version__, '| CUDA:', torch.cuda.is_available())"], timeout=300)
+            mark(r.returncode == 0, "torch（转录/渲染依赖）", (r.stdout.strip() or r.stderr.strip())[:200])
+        else:
+            print("[跳过] torch（最小可播包不含转录/渲染引擎）")
     if GAME_PY.is_file():
         r = _run([str(GAME_PY), "-c", "import torch; print('game → torch', torch.__version__)"], timeout=300)
         mark(r.returncode == 0, "GAME venv 接线（共用主环境 torch）", (r.stdout.strip() or r.stderr.strip())[:200])
@@ -146,12 +163,21 @@ def check() -> int:
         ("FluidSynth 依赖 SDL3.dll", ROOT / "vendor" / "fluidsynth" / "bin" / "SDL3.dll"),
         ("FluidSynth 依赖 sndfile.dll", ROOT / "vendor" / "fluidsynth" / "bin" / "sndfile.dll"),
         ("GM 音色库", ROOT / "vendor" / "soundfonts" / "FluidR3_GM.sf2"),
-        ("RMVPE 模型", ROOT / "vendor" / "RMVPE" / "rmvpe.pt"),
     ]
     for label, p in engine_files:
         mark(p.is_file(), label, f"{p.stat().st_size:,}B" if p.is_file() else str(p))
-    pts = sorted((ROOT / "vendor" / "GAME" / "pretrained").glob("*.pt")) if (ROOT / "vendor" / "GAME" / "pretrained").is_dir() else []
-    mark(len(pts) > 0, "GAME 权重（pretrained/*.pt）", f"{len(pts)} 个文件")
+    rmvpe_dir = ROOT / "vendor" / "RMVPE"
+    if rmvpe_dir.is_dir():
+        p = rmvpe_dir / "rmvpe.pt"
+        mark(p.is_file(), "RMVPE 模型", f"{p.stat().st_size:,}B" if p.is_file() else str(p))
+    else:
+        print("[跳过] RMVPE 模型（最小可播包不含哼唱转录）")
+    game_dir = ROOT / "vendor" / "GAME"
+    if game_dir.is_dir():
+        pts = sorted((game_dir / "pretrained").glob("*.pt")) if (game_dir / "pretrained").is_dir() else []
+        mark(len(pts) > 0, "GAME 权重（pretrained/*.pt）", f"{len(pts)} 个文件")
+    else:
+        print("[跳过] GAME 权重（最小可播包不含转录引擎）")
     mark(FFMPEG.is_file(), "ffmpeg（音频处理）")
     mark(FFPROBE.is_file(), "ffprobe（时长探测；缺它跑链报 WinError 2）")
     # git 可选（2026-10-09 打包器审计）：版本回滚/收藏的加分项，缺了其余功能不受影响——信息行不设门禁
@@ -212,7 +238,7 @@ def main(argv: list[str]) -> int:
             port = int(argv[argv.index("--port") + 1])
         except (ValueError, IndexError):
             pass
-    env = dict(os.environ)
+    env = _clean_env()
     env["PATH"] = str(FFMPEG.parent) + os.pathsep + env.get("PATH", "")
     env["PYTHONIOENCODING"] = "utf-8"
     url = f"http://127.0.0.1:{port}"

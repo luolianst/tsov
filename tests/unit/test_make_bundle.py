@@ -89,3 +89,35 @@ def test_bundle_only_allows_release_host_and_public_docs(tmp_path: Path):
     host.with_suffix(".pdb").touch()
     with pytest.raises(SystemExit):
         mod.gate_stage(tmp_path, set())
+
+
+def test_minimal_runtime_closure_is_web_only():
+    """最小运行时闭包不包含 torch/转录/分离/VST3 等重型依赖。"""
+    mod = _load_make_bundle()
+    names = {d.metadata.get("Name", "").lower() for d in mod.minimal_runtime_closure()}
+    for needed in ("fastapi", "uvicorn", "numpy", "soundfile", "pretty_midi", "mcp"):
+        assert needed in names
+    for excluded in ("torch", "transformers", "librosa", "scipy", "dawdreamer",
+                     "audio-separator", "noisereduce", "onnxruntime"):
+        assert excluded not in names
+
+
+def test_vendor_whitelist_gate(tmp_path: Path):
+    mod = _load_make_bundle()
+    for rel in mod.VENDOR_FILES:
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+    (tmp_path / "vendor" / "README.txt").write_text("ok", encoding="utf-8")
+    mod.gate_vendor_minimal(tmp_path)
+    extra = tmp_path / "vendor" / "GAME" / "model.pt"
+    extra.parent.mkdir(parents=True)
+    extra.write_bytes(b"x")
+    with pytest.raises(SystemExit):
+        mod.gate_vendor_minimal(tmp_path)
+
+
+def test_default_paths_stay_inside_repo():
+    mod = _load_make_bundle()
+    assert str(mod.DEFAULT_STAGE).lower().startswith(str(ROOT).lower())
+    assert str(mod.DEFAULT_OUT_DIR).lower().startswith(str(ROOT).lower())

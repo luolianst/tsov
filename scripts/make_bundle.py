@@ -1,34 +1,41 @@
 """打包「tsov 一键开箱包」（Windows / 网盘分发版）——stdlib-only。
 
-产物结构（<name> = tsov-v<version>-win64）：
+产物结构（<name> = tsov-v<version>-win64，最小可播包）：
   <name>/
     启动tsov.bat          双击入口（scripts/bundle-template/start-tsov.bat）
     bootstrap.py          启动引导（搬家修复/自检/起服务；每次启动幂等自愈）
     使用说明.txt
+    THIRD_PARTY_NOTICES.md / licenses/  第三方许可与声明
     python-base/          CPython 运行时（来源 = tsov/.venv 的 pyvenv.cfg home 所指）
-    tsov/                 程序本体（源码 + tsov/.venv 全依赖）
-    vendor/               引擎五件套（FluidSynth / 音色库 / RMVPE / GAME / VST3）
+    tsov/                 程序本体（git 跟踪源码 + 最小闭合运行时 tsov/.venv）
+    vendor/               最小音源：fluidsynth（DLL）+ soundfonts/FluidR3_GM.sf2
+    native/tsov-host/build/bin/Release/tsov-host.exe  原生音频宿主
     scripts/ docs/ README* LICENSE pyproject.toml .env.example
-    ffmpeg/            音频处理（ffmpeg.exe + ffprobe.exe，缺一链路会报 WinError 2）
+    ffmpeg/               音频处理（ffmpeg.exe + ffprobe.exe + LICENSE/README）
 
 用法：
-  python scripts/make_bundle.py                    # 全流程：stage → 修复 → 自检 → zip 到桌面
-  python scripts/make_bundle.py --skip-zip         # 只出 stage 目录（验收/调试用）
+  python scripts/make_bundle.py                    # 全流程：stage → 修复 → 自检 → zip
+  python scripts/make_bundle.py --skip-zip         # 只出 stage（验收/调试用）
   python scripts/make_bundle.py --out <zip 路径>   # 自定义产物路径
-  python scripts/make_bundle.py --keep-stage       # 保留 stage（默认保留，验收后手动清）
+  python scripts/make_bundle.py --stage <目录>     # 自定义 stage 目录
+  python scripts/make_bundle.py --keep-stage       # 保留旧 stage（默认重建）
 
 要点：
 - 白名单复制（根级只带 README/LICENSE/pyproject/.env.example 等），**绝不带 .env**；
 - **docs/ 只复制 git 跟踪（公开面）文件**——工作区里隐身留存的内部过程档案绝不进包；
-- 排除 output/ knowledge/ tests/ handoff.md AGENTS.md .git，及 __pycache__（venv 内部保留 pyc）；
-- 打包前门禁：stage 扫非公开面文件（零容忍）+ 包内 bootstrap.py check（不过则中止）；
-- zip 用 Windows 自带 bsdtar（可打 zip64）；缺失则退回 zipfile。
+- **tsov/ 只复制 git 跟踪源码**；`.venv` 不整包复制，而是按最小运行时闭包从开发 venv 取 46 个发行包
+  （web 壳 + 示例播放/导出所需；不含 torch/转录模型/VST3/分离模型）；
+- **vendor/ 白名单**：仅 fluidsynth/bin 四件 + FluidR3_GM.sf2，其余 AI 引擎与插件模型不进首版包；
+- 排除 output/ knowledge/ tests/ handoff.md AGENTS.md .git，及 __pycache__；
+- 打包前门禁：非公开面文件零容忍 + vendor 白名单 + 本机路径扫描 + 启动器 CRLF + 包内 bootstrap check。
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.metadata as md
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -39,7 +46,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 TEMPLATE = REPO / "scripts" / "bundle-template"
 HOST_EXE = "native/tsov-host/build/bin/Release/tsov-host.exe"
-DEFAULT_STAGE = Path(os.environ.get("LOCALAPPDATA", "C:/")) / "hermes" / "cache" / "scratch" / "tsov-bundle"
+DEFAULT_STAGE = REPO / "work" / "tmp" / "tsov-bundle"
+DEFAULT_OUT_DIR = REPO / "work" / "verify" / "v03-bundle"
 DESKTOP = Path(os.environ.get("USERPROFILE", "C:/")) / "Desktop"
 
 # 根级白名单（绝不把 .env / output / knowledge / skills / samples / .git 带进去）
@@ -47,6 +55,33 @@ ROOT_DIRS = ["tsov", "vendor", "scripts", "docs", "presets"]
 ROOT_FILES = ["README.md", "README.zh-CN.md", "LICENSE", "CONTRIBUTING.md", "pyproject.toml", ".env.example"]
 SKIP_DIRNAMES = {"__pycache__", ".pytest_cache", ".ruff_cache", ".git", ".github", "knowledge", "tests"}
 SKIP_FILENAMES = {".env", ".env.local", ".env.production"}
+
+# 最小运行时根依赖（闭包 = 46 个发行包 / 136.6 MB；见 work/verify/v03-bundle/PLAN.md）
+MIN_RUNTIME_ROOTS = [
+    "fastapi", "uvicorn", "python-multipart", "numpy", "soundfile", "sounddevice",
+    "pretty_midi", "pyfluidsynth", "pedalboard", "pillow", "mcp", "requests", "cryptography",
+]
+
+# vendor 最小白名单（相对仓库根）
+VENDOR_FILES = [
+    "vendor/fluidsynth/bin/fluidsynth.exe",
+    "vendor/fluidsynth/bin/libfluidsynth-3.dll",
+    "vendor/fluidsynth/bin/SDL3.dll",
+    "vendor/fluidsynth/bin/sndfile.dll",
+    "vendor/soundfonts/FluidR3_GM.sf2",
+]
+
+VENDOR_README = """tsov 最小可播包 · vendor 说明
+================================
+本目录仅包含最小可播所需音源：
+  fluidsynth/bin/*.dll   FluidSynth 2.x（LGPL-2.1+）及其依赖 SDL3（zlib）/ sndfile（LGPL-2.1+）
+  soundfonts/FluidR3_GM.sf2  GM 音色库（MIT，Frank Wen）
+
+未包含（体积/模型许可原因，首版不随包分发）：
+  GAME 人声转录、RMVPE 哼唱转录、ADTOF/MT3 鼓与多轨转录、audio-separator 分离模型、VST3 插件。
+  需要这些能力请使用源码预览版并参见 docs/setup-engines.md。
+许可与声明见包根 THIRD_PARTY_NOTICES.md 与 licenses/。
+"""
 
 
 def read_version() -> str:
@@ -97,9 +132,26 @@ def copy_docs_public(dst: Path, tracked: set[str]) -> int:
     return n
 
 
+def copy_tracked_prefix(dst: Path, tracked: set[str], prefix: str) -> int:
+    """把 git 跟踪的某前缀下文件按相对路径复制到 dst；返回件数。"""
+    n = 0
+    pref = prefix.rstrip("/") + "/"
+    for rel in sorted(x for x in tracked if x.startswith(pref)):
+        src = REPO / rel
+        if not src.is_file():
+            print(f"      ⚠ 跟踪文件缺失，跳过：{rel}")
+            continue
+        t = dst / rel
+        t.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, t)
+        n += 1
+    return n
+
+
 def gate_stage(name_root: Path, tracked: set[str]) -> None:
     """门禁：stage 内（除自带件/运行时外）不得出现非公开面（git 跟踪）文件。"""
-    allowed_extra = {"bootstrap.py", "启动tsov.bat", "使用说明.txt", HOST_EXE}
+    allowed_extra = {"bootstrap.py", "启动tsov.bat", "使用说明.txt", HOST_EXE,
+                     "THIRD_PARTY_NOTICES.md", "vendor/README.txt"}
     skip_heads = {"python-base", "vendor", "ffmpeg"}
     bad: list[str] = []
     for dirpath, dirnames, filenames in os.walk(name_root):
@@ -112,7 +164,7 @@ def gate_stage(name_root: Path, tracked: set[str]) -> None:
             if fn.endswith((".pyc", ".pyo")):
                 continue
             rel = f"{rel_dir}/{fn}" if rel_dir != "." else fn
-            if rel in allowed_extra:
+            if rel in allowed_extra or rel.startswith("licenses/"):
                 continue
             if rel not in tracked:
                 bad.append(rel)
@@ -124,6 +176,250 @@ def gate_stage(name_root: Path, tracked: set[str]) -> None:
             print(f"      … 共 {len(bad)} 个")
         raise SystemExit("[gate] 中止打包——非公开内容不得进分发包")
     print("[gate] ✓ 非公开面零残留")
+
+
+def gate_vendor_minimal(name_root: Path) -> None:
+    """门禁：vendor/ 只能出现最小白名单文件（禁止 GAME/RMVPE/模型/VST3 等混入）。"""
+    expected = set(VENDOR_FILES) | {"vendor/README.txt"}
+    vendor = name_root / "vendor"
+    actual: set[str] = set()
+    if vendor.exists():
+        for f in vendor.rglob("*"):
+            if f.is_file():
+                actual.add(f.relative_to(name_root).as_posix())
+    missing = sorted(expected - actual)
+    extra = sorted(actual - expected)
+    if missing or extra:
+        if missing:
+            print("[gate/vendor] ✗ 缺失：", ", ".join(missing))
+        if extra:
+            print("[gate/vendor] ✗ 多出：", ", ".join(extra[:20]))
+        raise SystemExit("[gate/vendor] 中止打包——vendor 超最小白名单")
+    print(f"[gate/vendor] ✓ 最小音源白名单 {len(actual)} 件")
+
+
+def gate_no_private_paths(name_root: Path) -> None:
+    """门禁：扫描文本文件中的本机用户名/仓库绝对路径残留。"""
+    needles: set[bytes] = set()
+    try:
+        user_name = Path.home().name
+        if user_name:
+            needles.add(user_name.encode("utf-8", "replace"))
+    except Exception:
+        pass
+    for text in (str(REPO), str(REPO).replace("\\", "/")):
+        if text:
+            needles.add(text.encode("utf-8", "replace"))
+    text_exts = {".py", ".txt", ".md", ".json", ".toml", ".cfg", ".pth", ".bat", ".example",
+                 ".yml", ".yaml", ".js", ".css", ".html", ".ini", ".xml"}
+    hits: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(name_root):
+        dirnames[:] = [d for d in dirnames if d not in ("__pycache__",)]
+        for fn in filenames:
+            p = Path(dirpath) / fn
+            if p.suffix.lower() not in text_exts:
+                continue
+            try:
+                if p.stat().st_size > 20 * 1024 * 1024:
+                    continue
+                data = p.read_bytes()
+            except OSError:
+                continue
+            for needle in needles:
+                if needle and needle in data:
+                    hits.append(f"{p.relative_to(name_root).as_posix()}: {needle.decode('utf-8', 'replace')}")
+                    break
+    if hits:
+        print(f"[gate/private] ✗ 文本残留 {len(hits)} 处：")
+        for h in hits[:30]:
+            print("      -", h)
+        raise SystemExit("[gate/private] 中止打包——含本机路径/用户名")
+    print("[gate/private] ✓ 文本扫描无本机路径残留")
+
+
+def sanitize_portable_paths(name_root: Path) -> None:
+    """压缩前抹掉 stage 绝对路径（首次启动 bootstrap.fixup 会按当前目录自愈重写）。"""
+    venv = name_root / "tsov" / ".venv"
+    cfg = venv / "pyvenv.cfg"
+    if cfg.is_file():
+        lines = [ln for ln in cfg.read_text(encoding="utf-8", errors="replace").splitlines()
+                 if not ln.strip().lower().startswith("home")]
+        cfg.write_text("home = python-base\n" + "\n".join(lines) + "\n", encoding="utf-8")
+    pth = venv / "Lib" / "site-packages" / "_editable_impl_tsov.pth"
+    if pth.is_file():
+        pth.write_text("# rewritten by bootstrap.py on first launch\n", encoding="utf-8")
+    for du in (venv / "Lib" / "site-packages").glob("tsov-*.dist-info/direct_url.json"):
+        try:
+            du.unlink()
+        except OSError:
+            pass
+    work_dir = name_root / "work"
+    if work_dir.is_dir() and not any(work_dir.iterdir()):
+        work_dir.rmdir()
+    print("      ✓ 便携路径已抹（首次启动由 bootstrap.fixup 重写）")
+
+
+def minimal_runtime_closure() -> list[md.Distribution]:
+    """从开发 venv 的 site-packages 解析最小运行时发行包闭包（stdlib-only 解析 requirements）。"""
+    sp = REPO / "tsov" / ".venv" / "Lib" / "site-packages"
+    def norm(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    dists: dict[str, md.Distribution] = {}
+    for d in md.distributions(path=[str(sp)]):
+        key = norm(d.metadata.get("Name") or "")
+        if key:
+            dists[key] = d
+    seen: dict[str, md.Distribution] = {}
+    todo = [norm(x) for x in MIN_RUNTIME_ROOTS]
+    while todo:
+        key = todo.pop()
+        if key in seen or key not in dists:
+            continue
+        d = dists[key]
+        seen[key] = d
+        for req in d.requires or []:
+            if re.search(r";.*\bextra\s*==", req):
+                continue
+            if ";" in req:
+                marker = req.split(";", 1)[1]
+                if "sys_platform != 'win32'" in marker or "platform_system != 'Windows'" in marker:
+                    continue
+            m = re.match(r"\s*([A-Za-z0-9_.\-]+)", req)
+            if m:
+                todo.append(norm(m.group(1)))
+    return sorted(seen.values(), key=lambda d: norm(d.metadata.get("Name") or ""))
+
+
+def build_minimal_runtime(name_root: Path) -> tuple[int, int]:
+    """把最小运行时装进 <stage>/tsov/.venv：只复制闭包发行包文件 + 标准 venv 启动器。"""
+    src_sp = REPO / "tsov" / ".venv" / "Lib" / "site-packages"
+    venv_dst = name_root / "tsov" / ".venv"
+    sp_dst = venv_dst / "Lib" / "site-packages"
+    scripts_dst = venv_dst / "Scripts"
+    sp_dst.mkdir(parents=True, exist_ok=True)
+    scripts_dst.mkdir(parents=True, exist_ok=True)
+
+    dists = minimal_runtime_closure()
+    n_files = 0
+    total = 0
+    for d in dists:
+        for f in d.files or []:
+            rel = Path(str(f))
+            if ".." in rel.parts or rel.name == "direct_url.json":
+                continue
+            src = src_sp / rel
+            if not src.is_file():
+                continue
+            dst = sp_dst / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            n_files += 1
+            total += src.stat().st_size
+
+    stubs = name_root / "python-base" / "Lib" / "venv" / "scripts" / "nt"
+    for name in ("python.exe", "pythonw.exe"):
+        stub = stubs / name
+        if not stub.is_file():
+            raise SystemExit(f"缺少标准 venv 启动器：{stub}")
+        shutil.copy2(stub, scripts_dst / name)
+
+    base = name_root / "python-base"
+    (venv_dst / "pyvenv.cfg").write_text(
+        f"home = {base}\n"
+        "implementation = CPython\n"
+        "version_info = 3.12\n"
+        "include-system-site-packages = false\n"
+        "prompt = tsov\n",
+        encoding="utf-8",
+    )
+    (sp_dst / "_editable_impl_tsov.pth").write_text(str(name_root) + "\n", encoding="utf-8")
+    print(f"      ✓ 最小运行时：{len(dists)} 个发行包 / {n_files} 文件 / {total / 1e6:.1f} MB")
+    return len(dists), total
+
+
+def write_notices(name_root: Path, dists: list[md.Distribution]) -> None:
+    """生成 THIRD_PARTY_NOTICES.md + licenses/（外部组件声明 + Python 包许可文件）。"""
+    licenses_dir = name_root / "licenses"
+    src_lic = TEMPLATE / "licenses"
+    licenses_dir.mkdir(parents=True, exist_ok=True)
+    for f in sorted(src_lic.glob("*")):
+        if f.is_file():
+            shutil.copy2(f, licenses_dir / f.name)
+
+    def norm(name: str) -> str:
+        return re.sub(r"[-_.]+", "-", name).lower()
+
+    rows: list[tuple[str, str, str]] = []
+    copied = 0
+    for d in dists:
+        name = d.metadata.get("Name") or "?"
+        ver = d.version or "?"
+        lic = (d.metadata.get("License-Expression") or d.metadata.get("License") or "").strip()
+        if not lic:
+            for c in d.metadata.get_all("Classifier") or []:
+                if c.startswith("License :: OSI Approved ::"):
+                    lic = c.rsplit("::", 1)[-1].strip()
+                    break
+        if not lic or len(lic) > 120 or "\n" in lic:
+            lic = "见 licenses/python/ 或发行包元数据"
+        rows.append((name, ver, lic.replace("|", "/")))
+        folder = licenses_dir / "python" / f"{norm(name)}-{ver}"
+        for f in d.files or []:
+            rel = Path(str(f))
+            if ".." in rel.parts:
+                continue
+            low = rel.name.lower()
+            if not (low.startswith(("license", "copying", "notice", "authors")) or "licenses" in {p.lower() for p in rel.parts}):
+                continue
+            src = REPO / "tsov" / ".venv" / "Lib" / "site-packages" / rel
+            if not src.is_file():
+                continue
+            dst = folder / rel.name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            copied += 1
+
+    lines = [
+        "# Third-Party Notices — tsov 最小可播包",
+        "",
+        "本文件汇总随包分发的第三方组件与许可；完整许可文本见 `licenses/`。",
+        "",
+        "## 外部组件 / 运行时",
+        "",
+        "- FluidSynth / sndfile：LGPL-2.1+（`licenses/LGPL-2.1.txt`）",
+        "- SDL3：zlib License（`licenses/EXTERNAL_COMPONENTS.md`）",
+        "- FluidR3_GM.sf2：MIT，Copyright (c) 2000-2002, 2008 Frank Wen（`licenses/FluidR3_GM_MIT.txt`）",
+        "- FFmpeg / FFprobe：GPLv3（`ffmpeg/LICENSE`、`ffmpeg/README.txt`；Gyan.dev full_build 8.1.2）",
+        "- Python 3.12：PSF License（`python-base/LICENSE.txt`）",
+        "- tsov 本体：AGPL-3.0（`LICENSE`）；tsov-host.exe 内含 JUCE（见 `licenses/EXTERNAL_COMPONENTS.md`）",
+        "",
+        "详细外部组件声明见 `licenses/EXTERNAL_COMPONENTS.md`。",
+        "",
+        "## Python 依赖包（最小运行时）",
+        "",
+        "| 包 | 版本 | 许可 |",
+        "|---|---|---|",
+    ]
+    for name, ver, lic in rows:
+        lines.append(f"| {name} | {ver} | {lic} |")
+    lines.append("")
+    lines.append(f"许可文件副本：`licenses/python/`（共 {copied} 个文件）。")
+    lines.append("")
+    (name_root / "THIRD_PARTY_NOTICES.md").write_text("\n".join(lines), encoding="utf-8")
+    print(f"      ✓ 许可声明：THIRD_PARTY_NOTICES.md + licenses/（python 许可文件 {copied} 份）")
+
+
+def copy_vendor_minimal(name_root: Path) -> None:
+    for rel in VENDOR_FILES:
+        src = REPO / rel
+        if not src.is_file():
+            raise SystemExit(f"缺少最小音源文件：{rel}")
+        dst = name_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    (name_root / "vendor" / "README.txt").write_text(VENDOR_README, encoding="utf-8")
+    print(f"      ✓ vendor 最小白名单 {len(VENDOR_FILES)} 件 + README")
 
 
 def locate_base_python() -> Path:
@@ -190,8 +486,11 @@ def gate_no_trampoline(name_root: Path) -> None:
     """门禁：venv 的 python 启动器不得是 uv trampoline（嵌死装机路径，换机拉不起子进程）。"""
     needle = _user_needle()
     must = [("tsov/.venv/Scripts/python.exe", True), ("tsov/.venv/Scripts/pythonw.exe", True),
-            ("vendor/GAME/.venv/Scripts/python.exe", True), ("vendor/GAME/.venv/Scripts/pythonw.exe", True),
             ("python-base/python.exe", True), ("python-base/pythonw.exe", False)]
+    # 完整包（含 GAME）时一并检查；最小包无 GAME venv 跳过
+    for rel in ("vendor/GAME/.venv/Scripts/python.exe", "vendor/GAME/.venv/Scripts/pythonw.exe"):
+        if (name_root / rel).is_file():
+            must.append((rel, True))
     bad = []
     for rel, required in must:
         p = name_root / rel
@@ -204,10 +503,12 @@ def gate_no_trampoline(name_root: Path) -> None:
             bad.append(rel)
     if bad:
         raise SystemExit("启动器门禁未过（uv trampoline / 装机路径残留）：" + "；".join(bad))
-    # 信息级：其余脚本 exe 里仍嵌装机路径的数量（已知存量：uv 脚本 trampoline，不在运行链上）
     n = 0
     for d in ("tsov/.venv/Scripts", "vendor/GAME/.venv/Scripts"):
-        for p in (name_root / d).glob("*.exe"):
+        folder = name_root / d
+        if not folder.is_dir():
+            continue
+        for p in folder.glob("*.exe"):
             try:
                 if needle in p.read_bytes():
                     n += 1
@@ -220,7 +521,7 @@ def gate_no_trampoline(name_root: Path) -> None:
 
 def run_bat_smoke(name_root: Path) -> None:
     """真跑一遍「启动tsov.bat check」—— 门禁必须覆盖 bat 本体的 cmd 解析层。"""
-    r = subprocess.run(["cmd.exe", "/c", "启动tsov.bat", "check"],
+    r = subprocess.run(["cmd.exe", "/c", r".\启动tsov.bat", "check"],
                        capture_output=True, stdin=subprocess.DEVNULL,
                        cwd=str(name_root), timeout=600, creationflags=0x08000000)
     raw = r.stdout + r.stderr
@@ -276,8 +577,8 @@ def make_zip(stage: Path, folder: str, out: Path) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="打包 tsov 一键开箱包")
-    ap.add_argument("--out", default=None, help="zip 产物路径（默认：桌面）")
+    ap = argparse.ArgumentParser(description="打包 tsov 一键开箱包（最小可播包）")
+    ap.add_argument("--out", default=None, help="zip 产物路径（默认：work/verify/v03-bundle/）")
     ap.add_argument("--stage", default=str(DEFAULT_STAGE), help="stage 目录")
     ap.add_argument("--skip-zip", action="store_true", help="只出 stage，不压 zip")
     ap.add_argument("--keep-stage", action="store_true", help="保留旧 stage（默认重建）")
@@ -285,42 +586,40 @@ def main() -> int:
 
     version = read_version()
     folder = f"tsov-v{version}-win64"
-    stage = Path(args.stage)
+    stage = Path(args.stage).resolve()
     name_root = stage / folder
-    out = Path(args.out) if args.out else DESKTOP / f"tsov-v{version}-一键开箱包-win64.zip"
+    out = Path(args.out).resolve() if args.out else DEFAULT_OUT_DIR / f"{folder}.zip"
 
-    print(f"[1/6] 版本 {version} · 产物 {folder}")
+    print(f"[1/7] 版本 {version} · 产物 {folder}")
     if name_root.exists():
         if not args.keep_stage:
-            print(f"[2/6] 清理旧 stage：{name_root}")
+            print(f"[2/7] 清理旧 stage：{name_root}")
             shutil.rmtree(name_root)
         else:
             raise SystemExit(f"stage 已存在（--keep-stage）：{name_root}")
     else:
-        print("[2/6] stage 全新")
+        print("[2/7] stage 全新")
     stage.mkdir(parents=True, exist_ok=True)
 
-    print("[3/6] 复制程序本体 / 引擎 / 文档 …（几 GB，约 2–6 分钟）")
+    print("[3/7] 复制公开源码 / 文档 / 启动模板 …")
     if not (REPO / HOST_EXE).is_file():
         raise SystemExit(f"缺少 {HOST_EXE}，请先构建 Release 宿主")
     (name_root / HOST_EXE).parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(REPO / HOST_EXE, name_root / HOST_EXE)
     tracked = git_tracked_files()
     for d in ROOT_DIRS:
-        src = REPO / d
-        if not src.is_dir():
-            continue
         if d == "docs":
             n = copy_docs_public(name_root, tracked)
             print(f"      ✓ docs（公开面 {n} 件）")
+        elif d == "vendor":
+            copy_vendor_minimal(name_root)
         else:
-            copy_tree(src, name_root / d)
-            print(f"      ✓ {d}")
+            n = copy_tracked_prefix(name_root, tracked, d)
+            print(f"      ✓ {d}（公开面 {n} 件）")
     for f in ROOT_FILES:
         src = REPO / f
         if src.is_file():
             shutil.copy2(src, name_root / f)
-    # 模板三件（改名进包）
     shutil.copy2(TEMPLATE / "bootstrap.py", name_root / "bootstrap.py")
     shutil.copy2(TEMPLATE / "start-tsov.bat", name_root / "启动tsov.bat")
     (name_root / "使用说明.txt").write_text(
@@ -328,38 +627,54 @@ def main() -> int:
         encoding="utf-8")
     print("      ✓ 启动器 / 使用说明 / bootstrap")
 
-    print("[4/6] 自带运行时：python-base + ffmpeg …")
+    print("[4/7] 自带运行时：python-base + ffmpeg + 最小 venv …")
     base_src = locate_base_python()
     copy_tree(base_src, name_root / "python-base")
+    base_lic = base_src / "LICENSE.txt"
+    if base_lic.is_file():
+        shutil.copy2(base_lic, name_root / "python-base" / "LICENSE.txt")
     print(f"      ✓ python-base ← {base_src}")
     ff_src, fp_src = locate_ffmpeg()
     (name_root / "ffmpeg").mkdir(exist_ok=True)
     shutil.copy2(ff_src, name_root / "ffmpeg" / "ffmpeg.exe")
     shutil.copy2(fp_src, name_root / "ffmpeg" / "ffprobe.exe")
+    ff_lic = ff_src.parent.parent / "LICENSE"
+    ff_readme = ff_src.parent.parent / "README.txt"
+    if not ff_lic.is_file():
+        raise SystemExit(f"ffmpeg 发行目录缺少 LICENSE：{ff_lic}——中止打包（GPL 合规）")
+    shutil.copy2(ff_lic, name_root / "ffmpeg" / "LICENSE")
+    if ff_readme.is_file():
+        shutil.copy2(ff_readme, name_root / "ffmpeg" / "README.txt")
     print(f"      ✓ ffmpeg ← {ff_src}（{ff_src.stat().st_size:,}B）")
     print(f"      ✓ ffprobe ← {fp_src}（{fp_src.stat().st_size:,}B）")
+    n_dists, rt_bytes = build_minimal_runtime(name_root)
+    write_notices(name_root, minimal_runtime_closure())
 
-    print("[5/6] 搬家修复 + 门禁 + 包内自检 …")
+    print("[5/7] 搬家修复 + 门禁 + 包内自检 …")
     sys.path.insert(0, str(name_root))
     import bootstrap  # noqa: E402 —— 用包内模板做同款修复（bootstrap.ROOT 已由 __file__ 决定）
     bootstrap.fixup()
     gate_stage(name_root, tracked)
+    gate_vendor_minimal(name_root)
     gate_bat(name_root)
     gate_no_trampoline(name_root)
     run_check(name_root)
     run_bat_smoke(name_root)
-    print("[5/6] 自检通过 ✓")
+    sanitize_portable_paths(name_root)
+    gate_no_private_paths(name_root)
+    print("[5/7] 自检通过 ✓")
 
     if args.skip_zip:
-        print(f"[6/6] --skip-zip：完成。stage = {name_root}")
+        print(f"[6/7] --skip-zip：完成。stage = {name_root}")
+        print(f"[7/7] 跳过压缩（zip 目标 = {out}）")
         return 0
-    print("[6/6] 压缩 zip（GB 级，约 5–20 分钟）…")
+    print("[6/7] 压缩 zip（约 0.5–1 GB，耐心等）…")
     t0 = datetime.now()
     make_zip(stage, folder, out)
     verify_zip_bat(out, folder)
     dt = (datetime.now() - t0).total_seconds()
-    print(f"[6/6] 完成 ✓ {out}（{out.stat().st_size:,}B，{dt:.0f}s）")
-    print(f"      （zip 内含顶层目录 {folder}/；解压后双击「启动tsov.bat」即可）")
+    print(f"[6/7] 完成 ✓ {out}（{out.stat().st_size:,}B，{dt:.0f}s）")
+    print(f"[7/7] 完成。zip 内含顶层目录 {folder}/；解压后双击「启动tsov.bat」即可")
     return 0
 
 

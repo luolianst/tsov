@@ -1,52 +1,61 @@
-tsov 一键开箱包 v{VERSION} —— 使用说明
+tsov 一键开箱包 v{VERSION}（最小可播包）—— 使用说明
 ============================================
 
 【这是什么】
   tsov（the shape of voice）——「哼一段旋律 → 拿到一首能继续编辑的歌」的开源音乐工作台。
-  这个包是 Windows 一键版：Python 运行环境、AI 引擎（转录/音源/效果器）、ffmpeg 全部打包在内，
-  你的电脑不需要安装任何东西。（若电脑恰好装有 git，额外获得版本回滚/收藏功能；没有也完全不影响使用。）
+  这个包是 Windows 最小可播验证包：Python 运行环境、原生音频宿主、GM 音色（FluidSynth +
+  FluidR3_GM 音色库）、ffmpeg 全部打包在内，你的电脑不需要安装任何东西。
+  本包不包含哼唱转录（RMVPE / GAME）、成品歌拆解模型与 VST3 插件（体积与模型分发许可原因）；
+  需要使用这些能力请使用源码预览版按 docs/setup-engines.md 配置。
 
 【怎么启动】
   1. 把整个文件夹解压到任意位置（建议选个短一点、全英文的路径，比如 D:\tsov）。
   2. 双击「启动tsov.bat」。
   3. 等 10～30 秒，浏览器会自动打开工作台。
   4. 关闭那个黑色窗口 = 退出 tsov。
+  移动或改名了文件夹：照常双击启动即可，启动器每次会自愈内部路径。
+
+【试试公开示例】
+  docs\assets\carnival\Creation-Carnival.zip 是 16 轨钢琴示例工程。
+  把压缩包里的 Creation-Carnival 文件夹解压到本包 output\ 下，刷新工程列表后打开。
+  先独听第一轨 Theme A - Piano，再解除独听；试着改一个音再撤销；导出 MIDI / WAV 试听。
 
 【第一次使用：填一个 AI Key（对话/分析功能需要）】
   启动后点右上角 ⚙ →「对话 / LLM」：
     · Key：粘贴你的 API Key（形如 sk-...，默认接 DeepSeek，官网 platform.deepseek.com 可申请）
     · 地址 / 模型：默认就是 DeepSeek 官方，不用改（也支持任意 OpenAI 兼容接口）
     · 点「测试连接」验证 → 点「保存」即可用（Key 只存在你自己电脑的这个文件夹里，不上传）
-  不想用 AI？不填也能玩：导入音频、转谱（哼唱转录）、写谱、混音、导出全部可用。
+  不填也能玩：导入 MIDI、写谱、编配、混音、播放、导出全部可用。
 
 【快速上手】
-  ☰ 文件 → 新建工程 → 导入一段哼唱录音（或音频/MIDI）
-  → 右键音频轨「转乐谱…」→ 点「▶ 运行全链」（降噪→响度→转录→量化→吸附）
-  → 采纳 → 右侧对话面板里让 AI 帮你改谱/编曲，或自己动手写。
-  详细功能见 docs/tsov功能表.md。
+  ☰ 文件 → 新建工程 → 导入 MIDI（或解压示例工程到 output\ 后刷新）
+  → 编辑音符 / 改音 / 撤销 → 播放试听 → 导出 MIDI / WAV。
+  需要哼唱转录、成品歌拆解或 VST3 插件时，请改用源码预览版并配置对应引擎。
 
 【常见问题】
   · 双击没反应 / 窗口一闪而过：多半是没完整解压——请先右键压缩包「全部解压」，再双击。
   · 出现蓝色 SmartScreen 提示：点「更多信息」→「仍要运行」（本包未做数字签名，属正常）。
   · 杀毒软件拦截：个别杀软对「自带 Python 的压缩包」敏感，加入信任即可。
   · 提示端口被占用：会自动换端口；若浏览器没跟上，以黑窗口里打印的「服务地址」为准。
-  · 移动了文件夹：直接照常双击启动——启动器会自愈（自动修正内部路径）。
+  · 播放没声音：检查系统默认输出设备；本包会用 Windows 默认输出设备（共享模式）。
   · 想换电脑/拷给别人：整个文件夹拷走即可（首次启动会自检+自愈）。
-  · 转录很慢：第一次转录会加载模型（几十秒）；有 NVIDIA 显卡会自动用 GPU 加速。
   · 恢复出厂：删掉整个文件夹重解压一次（你的作品在 output\ 子文件夹里，可先拷出）。
 
 【目录速览】
   启动tsov.bat        双击这个
   bootstrap.py        启动引导/搬家修复/自检（可运行 `python-base\python.exe bootstrap.py check` 排查）
   python-base\        自带的 Python 运行时
-  tsov\               程序本体（源码 + tsov\.venv 运行环境）
-  vendor\             AI 引擎：FluidSynth 音源 / RMVPE 哼唱转录 / GAME 人声转录 / VST3 插件
+  tsov\               程序本体（源码 + tsov\.venv 最小运行环境）
+  vendor\             音源：FluidSynth 音源 + FluidR3_GM 音色库
   ffmpeg\             音频处理（ffmpeg.exe + ffprobe.exe）
-  docs\               文档（功能表 / 术语表 / 引擎说明）
+  docs\               文档（功能表 / 术语表 / 示例工程等）
+  licenses\           第三方组件许可与声明（含 THIRD_PARTY_NOTICES.md）
 
 【许可与声明】
-  tsov 本体：AGPL-3.0（LICENSE）。第三方组件（FluidSynth / FluidR3_GM 音色库 / RMVPE / GAME /
-  Dexed / TAL-Chorus-LX / ffmpeg 等）版权归各自作者，许可与出处见 README 与 docs\setup-engines.md。
+  tsov 本体：AGPL-3.0（LICENSE）。
+  第三方组件：FluidSynth / sndfile（LGPL-2.1+）、SDL3（zlib）、FluidR3_GM 音色库（MIT，
+  Copyright (c) 2000-2002, 2008 Frank Wen）、FFmpeg / FFprobe（GPLv3，Gyan.dev full_build）、
+  Python（PSF License）及 Python 依赖包（各自许可）。详见 THIRD_PARTY_NOTICES.md 与 licenses\。
   本项目不提供任何 AI API Key，Key 由使用者自备。
 
   项目主页：https://github.com/luolianst/tsov
