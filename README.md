@@ -41,6 +41,10 @@ Extract the `Creation-Carnival` folder into `output/` in the repository, refresh
 
 Bring a MIDI file. You can edit notes without a microphone, transcription models, or an API key. For playback, assign a sound source. For SF2 playback, [set up FluidSynth and a SoundFont](docs/setup-engines.md).
 
+### On humming transcription
+
+In our tests, multimodal LLMs with native audio input (e.g. Gemini) usually transcribe hummed melodies more accurately than traditional local transcription models (RMVPE / GAME). The Windows portable bundle therefore ships only the base sound source (FluidSynth + FluidR3_GM) without local transcription models. Offline local transcription remains available by following the [engine setup](docs/setup-engines.md).
+
 ### Build from source
 
 Build in a short ASCII-only path. JUCE resource generation can fail in paths containing Chinese characters. If you downloaded the source ZIP, open PowerShell in the extracted folder and skip the first two commands.
@@ -58,7 +62,7 @@ cmake --build native/tsov-host/build --config Release
 .\tsov\.venv\Scripts\tsov.exe web --host 127.0.0.1 --port 8790
 ```
 
-Open http://127.0.0.1:8790 and import MIDI into a new project. Move a note in the piano roll, listen, undo the edit, and export MIDI. To try humming, [set up RMVPE](docs/setup-engines.md), import your recording, run the humming workflow, then review and adopt the transcription.
+Open http://127.0.0.1:8790 and import MIDI into a new project. Move a note in the piano roll, listen, undo the edit, and export MIDI. To try humming, we recommend transcribing it with a multimodal LLM that accepts native audio input and importing the resulting MIDI. For offline local transcription, [set up RMVPE](docs/setup-engines.md), import your recording, run the humming workflow, then review and adopt the transcription.
 
 ### Connect an agent
 

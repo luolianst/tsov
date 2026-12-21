@@ -41,6 +41,10 @@ tsov 是一款本地优先的开源 AI 编曲工作台。哼一段，或导入�
 
 第一次体验可以用自己的 MIDI。手动编辑不需要麦克风、转录模型或大模型密钥。要听到 MIDI，请再为轨道选择可用的音源。使用 SF2 时需要[配置 FluidSynth 和音色库](docs/setup-engines.md)。
 
+### 关于哼唱转录
+
+实测中，具备原生音频输入能力的多模态大模型（如 Gemini 等）对哼唱旋律的听写准确率通常高于传统本地转录模型（RMVPE / GAME）。因此，Windows 便携包默认只保留基础音源（FluidSynth + FluidR3_GM），不内置本地转录模型；如需离线本地转录，仍可按照[引擎指南](docs/setup-engines.md)自行配置 RMVPE / GAME。
+
 ### 从源码启动
 
 请在较短的纯英文路径下构建，中文路径可能导致 JUCE 资源生成失败。下载源码 ZIP 的用户请在解压目录中打开 PowerShell，跳过前两行。
@@ -58,7 +62,7 @@ cmake --build native/tsov-host/build --config Release
 .\tsov\.venv\Scripts\tsov.exe web --host 127.0.0.1 --port 8790
 ```
 
-打开 http://127.0.0.1:8790 ，新建工程并导入 MIDI。在钢琴卷帘移动一个音符，试听并撤销，再导出 MIDI。想用自己的哼唱？先按[引擎指南](docs/setup-engines.md)配置 RMVPE，再导入录音，运行哼唱快车道，检查并采纳转录结果。
+打开 http://127.0.0.1:8790 ，新建工程并导入 MIDI。在钢琴卷帘移动一个音符，试听并撤销，再导出 MIDI。想用自己的哼唱？推荐交给带原生音频能力的多模态大模型听写后导入 MIDI；如需本机离线转录，先按[引擎指南](docs/setup-engines.md)配置 RMVPE，再导入录音，运行哼唱快车道，检查并采纳转录结果。
 
 ### 接入外部 Agent
 
