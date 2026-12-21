@@ -67,3 +67,6 @@ skills/*-knowledge.md
 # Repository-local scratch files and live session state
 /work/
 /.tsov-live/
+
+!docs/assets/carnival/Creation-Carnival.mp3
+!docs/assets/carnival/Creation-Carnival.mid
