@@ -29,6 +29,13 @@ tsov 一键开箱包 v{VERSION}（最小可播包）—— 使用说明
     · 点「测试连接」验证 → 点「保存」即可用（Key 只存在你自己电脑的这个文件夹里，不上传）
   不填也能玩：导入 MIDI、写谱、编配、混音、播放、导出全部可用。
 
+【接入外部 Agent（MCP，可选）】
+  在支持 MCP 的客户端里添加本地 stdio 服务（工作目录设为解压后的包根目录）：
+    命令：<包根目录>\tsov\.venv\Scripts\python.exe
+    参数：-m tsov.cli mcp          （需要编辑/导出时在末尾加 --allow-write）
+  默认只读；首次使用本包前请先双击一次「启动tsov.bat」或运行
+  `python-base\python.exe bootstrap.py check`，让包内路径初始化完成。
+
 【快速上手】
   ☰ 文件 → 新建工程 → 导入 MIDI（或解压示例工程到 output\ 后刷新）
   → 编辑音符 / 改音 / 撤销 → 播放试听 → 导出 MIDI / WAV。

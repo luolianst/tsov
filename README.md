@@ -66,10 +66,10 @@ Open http://127.0.0.1:8790 and import MIDI into a new project. Move a note in th
 
 ### Connect an agent
 
-Configure this command as a local stdio server in your MCP client, with the repository root as the working directory. It starts read-only. To enable editing and export, append `--allow-write` and restart the server.
+Configure this command as a local stdio server in your MCP client, with the repository root as the working directory (for the portable bundle, the extracted bundle root). It starts read-only. To enable editing and export, append `--allow-write` and restart the server. For a fresh portable bundle, run `启动tsov.bat` once (or `python-base\python.exe bootstrap.py check`) to initialize its embedded paths first.
 
 ```powershell
-.\tsov\.venv\Scripts\tsov.exe mcp
+.\tsov\.venv\Scripts\python.exe -m tsov.cli mcp
 ```
 
 Try “List my projects and tell me which instruments play this melody.” With writes enabled, try “Keep the melody and add a bass track for just the first four bars.” For built-in chat, configure a model in Settings. If you use a remote model, review the project context you share with it.

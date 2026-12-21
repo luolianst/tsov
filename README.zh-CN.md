@@ -66,10 +66,10 @@ cmake --build native/tsov-host/build --config Release
 
 ### 接入外部 Agent
 
-在 MCP 客户端里把以下命令配置为本地 stdio 服务，工作目录设为仓库根目录。默认只读。需要编辑或导出时，在启动参数末尾加入 `--allow-write` 并重启服务。
+在 MCP 客户端里把以下命令配置为本地 stdio 服务，工作目录设为仓库根目录（便携包则为解压后的包根目录）。默认只读。需要编辑或导出时，在启动参数末尾加入 `--allow-write` 并重启服务。便携包首次使用请先双击一次「启动tsov.bat」（或运行 `python-base\python.exe bootstrap.py check`）完成路径初始化。
 
 ```powershell
-.\tsov\.venv\Scripts\tsov.exe mcp
+.\tsov\.venv\Scripts\python.exe -m tsov.cli mcp
 ```
 
 可以先问「列出工程，看看这段旋律用了哪些乐器」。开启写入后试试「保留主旋律，只给前四小节加一轨低音」。内置对话另需在设置中配置模型。使用远程模型时，请留意发送给它的工程上下文。
