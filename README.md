@@ -6,9 +6,13 @@
 
 tsov is an open-source, local-first music workstation. Hum a melody or import a MIDI file, then arrange and mix with an AI agent. Take over at any point to move a note, swap an instrument, or undo an edit.
 
-**v0.3 preview · Windows x64 · Build from source**
+**v0.3 preview · Windows x64 · 408 MiB**
 
-[Start with MIDI](#start-with-midi) · [Connect an agent](#connect-an-agent) · [Engine setup](docs/setup-engines.md)
+[Download the Windows portable ZIP](https://github.com/luolianst/tsov/releases/download/v0.3.0-preview/tsov-v0.3.0rc1-win64-fixed.zip) · [Release notes and checksum](https://github.com/luolianst/tsov/releases/tag/v0.3.0-preview) · [Quark mirror (China)](https://pan.quark.cn/s/5492bdc95fb8?pwd=WYgU)
+
+Extract the entire ZIP into a new folder and double-click `启动tsov.bat` to open the workspace in your browser. You can play the demo, edit notes and export MIDI without an API key. The bundle includes General MIDI sounds. Humming transcription models require separate setup.
+
+[Start with MIDI](#start-with-midi) · [Connect an agent](#connect-an-agent) · [Build from source](#build-from-source)
 
 [Listen · 66 seconds](docs/assets/carnival/Creation-Carnival.mp3) · [Download the tsov project](docs/assets/carnival/Creation-Carnival.zip) · [Download MIDI](docs/assets/carnival/Creation-Carnival.mid)
 
@@ -27,23 +31,25 @@ tsov is an open-source, local-first music workstation. Hum a melody or import a 
 
 This excerpt from the first half of the piece puts the hummed melody on piano. All 16 MIDI tracks are editable. The demo uses General MIDI sounds, so it will sound different from the full production.
 
-Extract the `Creation-Carnival` folder into `output/` in the repository, refresh the project list, and open it. Solo **Theme A - Piano**, then turn solo off to hear the second piano and strings join in. Try extending the last note of the first track by a beat, listen, then undo.
+Open `示例工程-Creation-Carnival.zip` in the portable folder or download the project above. Extract the `Creation-Carnival` folder into `output/` so the file is at `output/Creation-Carnival/score.json`. Refresh the project list and open the demo.
+
+Solo **Theme A - Piano**, then turn solo off to hear the second piano and strings join in. Try extending the last note of the first track by a beat, listen, then undo.
 
 ## Working with an agent
 
 | You | tsov |
 |---|---|
-| Import a recording | Review the transcription before adding it as editable MIDI. |
+| Import a recording | Set up a transcription model, then review the result before adding it as editable MIDI. |
 | Ask for a different arrangement | Inspect the agent’s changes and undo edits in the same project. |
 | Fine-tune the mix | Edit automation, adjust VST3 effects and export MIDI, a mix or individual stems. |
 
 ## Start with MIDI
 
-Bring a MIDI file. You can edit notes without a microphone, transcription models, or an API key. For playback, assign a sound source. For SF2 playback, [set up FluidSynth and a SoundFont](docs/setup-engines.md).
+Import a MIDI file into a new project and assign a sound source to each track. The portable bundle includes FluidSynth and the FluidR3_GM SoundFont. If you build from source, follow the [engine setup guide](docs/setup-engines.md).
 
 ### On humming transcription
 
-In our tests, multimodal LLMs with native audio input (e.g. Gemini) usually transcribe hummed melodies more accurately than traditional local transcription models (RMVPE / GAME). The Windows portable bundle therefore ships only the base sound source (FluidSynth + FluidR3_GM) without local transcription models. Offline local transcription remains available by following the [engine setup](docs/setup-engines.md).
+You can use an audio-capable model such as Gemini to transcribe a melody, then import the MIDI file. To keep your recording on your computer, use the source build and [configure RMVPE or GAME](docs/setup-engines.md).
 
 ### Build from source
 
@@ -62,7 +68,7 @@ cmake --build native/tsov-host/build --config Release
 .\tsov\.venv\Scripts\tsov.exe web --host 127.0.0.1 --port 8790
 ```
 
-Open http://127.0.0.1:8790 and import MIDI into a new project. Move a note in the piano roll, listen, undo the edit, and export MIDI. To try humming, we recommend transcribing it with a multimodal LLM that accepts native audio input and importing the resulting MIDI. For offline local transcription, [set up RMVPE](docs/setup-engines.md), import your recording, run the humming workflow, then review and adopt the transcription.
+Open http://127.0.0.1:8790 and import MIDI into a new project. Move a note in the piano roll, listen, undo the edit, and export MIDI.
 
 ### Connect an agent
 

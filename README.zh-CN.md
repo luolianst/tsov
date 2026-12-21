@@ -6,9 +6,13 @@
 
 tsov 是一款本地优先的开源 AI 编曲工作台。哼一段，或导入一份 MIDI，和 Agent 一起配器、调音、混音。你可以随时接手，改一个音、换一件乐器，或撤销刚才的编配。
 
-**v0.3 预览 · Windows x64 · 源码体验**
+**v0.3 预览版 · Windows x64 · 408 MiB**
 
-[从 MIDI 开始](#从-midi-开始) · [接入外部 Agent](#接入外部-agent) · [音源和转录配置](docs/setup-engines.md)
+[下载 Windows 便携包](https://github.com/luolianst/tsov/releases/download/v0.3.0-preview/tsov-v0.3.0rc1-win64-fixed.zip) · [夸克网盘](https://pan.quark.cn/s/5492bdc95fb8?pwd=WYgU) · [发布说明与校验值](https://github.com/luolianst/tsov/releases/tag/v0.3.0-preview)
+
+完整解压到新文件夹，双击 `启动tsov.bat`，浏览器会自动打开工作台。播放示例、编辑和导出 MIDI 都不需要 API 密钥。便携包自带基础音色，哼唱转录模型需另行配置。
+
+[从 MIDI 开始](#从-midi-开始) · [接入外部 Agent](#接入外部-agent) · [从源码启动](#从源码启动)
 
 [试听约 66 秒](docs/assets/carnival/Creation-Carnival.mp3) · [下载 tsov 工程](docs/assets/carnival/Creation-Carnival.zip) · [下载通用 MIDI](docs/assets/carnival/Creation-Carnival.mid)
 
@@ -27,23 +31,25 @@ tsov 是一款本地优先的开源 AI 编曲工作台。哼一段，或导入�
 
 示例截取了原曲前半段，用钢琴演奏最初的哼唱旋律，保留 16 轨可编辑 MIDI。使用通用音色，听感与完整制作版有所不同。
 
-把压缩包里的 `Creation-Carnival` 文件夹解压到仓库的 `output/` 下，刷新工程列表后打开。先独听第一轨 **Theme A - Piano**，再解除独听，听听第二架钢琴和弦乐如何接进来。试着把第一轨最后一个音延长一拍，听完再撤销。
+打开便携包里的 `示例工程-Creation-Carnival.zip`（源码用户可用上方的工程下载链接），将里面的 `Creation-Carnival` 文件夹解压到 `output/` 下。确认文件路径为 `output/Creation-Carnival/score.json`，刷新工程列表，打开示例。
+
+先独听第一轨 **Theme A - Piano**，再解除独听，听听第二架钢琴和弦乐如何接进来。试着把第一轨最后一个音延长一拍，听完再撤销。
 
 ## 和 Agent 一起编曲
 
 | 你想做什么 | 在工作台里怎么做 |
 |---|---|
-| 留住随口哼的旋律 | 导入录音，检查转录结果，采纳为可编辑的 MIDI。 |
+| 留住随口哼的旋律 | 配置转录模型后导入录音，检查结果并采纳为可编辑的 MIDI。 |
 | 试一种新的配器 | 在对话里描述想法，查看 Agent 改动的声部，随时撤销。 |
 | 自己收尾 | 画自动化曲线，调整 VST3 效果，导出 MIDI、混音或分轨。 |
 
 ## 从 MIDI 开始
 
-第一次体验可以用自己的 MIDI。手动编辑不需要麦克风、转录模型或大模型密钥。要听到 MIDI，请再为轨道选择可用的音源。使用 SF2 时需要[配置 FluidSynth 和音色库](docs/setup-engines.md)。
+新建工程，导入自己的 MIDI，为轨道选择音源。便携包已包含 FluidSynth 和 FluidR3_GM 音色库。源码用户可按[引擎指南](docs/setup-engines.md)配置音源。
 
 ### 关于哼唱转录
 
-实测中，具备原生音频输入能力的多模态大模型（如 Gemini 等）对哼唱旋律的听写准确率通常高于传统本地转录模型（RMVPE / GAME）。因此，Windows 便携包默认只保留基础音源（FluidSynth + FluidR3_GM），不内置本地转录模型；如需离线本地转录，仍可按照[引擎指南](docs/setup-engines.md)自行配置 RMVPE / GAME。
+可以用支持音频输入的多模态模型（如 Gemini）听写旋律，再导入 MIDI。如果希望录音留在本机，可用源码版按[引擎指南](docs/setup-engines.md)配置 RMVPE / GAME。
 
 ### 从源码启动
 
@@ -62,7 +68,7 @@ cmake --build native/tsov-host/build --config Release
 .\tsov\.venv\Scripts\tsov.exe web --host 127.0.0.1 --port 8790
 ```
 
-打开 http://127.0.0.1:8790 ，新建工程并导入 MIDI。在钢琴卷帘移动一个音符，试听并撤销，再导出 MIDI。想用自己的哼唱？推荐交给带原生音频能力的多模态大模型听写后导入 MIDI；如需本机离线转录，先按[引擎指南](docs/setup-engines.md)配置 RMVPE，再导入录音，运行哼唱快车道，检查并采纳转录结果。
+打开 http://127.0.0.1:8790 ，新建工程并导入 MIDI。在钢琴卷帘移动一个音符，试听并撤销，再导出 MIDI。
 
 ### 接入外部 Agent
 
