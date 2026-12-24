@@ -226,6 +226,7 @@ def _stream_once(bus, project: str, session_id: str, messages: list[dict],
         resp = requests.post(resolve_endpoint(), json=payload, headers=headers,
                              timeout=(10, _READ_TIMEOUT_S), stream=True)
         resp.raise_for_status()
+        resp.encoding = "utf-8"   # SSE 响应无 charset，requests 默认 ISO-8859-1，必须强制 UTF-8
         content_acc: list[str] = []
         tool_acc: dict[int, dict] = {}
         for raw in resp.iter_lines(decode_unicode=True):
