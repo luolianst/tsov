@@ -282,16 +282,17 @@ def _apply_open_instrument_editor(score: Score, c: EditCommand) -> str | None:
     from ..live_editor import LiveEditorUnavailable, get_live_editor_provider
 
     provider = get_live_editor_provider()
+    live_reason: str | None = None
     if provider is not None:
         try:
             opened = provider.open_instrument_editor(score, ti)
             if isinstance(opened, dict):
                 return None
             return "open_instrument_editor：live provider 未返回状态对象"
-        except LiveEditorUnavailable:
-            pass
-        except (NotImplementedError, AttributeError):
-            pass
+        except LiveEditorUnavailable as exc:
+            live_reason = str(exc) or "LiveEditorUnavailable"
+        except (NotImplementedError, AttributeError) as exc:
+            live_reason = f"{type(exc).__name__}: {exc}"
         except Exception as exc:  # noqa: BLE001 - live errors must stay readable
             return f"open_instrument_editor（live）：{exc}"
 
@@ -303,7 +304,8 @@ def _apply_open_instrument_editor(score: Score, c: EditCommand) -> str | None:
             kwargs["state_path"] = str(v["state_path"])
         vst_worker.open_editor(prog[len("vst3:"):], **kwargs)
     except Exception as exc:  # noqa: BLE001 —— worker 侧错误 → 校验错误（同批语义）
-        return f"open_instrument_editor：{exc}"
+        suffix = f"\n（live 回退原因：{live_reason}）" if live_reason else ""
+        return f"open_instrument_editor：{exc}{suffix}"
     return None
 
 
@@ -355,16 +357,17 @@ def _apply_open_effect_editor(score: Score, c: EditCommand) -> str | None:
     from ..live_editor import LiveEditorUnavailable, get_live_editor_provider
 
     provider = get_live_editor_provider()
+    live_reason: str | None = None
     if provider is not None:
         try:
             opened = provider.open_effect_editor(score, target, track_idx, fx_idx)
             if isinstance(opened, dict):
                 return None
             return "open_effect_editor：live provider 未返回状态对象"
-        except LiveEditorUnavailable:
-            pass
-        except (NotImplementedError, AttributeError):
-            pass
+        except LiveEditorUnavailable as exc:
+            live_reason = str(exc) or "LiveEditorUnavailable"
+        except (NotImplementedError, AttributeError) as exc:
+            live_reason = f"{type(exc).__name__}: {exc}"
         except Exception as exc:  # noqa: BLE001
             return f"open_effect_editor（live）：{exc}"
 
@@ -380,6 +383,7 @@ def _apply_open_effect_editor(score: Score, c: EditCommand) -> str | None:
             kwargs["state_path"] = str(v["state_path"])
         vst_worker.open_editor(plugin, **kwargs)
     except Exception as exc:  # noqa: BLE001
-        return f"open_effect_editor：无实时编辑器且 standalone plugin-editor 不可用：{exc}"
+        suffix = f"\n（live 回退原因：{live_reason}）" if live_reason else ""
+        return f"open_effect_editor：无实时编辑器且 standalone plugin-editor 不可用：{exc}{suffix}"
     return None
 

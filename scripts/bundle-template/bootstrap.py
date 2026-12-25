@@ -149,6 +149,8 @@ def check() -> int:
         mark(r.returncode == 0 and in_root, "tsov 包导入", (loc or r.stderr.strip())[:200])
         r = _run([str(VENV_PY), "-c", "import tsov.webapp.app as a; print('routes', len(a.ROUTE_MODULES))"], timeout=120)
         mark(r.returncode == 0, "Web 壳导入（FastAPI 路由）", (r.stdout.strip() or r.stderr.strip())[:200])
+        r = _run([str(VENV_PY), "-c", "import dawdreamer as d; print(getattr(d, '__version__', '?'))"], timeout=60)
+        mark(r.returncode == 0, "dawdreamer（VST3 worker 宿主）", (r.stdout.strip() or r.stderr.strip())[:200])
         if (VENV / "Lib" / "site-packages" / "torch").is_dir():
             r = _run([str(VENV_PY), "-c", "import torch; print(torch.__version__, '| CUDA:', torch.cuda.is_available())"], timeout=300)
             mark(r.returncode == 0, "torch（转录/渲染依赖）", (r.stdout.strip() or r.stderr.strip())[:200])

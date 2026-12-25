@@ -307,3 +307,23 @@ def test_single_file_vst3_relink_after_removal(tmp_path):
     txt.write_text("x", encoding="utf-8")
     with pytest.raises(SourceError):
         lib.relink(sid, txt)
+
+
+def test_load_preserves_custom_roots_from_file(tmp_path):
+    """P152 回归：默认构造须读取 sources.json 已保存的自定义 roots；缺省时回退 DEFAULT_ROOTS。"""
+    from tsov.sources import DEFAULT_ROOTS
+
+    custom_root = tmp_path / "custom-vst"
+    custom_root.mkdir()
+    db = tmp_path / "sources.json"
+    db.write_text(
+        json.dumps({"schema_version": 1, "roots": [str(custom_root)], "sources": []}),
+        encoding="utf-8",
+    )
+    loaded = SourceLibrary(db)
+    assert loaded.roots == [str(custom_root)]
+
+    empty_db = tmp_path / "empty.json"
+    empty_db.write_text(json.dumps({"schema_version": 1, "sources": []}), encoding="utf-8")
+    fallback = SourceLibrary(empty_db)
+    assert fallback.roots == list(DEFAULT_ROOTS)

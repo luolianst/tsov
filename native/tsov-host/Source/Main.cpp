@@ -5251,7 +5251,7 @@ int runIpcServer(const juce::String& manifestPath,
                             state->ok = (*patchFunction)(state->params,
                                                          state->error,
                                                          state->result);
-                        }, uiError, 15000);
+                        }, uiError, 15000, "graph_patch");
                         if (! ran)
                         {
                             response = makeError(id, -32603,

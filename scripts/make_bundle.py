@@ -62,6 +62,7 @@ SKIP_FILENAMES = {".env", ".env.local", ".env.production"}
 MIN_RUNTIME_ROOTS = [
     "fastapi", "uvicorn", "python-multipart", "numpy", "soundfile", "sounddevice",
     "pretty_midi", "pyfluidsynth", "pedalboard", "pillow", "mcp", "requests", "cryptography",
+    "dawdreamer",
 ]
 
 # vendor 最小白名单（相对仓库根）

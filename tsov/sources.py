@@ -338,7 +338,7 @@ class SourceLibrary:
 
     def __init__(self, path: str | Path | None = None, roots: list[str] | None = None):
         self.path = Path(path) if path is not None else default_sources_path()
-        self.roots = list(roots) if roots is not None else list(DEFAULT_ROOTS)
+        self.roots = list(roots) if roots is not None else []
         self.sources: dict[str, Source] = {}
         self.recent: list[str] = []
         self.errors: list[str] = []

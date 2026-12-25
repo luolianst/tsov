@@ -680,6 +680,43 @@ def test_command_editors_fall_back_to_vst_worker_when_live_unavailable(tmp_path,
     assert opened == [str(plugin), str(fx)]
 
 
+def test_command_editors_preserve_live_unavailable_reason_when_fallback_fails(tmp_path, monkeypatch):
+    import tsov.host.vst_worker as vw
+
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    fx = _plugin(tmp_path, "Fx.vst3")
+    score = _score(plugin, fx)
+
+    class _Unavailable:
+        def open_instrument_editor(self, score, track_idx):
+            raise LiveEditorUnavailable("host not ready")
+
+        def open_effect_editor(self, score, target, track_idx, fx_idx):
+            raise LiveEditorUnavailable("fx host not ready")
+
+        def editor_status(self, project_name=""):
+            return {"mode": "worker", "active": False}
+
+        def save_live_state(self, *args):
+            raise LiveEditorUnavailable("no live host")
+
+    def _boom(path, **kwargs):
+        raise RuntimeError("No module named 'dawdreamer'")
+
+    register_live_editor_provider(_Unavailable())
+    monkeypatch.setattr(vw, "open_editor", _boom)
+
+    _, inst = EditBatch().add("open_instrument_editor", track=0).apply(score)
+    _, eff = EditBatch().add(
+        "open_effect_editor",
+        track=0,
+        value={"target": "track", "index": 0},
+    ).apply(score)
+
+    assert not inst.ok and "host not ready" in inst.errors[0] and "dawdreamer" in inst.errors[0]
+    assert not eff.ok and "fx host not ready" in eff.errors[0] and "dawdreamer" in eff.errors[0]
+
+
 def test_state_persistence_ops_are_journaled_and_undoable(tmp_path):
     plugin = _plugin(tmp_path, "Inst.vst3")
     fx = _plugin(tmp_path, "Fx.vst3")
