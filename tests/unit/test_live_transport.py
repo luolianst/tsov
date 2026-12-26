@@ -1654,3 +1654,19 @@ def test_start_sidecar_default_device_and_fallback(monkeypatch, tmp_path):
     )
     assert seen_devices == ["NoSuchDeviceXYZ", ""]
     manifest.unlink(missing_ok=True)
+
+
+def test_preview_ends_on_audible_clock(monkeypatch):
+    transport = LiveTransport(EventBus())
+    transport._stop.clear()
+    transport._preview_end = 1.0
+    ticks = iter([1000, 1010])
+    client = SimpleNamespace(state=lambda: {"playing": True, "playhead": next(ticks),
+                                             "outputLatencySamples": 10})
+    transport._client = client
+    events = []
+    monkeypatch.setattr(transport.bus, "publish", lambda p, e, d: events.append(e))
+    monkeypatch.setattr(transport, "pause", lambda name: events.append("paused " + name))
+    transport._stream_playhead(client, "demo", 1000)
+    assert events == ["playhead", "paused demo"]
+    assert transport._preview_end is None

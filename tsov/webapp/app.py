@@ -63,6 +63,8 @@ def create_app(output_dir: str | Path = "output") -> FastAPI:
 
     for mod in ROUTE_MODULES:
         mod.register(app)
+    from . import workbench
+    workbench.register(app)
 
     # ---------------- 静态前端（最后挂载；/api 路由先注册，不受影响） ----------------
 

@@ -630,7 +630,7 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
 
     # 首轮带工程上下文；后续轮只发用户消息（上下文已在会话历史里）
     if any(m.get("role") == "user" for m in session.messages):
-        user_msg = task
+        user_msg = task + ("\n" + sel_note if sel_note else "")
     else:
         user_msg = brief
     session.add("user", user_msg)
@@ -641,6 +641,10 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
     adopted_any = False   # 批B2（P41）：本轮任一次采用（逐工具下放或轮末）——agent_answer 口径
     try:
         registry = build_default_registry(skills=skills_lib)
+        if hasattr(state, "workbench"):
+            from ..agent.workbench import specs
+            for spec in specs(lambda _, data: state.workbench(project_name, data)):
+                registry.register(spec)
 
         answer = ""
         for turn in range(1, config.AGENT_MAX_TURNS + 1):

@@ -344,3 +344,5 @@ def register(app: FastAPI) -> None:
         payload = _finish(rep)
         payload["mode"] = "legacy"
         return payload
+
+    st().record_commands = (record_start, record_stop, record_status)

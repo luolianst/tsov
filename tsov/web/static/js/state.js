@@ -229,6 +229,22 @@ export function setState(s, opts) {
 }
 
 export function setDiff(d) { store.diff = d; bus.dispatch('diff'); }
+
+// Send a bounded snapshot to the local Agent. No polling or note contents.
+let selectionTimer;
+function reportSelection() {
+  clearTimeout(selectionTimer);
+  selectionTimer = setTimeout(() => {
+    if (!store.project || document.hidden) return;
+    const { track, indices } = store.selection;
+    fetch('/api/projects/' + encodeURIComponent(store.project) + '/workbench/selection', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ track, indices: indices.slice(0, 256) }),
+    }).catch(() => {});
+  }, 100);
+}
+bus.on('selection', reportSelection);
+bus.on('state', reportSelection);
 export function clearDiff() { store.diff = null; bus.dispatch('diff'); }   // 批B2：徽章/叠层统一由 store.diff 驱动（diff_applied → setDiff）；清除 = 置空
 
 export function setSelection(track, indices, opts) {

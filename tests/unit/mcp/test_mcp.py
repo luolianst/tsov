@@ -582,3 +582,35 @@ def test_mcp_heavy_path_guard(monkeypatch):
         assert _run(case())
     finally:
         rmtree_force(ws)
+
+
+def test_workbench_readonly_and_control(tmp_path, monkeypatch):
+    from tsov.agent import tools_compose
+
+    calls = []
+    def fake(url, **kw):
+        calls.append(kw["payload"])
+        return {"ok": True}
+
+    monkeypatch.setattr(tools_compose, "_live_json_request", fake)
+    monkeypatch.setenv("TSOV_WEB_URL", "http://127.0.0.1:8790")
+    monkeypatch.delenv("TSOV_MCP_DISABLE_LIVE_PROXY", raising=False)
+    store = ProjectStore(tmp_path, allow_write=True, web_guard="off")
+    store.create_project("demo")
+
+    async def case(write):
+        async with _client(ProjectStore(tmp_path, allow_write=write)) as c:
+            names = {t.name for t in (await c.list_tools()).tools}
+            assert ("workbench_control" in names) == write
+            assert "workbench_status" in names
+            status = await c.call_tool("workbench_status", {"project": "demo"})
+            assert not status.is_error
+            spoof = await c.call_tool("workbench_status", {"project": "demo", "action": "play"})
+            assert spoof.is_error
+            result = await c.call_tool("workbench_control", {"project": "demo", "action": "play_range",
+                                                             "start": 0, "end": 1})
+            assert bool(result.is_error) != write
+
+    asyncio.run(case(False))
+    asyncio.run(case(True))
+    assert [c["action"] for c in calls] == ["status", "status", "play_range"]

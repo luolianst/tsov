@@ -1106,6 +1106,34 @@ function renderRec() {
   if (v2s) v2s.addEventListener('click', () => bus.dispatch('voice2score', {}));
 }
 
+function showRecording(btn) {
+  clearInterval(recState.timer);
+  recState.recording = true;
+  recState.startedAt = Date.now();
+  btn.textContent = t('■ 停止');
+  btn.classList.add('recording');
+  recState.timer = setInterval(() => {
+    const el = recPane.querySelector('#rec-timer');
+    if (el) el.textContent = recFmt((Date.now() - recState.startedAt) / 1000);
+  }, 200);
+}
+
+bus.on('agent_record', (d) => {
+  if (!d.active) {
+    clearInterval(recState.timer);
+    recState.recording = false;
+    renderRec();
+    return;
+  }
+  bus.dispatch('focus-rec');
+  const btn = recPane?.querySelector('#rec-btn');
+  if (btn) {
+    recState.project = store.project;
+    showRecording(btn);
+  }
+  bus.dispatch('toast', t('开始录制'));
+});
+
 async function recToggle(btn, selIn, selOut) {
   if (recState.busy) return;
   recState.busy = true;
@@ -1118,14 +1146,7 @@ async function recToggle(btn, selIn, selOut) {
         out_device: monitor ? Number(selOut.value) : null,
         monitor,
       });
-      recState.recording = true;
-      recState.startedAt = Date.now();
-      btn.textContent = t('■ 停止');
-      btn.classList.add('recording');
-      recState.timer = setInterval(() => {
-        const el = recPane.querySelector('#rec-timer');
-        if (el) el.textContent = recFmt((Date.now() - recState.startedAt) / 1000);
-      }, 200);
+      showRecording(btn);
       bus.dispatch('toast', monitor ? t('开始录制（监听已开）') : t('开始录制'));
     } else {
       btn.disabled = true;

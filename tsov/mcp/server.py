@@ -198,6 +198,9 @@ def build_server(store: ProjectStore) -> Server:
     from ..core.score import Score
 
     registry = build_default_registry()
+    from ..agent.workbench import remote, specs
+    workbench = {s.name: s for s in specs(lambda p, a: remote(store, p, a), external=True)
+                 if store.allow_write or s.name == "workbench_status"}
     enabled: list[str] = list(READ_REGISTRY_TOOLS)
     if store.allow_write:
         enabled += list(WRITE_REGISTRY_TOOLS) + list(HEAVY_REGISTRY_TOOLS)
@@ -225,6 +228,8 @@ def build_server(store: ProjectStore) -> Server:
                     input_schema=schema,
                 )
             )
+        tools.extend(types.Tool(name=s.name, description=s.description, input_schema=s.parameters)
+                     for s in workbench.values())
         return types.ListToolsResult(tools=tools)
 
     # ---- 会话工具 ----
@@ -516,6 +521,8 @@ def build_server(store: ProjectStore) -> Server:
         args = dict(params.arguments or {})
 
         def _dispatch() -> str:
+            if name in workbench:
+                return workbench[name].handler(args)
             if name in session_names:
                 return _call_session_tool(name, args)
             if name in WRITE_REGISTRY_TOOLS and name in enabled:

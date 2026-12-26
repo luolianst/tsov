@@ -169,3 +169,29 @@ def test_record_stop_add_track_false(env):
     st = env["client"].get(f"/api/projects/{name}/state").json()
     kinds = [t.get("kind") for t in st["score"]["tracks"]]
     assert "audio" not in kinds  # 没加轨
+
+
+def test_workbench_recording_and_selection(env):
+    import os
+    from tsov.agent.workbench import specs
+
+    _fake_record(env["monkeypatch"])
+    name = _make_project(env)
+    state = env["app"].state.tsov
+    url = f"/api/projects/{name}/workbench"
+    client = env["client"]
+    root = os.path.normcase(str((env["dir"] / name).resolve()))
+    assert client.post(url, json={"root": "wrong", "action": "play"}).status_code == 409
+    assert client.post(url, json={"root": root, "action": "play_range", "start": 3, "end": 1}).status_code == 400
+    assert client.post(url, json={"root": root, "action": "start_recording", "confirmed": False}).status_code == 400
+    assert client.post(url + "/selection", json={"track": 0, "indices": [1]}).status_code == 200
+    status, control = specs(lambda _, args: state.workbench(name, args))
+    with pytest.raises(ValueError):
+        status.handler({"action": "play"})
+    assert '"indices": [1]' in status.handler({})
+    control.handler({"action": "start_recording", "confirmed": True})
+    assert '"recording": true' in status.handler({})
+    result = client.post(url, json={"root": root, "action": "stop_recording"})
+    assert result.json()["added"]
+    assert len(state.get_project(name).score.tracks) == 2
+    assert '"recording": false' in status.handler({})

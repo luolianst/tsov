@@ -25,7 +25,7 @@ export const bus = {
 const SSE_TYPES = [
   'agent_turn', 'agent_tool', 'agent_answer', 'agent_error', 'agent_delta',
   /* 批B P20/P23：流等待心跳 / 断流重试（后端新事件——白名单不登记即不转发） */
-  'agent_wait', 'agent_retry',
+  'agent_wait', 'agent_retry', 'agent_record',
   'state_updated', 'diff_applied', 'playback_start', 'playback_pause', 'playback_stop',
   'playhead',
   'render_progress', 'render_done',

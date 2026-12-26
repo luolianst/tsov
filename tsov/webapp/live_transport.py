@@ -450,6 +450,7 @@ class LiveTransport:
         self._progressive_total_active: int = 0
         self._warmup_current_track: str = ""
         self._warmup_gen: int = 0
+        self._preview_end: float | None = None
         self._play_gen = 0        # stop() 只释放「本代」设备：新起播后到的 stop 不杀设备
         self._invalidate_seq = 0
         self._client_invalidate_seq = 0
@@ -4016,6 +4017,7 @@ class LiveTransport:
         project,
         *,
         start: float = 0.0,
+        until: float | None = None,
         loop: tuple[float, float] | None = None,
         metronome: bool | None = None,
     ) -> dict:
@@ -4075,6 +4077,7 @@ class LiveTransport:
 
             transport_started = time.perf_counter()
             self._loop = loop
+            self._preview_end = until
             self._stop.clear()
             sample_rate = float(client.info.get("sampleRate", 44100.0))
             loop_start = int(round(loop[0] * sample_rate)) if loop else 0
@@ -5278,6 +5281,7 @@ class LiveTransport:
         while True:
             if self._stop.is_set():
                 break
+            generation = self._play_gen
             try:
                 state = client.state()
             except Exception as exc:  # noqa: BLE001
@@ -5301,6 +5305,17 @@ class LiveTransport:
             # The speaker is hearing this far behind the source clock; expose the
             # audible position so the playhead lines up with what the user hears.
             playhead = max(0.0, playhead - latency)
+            end = self._preview_end
+            if end is not None and playhead >= end:
+                with self._lifecycle_lock:
+                    if (generation == self._play_gen and self._client is client
+                            and not self._stop.is_set() and self._preview_end == end):
+                        self._preview_end = None
+                        self.pause(project_name)
+                        if self._thread is threading.current_thread():
+                            self._thread = None
+                        break
+                continue
             loop = self._loop
             if loop is not None and playhead >= loop[1]:
                 # The host loops at sample boundaries; this only guards a host
