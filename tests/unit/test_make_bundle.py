@@ -92,12 +92,12 @@ def test_bundle_only_allows_release_host_and_public_docs(tmp_path: Path):
 
 
 def test_minimal_runtime_closure_is_web_only():
-    """最小运行时闭包不包含 torch/转录/分离/VST3 等重型依赖。"""
+    """最小运行时闭包包含 dawdreamer，不含 torch/转录/分离等重型依赖。"""
     mod = _load_make_bundle()
     names = {d.metadata.get("Name", "").lower() for d in mod.minimal_runtime_closure()}
-    for needed in ("fastapi", "uvicorn", "numpy", "soundfile", "pretty_midi", "mcp"):
+    for needed in ("fastapi", "uvicorn", "numpy", "soundfile", "pretty_midi", "mcp", "dawdreamer"):
         assert needed in names
-    for excluded in ("torch", "transformers", "librosa", "scipy", "dawdreamer",
+    for excluded in ("torch", "transformers", "librosa", "scipy",
                      "audio-separator", "noisereduce", "onnxruntime"):
         assert excluded not in names
 
