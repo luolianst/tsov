@@ -135,6 +135,8 @@ cmake --build native/tsov-host/build --config Release
 
 </details>
 
+**v0.4 开发进度** · 目标是免鼠标编曲。源码版已为内置对话和 MCP 接入实时工作台控制，纯语音流程仍在开发。v0.3 预览包不含本次新增控制。
+
 ## 社区与反馈
 
 想交流编曲或分享作品？欢迎加入 **tsov 交流反馈群**（QQ 群 **958371742**），也可以写信给 [azsama@qq.com](mailto:azsama@qq.com)。

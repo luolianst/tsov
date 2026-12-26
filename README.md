@@ -135,6 +135,8 @@ Open http://127.0.0.1:8790 and import MIDI into a new project. Move a note in th
 
 </details>
 
+**In development for v0.4** · Mouse-free arranging. The source build adds live workstation controls for web chat and MCP. Voice-only operation is still in development. The v0.3 preview does not include these controls.
+
 ## Community and feedback
 
 Share what you made or follow development on [X (@liansamavvv)](https://x.com/liansamavvv). You can also reach me at [luolian706@gmail.com](mailto:luolian706@gmail.com).
