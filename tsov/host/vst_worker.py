@@ -886,7 +886,7 @@ class VstWorkerPool:
             return worker
         return None
 
-    def run(self, plugin_path: str | None, fn, *, use_worker: bool = True,
+    def run(self, plugin_path: str | None, fn, *, use_worker: bool = True, isolated: bool = False,
             cancel_event=None, deadline: float | None = None):
         """在正确路由的 worker 上下文中执行一次轨道渲染函数。"""
         check_request_abort(cancel_event, deadline, "开始 VST 冷渲")
@@ -900,7 +900,7 @@ class VstWorkerPool:
         abort_token = None
         try:
             if use_worker:
-                worker = self._global_for(plugin_path)
+                worker = None if isolated else self._global_for(plugin_path)
                 if worker is None:
                     worker = self._acquire_idle(cancel_event, deadline)
                     pooled = True

@@ -165,6 +165,26 @@ def apply_track_mix(stereo: np.ndarray, tr, times: np.ndarray) -> np.ndarray:
     return out * _pan_matrix(lg, rg)
 
 
+def _silent_sampler(track, buf) -> bool:
+    """Only state-backed streaming samplers opt into isolated recovery (P156)."""
+    inst = track.instrument
+    program = str(inst.program or "")
+    if (not track.notes or not program.startswith("vst3:")
+            or (inst.preset or {}).get("kind") != "state"):
+        return False
+    from .diagnostics import SILENCE_FLOOR_DBFS
+    floor = 10.0 ** (SILENCE_FLOOR_DBFS / 20.0)
+    if buf.size and (np.max(buf) > floor or np.min(buf) < -floor):
+        return False
+    from .plugin_maps import warmup_seconds_for
+    return warmup_seconds_for(program[len("vst3:"):]) > 0
+
+
+def _cached_stem(cache, key, track):
+    buf = cache.load(key)
+    return None if buf is not None and _silent_sampler(track, buf) else buf
+
+
 def render_buses(
     session: HostSession,
     samplerate: int | None = None,
@@ -271,7 +291,7 @@ def render_buses(
             if not program.startswith(("vst3:", "sfz:")):
                 continue
             key = cache.key_for(tr, samplerate)
-            buf = cache.load(key)
+            buf = _cached_stem(cache, key, tr)
             if buf is None:
                 cold.append((plan["idx"], plan["ht"], key))
             else:
@@ -299,7 +319,8 @@ def render_buses(
                                     ht, samplerate, n_frames,
                                     cancel_event=cancel_event, deadline=deadline,
                                 )
-                                cache.save(key, buf, samplerate)
+                                if not _silent_sampler(ht.track, buf):
+                                    cache.save(key, buf, samplerate)
                                 return buf
 
                             return pool.run(
@@ -358,7 +379,7 @@ def render_buses(
                 if state == "cached" and on_progress:
                     on_progress({"idx": idx, "name": name, "state": "cached"})
             else:
-                buf = cache.load(key)
+                buf = _cached_stem(cache, key, tr)
                 if buf is None:
                     if on_progress:
                         on_progress({"idx": idx, "name": name, "state": "render"})
@@ -366,7 +387,8 @@ def render_buses(
                         ht, samplerate, n_frames,
                         cancel_event=cancel_event, deadline=deadline,
                     )
-                    cache.save(key, buf, samplerate)
+                    if not _silent_sampler(tr, buf):
+                        cache.save(key, buf, samplerate)
                     if stats is not None:
                         stats.setdefault("rendered", []).append(name)
                 else:
@@ -384,6 +406,25 @@ def render_buses(
                 ht, samplerate, n_frames,
                 cancel_event=cancel_event, deadline=deadline,
             )
+
+        # Retry only state-backed streaming instruments, after the cold pool has
+        # drained. Never replace an explicit freeze or an open editor instance.
+        if (not getattr(tr, "freeze", None) and not isinstance(ht.source, AudioClipSource)
+                and _silent_sampler(tr, buf)):
+            plugin = tr.instrument.program[len("vst3:"):]
+            check_request_abort(cancel_event, deadline, "采样器独立复测")
+            if stats is not None:
+                stats.setdefault("sampler_retries", []).append(idx)
+            with VstWorkerPool(1) as retry:
+                buf = retry.run(
+                    plugin,
+                    lambda: _call_render_track_source(
+                        ht, samplerate, n_frames, cancel_event=cancel_event, deadline=deadline,
+                    ),
+                    isolated=True, cancel_event=cancel_event, deadline=deadline,
+                )
+            if cache is not None and not _silent_sampler(tr, buf):
+                cache.save(key, buf, samplerate)
 
         # P62a（10-14）：stem 峰值采集（静音体检用；缓冲区已在手，零额外渲染成本）
         if stats is not None:
