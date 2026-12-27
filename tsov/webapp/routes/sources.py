@@ -33,7 +33,7 @@ def register(app: FastAPI) -> None:
         b = body or SourceScanIn()
         try:
             result = lib.scan(roots=b.roots, force=b.force)
-        except SourceError as exc:
+        except (SourceError, OSError, ValueError) as exc:
             raise _source_error(exc) from exc
         return {"ok": True, **result, "summary": lib.summary()}
 

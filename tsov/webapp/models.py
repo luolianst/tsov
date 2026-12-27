@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class SettingsIn(BaseModel):
@@ -143,6 +143,7 @@ class ExportIn(BaseModel):
 class ChatIn(BaseModel):
     project: str
     message: str
+    playhead: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     base_rev: str = "HEAD"   # 议题 ④：当前编辑目标版本（注入 agent prompt，A 路不允许旧版分叉）
     # M-V3（交互闭环）：人工标注确定性先行（最高优先级、不走 LLM）+ 选区上下文（「这里/这段」指代）
     annotations: list[dict] | None = None

@@ -5,7 +5,6 @@
 - apply：勾选批量（缺省全选）→ before 对拍 → 命令层事务 EditBatch → after 对拍 → 应用小结
 - preview：单条建议在副本上试跑渲染（工程零改动；A/B 试听）
 - 记账：tune/events.jsonl 结构化事件 + agents.md 历史（LLM 提炼，失败降级公式文本）
-  + agents-user.md 统计块（确定性累计）
 - SSE：diff_applied / state_updated / tune_updated（另一通道的 UI 也刷新）
 """
 
@@ -221,16 +220,14 @@ def register(app: FastAPI) -> None:
                             "errors": result.get("errors") or [],
                             "report_status": report.get("status")})
 
-        # 记账：agents.md 历史（LLM 提炼→公式兜底）+ 全局统计（确定性累计）；失败不阻塞
+        # 日常只记本工程，跨曲偏好由收尾动作逐项确认。
         sels = [s for s in (batch.get("suggestions") or [])
                 if str(s.get("id")) in set(meta["ids"])]
         try:
-            if not (proj.root / agents_mod.FILE).is_file():
-                agents_mod.sync_project_agents(proj.root, proj.score, name=proj.name)
             hist = _distill_history(batch, sels, report) or _formula_history(sels, report)
-            agents_mod.append_history(proj.root, f"{time.strftime('%Y-%m-%d %H:%M')} · "
-                                                  f"调参应用（{ts}）——{hist}")
-            agents_mod.update_user_stats(delta=meta["by_kind"])
+            agents_mod.context_action(proj, {"action": "append", "kind": "applied", "source": "调参",
+                                             "version": agents_mod.context_read(proj.root)["version"],
+                                             "text": f"调参应用（{ts}）——{hist}".replace("\n", " ").replace(" · ", "，")[:500]})
         except Exception:  # noqa: BLE001
             pass
         st().bus.publish(name, "tune_updated", {"batch_ts": ts, "state": "adopted", "n": meta["n"]})

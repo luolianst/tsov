@@ -614,3 +614,72 @@ def test_workbench_readonly_and_control(tmp_path, monkeypatch):
     asyncio.run(case(False))
     asyncio.run(case(True))
     assert [c["action"] for c in calls] == ["status", "status", "play_range"]
+
+
+def test_context_handoff_and_explicit_closeout(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from tsov import agents
+    from tsov.host.project import Project
+    from tsov.web import create_app
+
+    out = tmp_path / "output"
+    a = Project.create("a", Score(tracks=[Track(name="piano")]), parent=out)
+    b = Project.create("b", Score(tracks=[Track(name="piano")]), parent=out)
+    global_md = tmp_path / "agents-user.md"
+    monkeypatch.setattr(agents, "user_agents_path", lambda: global_md)
+    (a.root / "agents.md").write_text("# 本曲\n手写区保留\n", encoding="utf8")
+    route = "/api/projects/a/agents"
+    with TestClient(create_app(out)) as web:
+        assert web.post(route + "/sync").is_success
+        first = web.get(route).json()
+        assert not global_md.exists()
+        assert web.post(route + "/context", json={
+            "action": "append", "version": first["version"], "kind": "intent",
+            "text": "保护旋律", "source": "Web"}).is_success
+
+        async def run():
+            async def read(client):
+                response = await client.call_tool("project_context", {"project": "a"})
+                assert not response.is_error
+                return json.loads(response.content[0].text)
+
+            async def change(client, data, *, fail=False):
+                response = await client.call_tool("update_project_context", data)
+                assert bool(response.is_error) == fail, response.content
+                if not fail:
+                    return json.loads(response.content[0].text)
+
+            async with _client(ProjectStore(tmp_path, allow_write=True, web_guard="off")) as one:
+                base = await read(one)
+                request = {"action": "append", "project": "a", "version": base["version"],
+                           "kind": "proposal", "source": "甲", "text": "减一轨"}
+                assert (await change(one, request))["appended"]
+                assert not (await change(one, request))["appended"]
+                await change(one, {**request, "text": "旧版本"}, fail=True)
+                await change(one, {**request, "project": "b"}, fail=True)
+            async with _client(ProjectStore(tmp_path, web_guard="off")) as ro:
+                assert "减一轨" in (await read(ro))["project_md"]
+                await change(ro, request, fail=True)
+            async with _client(ProjectStore(tmp_path, allow_write=True, web_guard="off")) as two:
+                current = await read(two)
+                for kind, text in [("decision", "保留原轨，理由是保留衔接"), ("preference", "导出前核对峰值")]:
+                    current = await change(two, {**request, "kind": kind, "text": text,
+                                                 "source": "乙", "version": current["version"]})
+                assert web.post(route + "/sync").is_success
+                current = await read(two)
+                doc = current["project_md"]
+                assert doc.count("减一轨") == doc.count(agents.STATE_BEGIN) == 1
+                assert all(k in doc for k in ("手写区保留", "保护旋律", "甲", "乙", "保留原轨"))
+                base = {"project": "a", "version": current["version"]}
+                options = await change(two, {**base, "action": "closeout"})
+                assert list(options["candidates"].values()) == ["导出前核对峰值"]
+                confirm = {**base, "action": "confirm", "candidate": next(iter(options["candidates"]))}
+                await change(two, {**confirm, "confirmed": False}, fail=True)
+                assert not global_md.exists()
+                assert (await change(two, {**confirm, "confirmed": True}))["saved"]
+                old = global_md.read_bytes()
+                await change(two, {**confirm, "confirmed": True}, fail=True)
+                assert not (await change(two, {**base, "action": "closeout"}))["candidates"]
+                assert global_md.read_bytes() == old and "减一轨" not in old.decode()
+                assert not (b.root / "agents.md").exists()
+        _run(run())

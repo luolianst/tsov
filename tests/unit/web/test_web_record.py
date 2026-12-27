@@ -195,3 +195,46 @@ def test_workbench_recording_and_selection(env):
     assert result.json()["added"]
     assert len(state.get_project(name).score.tracks) == 2
     assert '"recording": false' in status.handler({})
+
+
+@pytest.mark.parametrize("failure", [PermissionError("denied"), OSError("disconnected")])
+def test_record_failure_stops_indicator_and_allows_retry(env, failure):
+    name = _make_project(env)
+    url = f"/api/projects/{name}/record/"
+    client = env["client"]
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    env["monkeypatch"].setattr(record_mod, "record_with_monitor", fail)
+    assert client.post(url + "start", json={}).status_code == 200
+    tsov.web._recorder.thread.join(timeout=2)
+    status = client.get(url + "status").json()
+    assert not status["recording"] and str(failure) in status["error"]
+    assert client.post(url + "stop", json={}).status_code == 500
+    _fake_record(env["monkeypatch"])
+    assert client.post(url + "start", json={}).status_code == 200
+    assert client.post(url + "stop", json={}).json()["added"]
+
+
+def test_no_inputs_and_failed_import_keeps_original(env):
+    name = _make_project(env)
+    other = _make_project(env, "other")
+    client = env["client"]
+    env["monkeypatch"].setattr(record_mod, "list_input_devices", lambda: [])
+    assert client.get("/api/record/devices").json()["inputs"] == []
+    _fake_record(env["monkeypatch"])
+    url = f"/api/projects/{name}/record/"
+    assert client.post(url + "start", json={}).status_code == 200
+    assert not client.get(f"/api/projects/{other}/record/status").json()["recording"]
+    assert client.post(f"/api/projects/{other}/record/stop", json={}).status_code == 409
+
+    def fail(*args, **kwargs):
+        raise ValueError("cannot import")
+
+    project = env["app"].state.tsov.get_project(name)
+    env["monkeypatch"].setattr(project, "import_audio", fail)
+    assert client.post(url + "stop", json={}).status_code == 400
+    original, = (project.root / "audio" / ".incoming").glob("*.wav")
+    assert sf.info(str(original)).frames == 57600
+    assert len(project.score.tracks) == 1

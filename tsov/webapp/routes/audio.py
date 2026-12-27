@@ -248,6 +248,8 @@ def register(app: FastAPI) -> None:
     def record_status(name: str) -> dict:
         """录音状态（前端计时/轮询）。"""
         st().get_project(name)
+        if _recorder.project != name:
+            return {"project": name, "recording": False, "elapsed": None, "error": None}
         side = st().record_sidecar
         if side.active:
             s = side.status()
@@ -286,9 +288,9 @@ def register(app: FastAPI) -> None:
                 info = proj.import_audio(src, name=body.get("name"))
             except ValueError as e:
                 raise HTTPException(400, str(e)) from e
-            finally:
+            else:
                 try:
-                    src.unlink(missing_ok=True)  # 临时 wav 用完即删（内容已转 flac 入库）
+                    src.unlink(missing_ok=True)  # 仅入库成功后清理；导入失败保留原录音。
                 except OSError:
                     pass
 
@@ -329,7 +331,7 @@ def register(app: FastAPI) -> None:
             if _recorder.project and _recorder.project != name:
                 raise HTTPException(409, f"当前录音属于工程 {_recorder.project!r}——请到该工程停止（防串工程入库）")
             th = _recorder.thread
-            if th is None or not th.is_alive():
+            if th is None:
                 raise HTTPException(409, "当前没有进行中的录音")
             if _recorder.stop_event is not None:
                 _recorder.stop_event.set()

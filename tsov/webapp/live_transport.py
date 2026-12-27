@@ -114,6 +114,10 @@ class LiveSyncError(RuntimeError):
     """The latest project revision could not reach the live graph in time."""
 
 
+class LiveRequestSuperseded(RuntimeError):
+    """A newer live-host request replaced this one while it was waiting."""
+
+
 class LiveControlWorker:
     """Single-flight, latest-wins background sync queue for one project."""
 
@@ -403,6 +407,24 @@ class LiveTransport:
         self._active_lock = threading.Lock()
         self._session_lock = threading.RLock()
         self._lifecycle_lock = threading.RLock()
+        self._operation_lock = threading.Lock()
+        # Serialize only the final host transport intent. Slow host RPCs never
+        # run while _operation_lock is held, but stop must land after an
+        # already-started play sequence.
+        self._transport_intent_lock = threading.Lock()
+        self._operation_local = threading.local()
+        self._operation_seq = 0
+        self._live_operation: dict[str, Any] = {
+            "request_id": 0,
+            "state": "idle",
+            "project": None,
+            "action": None,
+            "phase": None,
+            "started_at": None,
+            "elapsed_ms": 0.0,
+            "error": None,
+            "retryable": False,
+        }
         self._workers_lock = threading.Lock()
         self._workers: dict[str, LiveControlWorker] = {}
         self._client: HostClient | None = None
@@ -457,7 +479,259 @@ class LiveTransport:
         self._idle_timer: threading.Timer | None = None   # 停播后的常驻回收计时器
         self._metronome_enabled: bool = False
         self._release_timeout: float = 2.0
+        self._stop_send_timeout: float = 1.0
         self._last_loaded_graph: dict[str, Any] | None = None
+
+    def _live_operation_snapshot(self, project_name: str = "") -> dict[str, Any]:
+        with self._operation_lock:
+            operation = dict(self._live_operation)
+        if project_name and str(operation.get("project") or "") not in (
+            "",
+            project_name,
+        ):
+            return {
+                "request_id": 0,
+                "state": "idle",
+                "project": project_name,
+                "action": None,
+                "phase": None,
+                "elapsed_ms": 0.0,
+                "error": None,
+                "retryable": False,
+            }
+        started_at = operation.pop("started_at", None)
+        if operation.get("state") == "loading" and started_at is not None:
+            operation["elapsed_ms"] = round(
+                max(0.0, time.monotonic() - float(started_at)) * 1000,
+                1,
+            )
+        else:
+            operation["elapsed_ms"] = round(
+                max(0.0, float(operation.get("elapsed_ms", 0.0) or 0.0)), 1
+            )
+        return operation
+
+    def _publish_live_operation(self, operation: dict[str, Any]) -> None:
+        public = dict(operation)
+        public.pop("started_at", None)
+        self.bus.publish(str(public.get("project") or ""), "live_operation", public)
+
+    def _begin_live_operation(self, project_name: str, action: str) -> int:
+        with self._operation_lock:
+            self._operation_seq += 1
+            request_id = self._operation_seq
+            self._live_operation = {
+                "request_id": request_id,
+                "state": "loading",
+                "project": str(project_name),
+                "action": str(action),
+                "phase": "queued",
+                "started_at": time.monotonic(),
+                "elapsed_ms": 0.0,
+                "error": None,
+                "retryable": False,
+            }
+            snapshot = dict(self._live_operation)
+        self._publish_live_operation(snapshot)
+        return request_id
+
+    def _set_live_operation_phase(self, request_id: int | None, phase: str) -> None:
+        if request_id is None:
+            return
+        with self._operation_lock:
+            if (
+                int(self._live_operation.get("request_id", 0) or 0) != int(request_id)
+                or self._live_operation.get("state") != "loading"
+            ):
+                return
+            self._live_operation["phase"] = str(phase)
+            snapshot = dict(self._live_operation)
+        self._publish_live_operation(snapshot)
+
+    def _finish_live_operation(
+        self,
+        request_id: int,
+        *,
+        state: str,
+        error: str | None = None,
+    ) -> None:
+        with self._operation_lock:
+            if (
+                int(self._live_operation.get("request_id", 0) or 0) != int(request_id)
+                or self._live_operation.get("state") != "loading"
+            ):
+                return
+            started_at = self._live_operation.get("started_at")
+            elapsed_ms = (
+                max(0.0, time.monotonic() - float(started_at)) * 1000
+                if started_at is not None
+                else float(self._live_operation.get("elapsed_ms", 0.0) or 0.0)
+            )
+            self._live_operation.update({
+                "state": str(state),
+                "phase": str(state),
+                "elapsed_ms": round(elapsed_ms, 1),
+                "error": error,
+                "retryable": str(state) == "failed",
+                "started_at": None,
+            })
+            snapshot = dict(self._live_operation)
+        self._publish_live_operation(snapshot)
+
+    def _run_live_operation(self, project: Any, action: str, callback):
+        project_name = str(getattr(project, "name", "") or "")
+        request_id = self._begin_live_operation(project_name, action)
+        previous_id = getattr(self._operation_local, "request_id", None)
+        self._operation_local.request_id = request_id
+        try:
+            result = callback()
+        except LiveRequestSuperseded:
+            return {
+                "ok": False,
+                "superseded": True,
+                "project": project_name,
+                "action": action,
+            }
+        except Exception as exc:
+            self._finish_live_operation(
+                request_id,
+                state="failed",
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            raise
+        else:
+            if isinstance(result, dict) and result.get("ok") is False:
+                self._finish_live_operation(
+                    request_id,
+                    state="failed",
+                    error=str(
+                        result.get("error")
+                        or result.get("reason")
+                        or "实时宿主加载失败"
+                    ),
+                )
+            else:
+                self._finish_live_operation(request_id, state="ready")
+            return result
+        finally:
+            self._operation_local.request_id = previous_id
+
+    def _current_operation_id(self) -> int | None:
+        value = getattr(self._operation_local, "request_id", None)
+        return int(value) if value is not None else None
+
+    def _assert_live_request_current(self) -> None:
+        request_id = self._current_operation_id()
+        if request_id is None:
+            return
+        with self._operation_lock:
+            if (
+                int(self._live_operation.get("request_id", 0) or 0) != request_id
+                or self._live_operation.get("state") != "loading"
+            ):
+                raise LiveRequestSuperseded("实时宿主请求已被更新操作取代")
+
+    def _assert_live_project_current(self, project_name: str) -> None:
+        request_id = self._current_operation_id()
+        if request_id is None:
+            return
+        with self._operation_lock:
+            if (
+                str(self._live_operation.get("project") or "") != str(project_name)
+                or self._live_operation.get("state") != "loading"
+            ):
+                raise LiveRequestSuperseded("工程切换或停播已取消旧的实时加载请求")
+
+    def _commit_client_if_current(
+        self,
+        project,
+        client: HostClient,
+        manifest: Path,
+        used_type: str,
+        tracks: list[dict[str, Any]],
+        buses: list[dict[str, Any]],
+        master_effects: list[dict[str, Any]],
+        selected: list[int],
+        *,
+        invalidate_seq: int | None = None,
+        loaded_graph: dict[str, Any] | None = None,
+    ) -> bool:
+        """Atomically validate the active request and publish its new client."""
+
+        request_id = self._current_operation_id()
+        if request_id is None:
+            self._commit_client(
+                project,
+                client,
+                manifest,
+                used_type,
+                tracks,
+                buses,
+                master_effects,
+                selected,
+                invalidate_seq=invalidate_seq,
+                loaded_graph=loaded_graph,
+            )
+            return True
+        with self._operation_lock:
+            if (
+                int(self._live_operation.get("request_id", 0) or 0) != request_id
+                or self._live_operation.get("state") != "loading"
+                or str(self._live_operation.get("project") or "")
+                != str(getattr(project, "name", "") or "")
+            ):
+                return False
+            self._commit_client(
+                project,
+                client,
+                manifest,
+                used_type,
+                tracks,
+                buses,
+                master_effects,
+                selected,
+                invalidate_seq=invalidate_seq,
+                loaded_graph=loaded_graph,
+            )
+            return True
+
+    def _operation_phase(self, phase: str) -> None:
+        self._set_live_operation_phase(self._current_operation_id(), phase)
+
+    def _cancel_live_operation(self, project_name: str = "") -> bool:
+        cancelled, _request_id = self._cancel_live_operation_with_id(project_name)
+        return cancelled
+
+    def _cancel_live_operation_with_id(
+        self,
+        project_name: str = "",
+    ) -> tuple[bool, int]:
+        with self._operation_lock:
+            operation = self._live_operation
+            current_project = str(operation.get("project") or "")
+            request_id = int(operation.get("request_id", 0) or 0)
+            if (
+                operation.get("state") != "loading"
+                or (project_name and current_project != str(project_name))
+            ):
+                return False, request_id
+            started_at = operation.get("started_at")
+            elapsed_ms = (
+                max(0.0, time.monotonic() - float(started_at)) * 1000
+                if started_at is not None
+                else float(operation.get("elapsed_ms", 0.0) or 0.0)
+            )
+            operation.update({
+                "state": "cancelled",
+                "phase": "cancelled",
+                "elapsed_ms": round(elapsed_ms, 1),
+                "error": None,
+                "retryable": False,
+                "started_at": None,
+            })
+            snapshot = dict(operation)
+        self._publish_live_operation(snapshot)
+        return True, request_id
 
     # ---------------- lifecycle ----------------
 
@@ -2539,12 +2813,14 @@ class LiveTransport:
                     block_size=block_size,
                 )
                 try:
+                    self._operation_phase("starting_host")
                     client.start()
                     graph = score_to_graph(
                         project.score,
                         sample_rate=float(client.info.get("sampleRate", 44100.0)),
                     )
                     graph["tracks"] = [graph["tracks"][index] for index in selected]
+                    self._operation_phase("loading_plugin_graph")
                     client.load_graph(graph, revision=0)
                     self._last_loaded_graph = graph
                     return client, manifest, device_type
@@ -2562,6 +2838,15 @@ class LiveTransport:
         raise last_exc or RuntimeError("live sidecar 启动失败")
 
     def _ensure_client(self, project) -> HostClient:
+        if self._current_operation_id() is None:
+            return self._run_live_operation(
+                project,
+                "load",
+                lambda: self._ensure_client_impl(project),
+            )
+        return self._ensure_client_impl(project)
+
+    def _ensure_client_impl(self, project) -> HostClient:
         def record_phase(name: str, started_at: float) -> None:
             self._last_ensure_timing[name] = round(
                 (time.perf_counter() - started_at) * 1000,
@@ -2569,6 +2854,7 @@ class LiveTransport:
             )
 
         with self._lifecycle_lock:
+            self._operation_phase("checking_live_sources")
             self._last_ensure_timing = {
                 "manifest_ms": 0.0,
                 "patch_ms": 0.0,
@@ -2616,6 +2902,7 @@ class LiveTransport:
                 )
                 patch_error: Exception | None = None
                 if ops and not requires_rebuild:
+                    self._operation_phase("graph_patch")
                     graph_patch_fn = getattr(existing_client, "graph_patch", None)
                     if not callable(graph_patch_fn):
                         patch_error = HostError("graph_patch method not supported")
@@ -2762,6 +3049,8 @@ class LiveTransport:
                                     })
                                     raise LiveSyncError(error)
 
+                    self._assert_live_project_current(project.name)
+
                 record_phase("patch_ms", patch_started)
                 if requires_rebuild or patch_error is not None:
                     if not requires_rebuild and not self._graph_patch_unsupported(patch_error):
@@ -2769,6 +3058,7 @@ class LiveTransport:
                     saved_states = self._save_editor_states_for_rebuild(existing_client)
                     sidecar_started = time.perf_counter()
                     self._last_loaded_graph = None
+                    self._operation_phase("rebuilding_live_graph")
                     try:
                         new_client, new_manifest, used_type = self._start_sidecar(
                             project,
@@ -2797,7 +3087,7 @@ class LiveTransport:
                     record_phase("sidecar_ms", sidecar_started)
                     old_manifest = existing_manifest
                     old_project = self._project
-                    self._commit_client(
+                    if not self._commit_client_if_current(
                         project,
                         new_client,
                         new_manifest,
@@ -2808,7 +3098,16 @@ class LiveTransport:
                         selected,
                         invalidate_seq=start_invalidate_seq,
                         loaded_graph=loaded_graph,
-                    )
+                    ):
+                        try:
+                            new_client.stop()
+                        except Exception:  # noqa: BLE001 -- stale staged sidecar cleanup
+                            pass
+                        new_manifest.unlink(missing_ok=True)
+                        self._last_loaded_graph = None
+                        raise LiveRequestSuperseded(
+                            "工程切换或停播已取消旧的实时加载请求"
+                        )
                     try:
                         existing_client.transport("stop")
                     except Exception:  # noqa: BLE001
@@ -2930,6 +3229,7 @@ class LiveTransport:
             self._prune_assets(project, tracks)
             sidecar_started = time.perf_counter()
             self._last_loaded_graph = None
+            self._operation_phase("loading_plugin_graph")
             try:
                 client, manifest, used_type = self._start_sidecar(
                     project,
@@ -2942,7 +3242,7 @@ class LiveTransport:
                 loaded_graph = self._last_loaded_graph
                 self._last_loaded_graph = None
             record_phase("sidecar_ms", sidecar_started)
-            self._commit_client(
+            if not self._commit_client_if_current(
                 project,
                 client,
                 manifest,
@@ -2953,7 +3253,16 @@ class LiveTransport:
                 selected,
                 invalidate_seq=cold_invalidate_seq,
                 loaded_graph=loaded_graph,
-            )
+            ):
+                try:
+                    client.stop()
+                except Exception:  # noqa: BLE001 -- stale sidecar is best-effort cleanup
+                    pass
+                manifest.unlink(missing_ok=True)
+                raise LiveRequestSuperseded(
+                    "工程切换或停播已取消旧的实时加载请求"
+                )
+            self._assert_live_request_current()
             self._start_progressive_warmup(project, client)
             return client
 
@@ -3441,6 +3750,9 @@ class LiveTransport:
     def status(self, project: Any | None = None) -> dict[str, Any]:
         """Expose live-host health, load metrics and graph compatibility."""
 
+        requested_name = (
+            str(getattr(project, "name", "") or "") if project is not None else ""
+        )
         with self._session_lock:
             client = self._client
             current_name = self._project_name
@@ -3448,8 +3760,17 @@ class LiveTransport:
             configured_mode = str(self._device_mode)
             dormant_tracks = sorted(self._dormant_score_tracks)
             stopped = self._stop.is_set()
+        operation = self._live_operation_snapshot(requested_name or current_name)
         state: dict[str, Any] = {}
-        if client is not None:
+        operation_busy = (
+            operation.get("state") in {"loading", "failed", "cancelled"}
+            and (
+                not requested_name
+                or str(operation.get("project") or "") in {requested_name, current_name}
+            )
+        )
+        requested_client_matches = not requested_name or requested_name == current_name
+        if client is not None and requested_client_matches and not operation_busy:
             try:
                 snapshot = client.state()
                 if isinstance(snapshot, dict):
@@ -3511,6 +3832,8 @@ class LiveTransport:
             "device_mode": configured_mode,
             "device_type": active_device_type,
             "device_name": device_name,
+            "plugin_load": operation,
+            "loading": operation.get("state") == "loading",
             "dormant_tracks": dormant_tracks,
             "warmup": warmup,
             "warmup_active": warmup["active"],
@@ -4021,10 +4344,32 @@ class LiveTransport:
         loop: tuple[float, float] | None = None,
         metronome: bool | None = None,
     ) -> dict:
+        return self._run_live_operation(
+            project,
+            "play",
+            lambda: self._play_impl(
+                project,
+                start=start,
+                until=until,
+                loop=loop,
+                metronome=metronome,
+            ),
+        )
+
+    def _play_impl(
+        self,
+        project,
+        *,
+        start: float = 0.0,
+        until: float | None = None,
+        loop: tuple[float, float] | None = None,
+        metronome: bool | None = None,
+    ) -> dict:
         play_started = time.perf_counter()
         sync_started = time.perf_counter()
         self._apply_pending_block_size_now()
         self._ensure_latest_live_sync(project)
+        self._assert_live_request_current()
         sync_wait_ms = round((time.perf_counter() - sync_started) * 1000, 1)
 
         lock_wait_started = time.perf_counter()
@@ -4047,6 +4392,7 @@ class LiveTransport:
             self._last_ensure_timing = {}
             ensure_started = time.perf_counter()
             client = self._ensure_client(project)
+            self._assert_live_request_current()
             current_rev = int(getattr(project, "_rev", 0) or 0)
             with self._session_lock:
                 synced_now = int(self._synced_rev)
@@ -4062,6 +4408,7 @@ class LiveTransport:
             acquire_started = time.perf_counter()
             acquire_retried = False
             acquire_retry_reason = ""
+            self._operation_phase("acquiring_audio_device")
             try:
                 self._acquire_device(client)
             except Exception as exc:  # noqa: BLE001
@@ -4073,24 +4420,33 @@ class LiveTransport:
                 self._shutdown_client()
                 client = self._ensure_client(project)
                 self._acquire_device(client)
+            self._assert_live_request_current()
             acquire_ms = round((time.perf_counter() - acquire_started) * 1000, 1)
 
             transport_started = time.perf_counter()
-            self._loop = loop
-            self._preview_end = until
-            self._stop.clear()
-            sample_rate = float(client.info.get("sampleRate", 44100.0))
-            loop_start = int(round(loop[0] * sample_rate)) if loop else 0
-            loop_end = int(round(loop[1] * sample_rate)) if loop else 0
-            client.transport("loop", start=loop_start, end=loop_end)
-            position = max(0, int(round(float(start) * sample_rate)))
-            client.transport("seek", position=position)
-            client.set_metronome(
-                self._metronome_enabled,
-                tempo=float(project.score.tempo),
-                time_signature=str(project.score.time_signature),
-            )
-            client.transport("play")
+            self._operation_phase("starting_playback")
+            with self._transport_intent_lock:
+                # Stop and play are ordered by this lock. Cancellation is
+                # checked after entering it, so an old request cannot start
+                # after a stop that already acquired the intent boundary.
+                self._assert_live_request_current()
+                self._loop = loop
+                self._preview_end = until
+                self._stop.clear()
+                sample_rate = float(client.info.get("sampleRate", 44100.0))
+                loop_start = int(round(loop[0] * sample_rate)) if loop else 0
+                loop_end = int(round(loop[1] * sample_rate)) if loop else 0
+                client.transport("loop", start=loop_start, end=loop_end)
+                self._assert_live_request_current()
+                position = max(0, int(round(float(start) * sample_rate)))
+                client.transport("seek", position=position)
+                client.set_metronome(
+                    self._metronome_enabled,
+                    tempo=float(project.score.tempo),
+                    time_signature=str(project.score.time_signature),
+                )
+                self._assert_live_request_current()
+                client.transport("play")
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(
                     target=self._stream_playhead,
@@ -4167,6 +4523,13 @@ class LiveTransport:
             return payload
 
     def prewarm(self, project) -> dict:
+        return self._run_live_operation(
+            project,
+            "prewarm",
+            lambda: self._prewarm_impl(project),
+        )
+
+    def _prewarm_impl(self, project) -> dict:
         """P86j：预热——后台起 sidecar + 载入活图，随后立刻释放设备（不发声）。
 
         第一次 Play 的冷启动（起进程 + 开独占设备 + 装载 N 个 SF2 + 推图，实测 1–7s）
@@ -4182,11 +4545,14 @@ class LiveTransport:
         try:
             if client_now is not None and current_name == project.name:
                 self._ensure_latest_live_sync(project)
+                self._assert_live_request_current()
                 return {"ok": True, "warmed": True, "reason": "already"}
             param_started = time.perf_counter()
+            self._operation_phase("prewarming_plugin_parameters")
             self._prewarm_vst3_param_cache(project)
             param_ms = round((time.perf_counter() - param_started) * 1000, 1)
             self._ensure_latest_live_sync(project)
+            self._assert_live_project_current(project.name)
             with self._lifecycle_lock:
                 with self._session_lock:
                     client_now = self._client
@@ -4194,6 +4560,7 @@ class LiveTransport:
                 if client_now is not None and current_name == project.name:
                     return {"ok": True, "warmed": True, "reason": "already"}
                 client = self._ensure_client(project)
+                self._assert_live_request_current()
                 # 预热只留 sidecar 进程与活图在内存，立刻释放独占设备，避免打开/刷新工程后锁死 GP-50 抢占浏览器试听
                 if self._release_timer is not None:
                     self._release_timer.cancel()
@@ -4309,7 +4676,15 @@ class LiveTransport:
         release_now: bool = False,
         seek_to: float | None = None,
     ) -> dict:
+        cancelled_loading, expected_operation_id = (
+            self._cancel_live_operation_with_id(project_name)
+        )
         with self._session_lock:
+            if project_name and self._project_name not in ("", project_name):
+                result = {"ok": False, "reason": "other_project"}
+                if cancelled_loading:
+                    result["cancelled_loading"] = True
+                return result
             self._stop.set()
             client = self._client
             self._loop = None
@@ -4318,24 +4693,26 @@ class LiveTransport:
             # S6：host 卡死时 stop 不能把 Web 请求一起拖住——发送线程限时 1s，超时丢弃。
             def _send() -> None:
                 try:
-                    client.transport("stop")
-                    if seek_to is not None:
-                        sample_rate = float(
-                            client.info.get("sampleRate", 44100.0) or 44100.0
-                        )
-                        client.transport(
-                            "seek",
-                            position=max(
-                                0,
-                                int(round(float(seek_to) * sample_rate)),
-                            ),
-                        )
+                    with self._transport_intent_lock:
+                        self._stop.set()
+                        client.transport("stop")
+                        if seek_to is not None:
+                            sample_rate = float(
+                                client.info.get("sampleRate", 44100.0) or 44100.0
+                            )
+                            client.transport(
+                                "seek",
+                                position=max(
+                                    0,
+                                    int(round(float(seek_to) * sample_rate)),
+                                ),
+                            )
                 except Exception:  # noqa: BLE001
                     pass
 
             th = threading.Thread(target=_send, name="tsov-live-stop", daemon=True)
             th.start()
-            th.join(timeout=1.0)
+            th.join(timeout=max(0.0, float(self._stop_send_timeout)))
             stop_timed_out = th.is_alive()
         else:
             stop_timed_out = False
@@ -4343,8 +4720,17 @@ class LiveTransport:
             self.bus.publish(project_name, "playback_stop", {"mode": "live"})
         if stop_timed_out and client is not None:
             # S6 / P126：sidecar 连 stop 都已卡死，直接关停交还音频驱动，不再叠加等待 release_device。
-            self._shutdown_client(send_stop=False)
-            return {"ok": True}
+            threading.Thread(
+                target=self._shutdown_client_if_current,
+                args=(client, expected_operation_id),
+                kwargs={"send_stop": False},
+                name="tsov-live-stop-timeout-shutdown",
+                daemon=True,
+            ).start()
+            result = {"ok": True}
+            if cancelled_loading:
+                result["cancelled_loading"] = True
+            return result
         # 设备释放：试听切入或显式要求时立刻释放；常规停播沿用延迟释放（P86k）保重播手感。
         with self._session_lock:
             still_current = client is not None and self._client is client and self._play_gen == gen
@@ -4362,7 +4748,33 @@ class LiveTransport:
             if still_current:
                 self._schedule_idle_shutdown(client, gen)
         self._schedule_pending_block_size_restart()
-        return {"ok": True}
+        result = {"ok": True}
+        if cancelled_loading:
+            result["cancelled_loading"] = True
+        return result
+
+    def _shutdown_client_if_current(
+        self,
+        expected_client: HostClient,
+        expected_operation_id: int,
+        *,
+        send_stop: bool,
+    ) -> bool:
+        """Shut down a timed-out client only if no newer request replaced it."""
+
+        with self._lifecycle_lock:
+            with self._operation_lock:
+                if int(self._live_operation.get("request_id", 0) or 0) != int(
+                    expected_operation_id
+                ):
+                    return False
+            with self._session_lock:
+                if self._client is not expected_client:
+                    return False
+            # The lifecycle lock prevents a newer client from being committed
+            # between the identity check and shutdown. It is reentrant here.
+            self._shutdown_client(send_stop=send_stop)
+            return True
 
     def invalidate(self, project_name: str = "", *, wait: bool = False) -> dict:
         """冻结/解冻后丢弃 sidecar：manifest 已变化，下一次 /play 重建。
@@ -4530,6 +4942,39 @@ class LiveTransport:
             return client.open_editor(target, **legacy)
 
     @staticmethod
+    def _close_stale_editor_rpc(
+        client: HostClient,
+        target: str,
+        *,
+        track: int,
+        fx_index: int,
+        slot_uid: str,
+        window_uid: str,
+    ) -> None:
+        """Best-effort close for an editor opened by a superseded request."""
+
+        close_editor = getattr(client, "close_editor", None)
+        if not callable(close_editor):
+            return
+        try:
+            close_editor(
+                target,
+                track=int(track),
+                fx_index=int(fx_index),
+                slot_uid=str(slot_uid),
+                window_uid=str(window_uid),
+            )
+        except TypeError as exc:
+            if "unexpected keyword" not in str(exc):
+                return
+            try:
+                close_editor(target, track=int(track), fx_index=int(fx_index))
+            except Exception:  # noqa: BLE001 -- stale cleanup is best effort
+                pass
+        except Exception:  # noqa: BLE001 -- stale cleanup is best effort
+            pass
+
+    @staticmethod
     def _load_state_rpc(
         client: HostClient,
         target: str,
@@ -4628,29 +5073,49 @@ class LiveTransport:
             self._project_structure_signature = None
         self._sync_project_now(project, int(getattr(project, "_rev", 0) or 0))
 
-    def open_instrument_editor(self, score, track_idx: int) -> dict[str, Any]:
+    def open_instrument_editor(
+        self,
+        score,
+        track_idx: int,
+        *,
+        project: Any | None = None,
+    ) -> dict[str, Any]:
         """Open a track instrument in the active ``tsov-host`` sidecar."""
-
-        del score  # command-layer copies are not the active project identity
-        project = self._editor_project()
+        project = project or self._editor_project()
         if project is None:
             raise LiveEditorUnavailable("没有活动工程，无法打开实时插件编辑器")
+        return self._run_live_operation(
+            project,
+            "open_editor",
+            lambda: self._open_instrument_editor_for_project(project, int(track_idx)),
+        )
+
+    def _open_instrument_editor_for_project(
+        self, project: Any, track_idx: int
+    ) -> dict[str, Any]:
+        """Open an instrument editor after the caller registered its live intent."""
+
         self._ensure_latest_live_sync(project)
+        self._assert_live_request_current()
         with self._lifecycle_lock:
-            self._wake_dormant_track_if_needed(project, int(track_idx))
-            plugin = self._track_vst3_plugin(project, int(track_idx))
+            self._wake_dormant_track_if_needed(project, track_idx)
+            self._assert_live_request_current()
+            plugin = self._track_vst3_plugin(project, track_idx)
             try:
                 client = self._ensure_client(project)
+            except LiveRequestSuperseded:
+                raise
             except Exception as exc:  # noqa: BLE001
                 raise LiveEditorUnavailable(f"实时宿主未就绪：{exc}") from exc
-            engine_track = self._engine_track(int(track_idx))
+            self._assert_live_request_current()
+            engine_track = self._engine_track(track_idx)
             owner_uid, slot_uid, generation = self._slot_identity(
                 project,
                 target="instrument",
-                track_idx=int(track_idx),
+                track_idx=track_idx,
                 fx_idx=0,
             )
-            preset = getattr(project.score.tracks[int(track_idx)].instrument, "preset", None) or {}
+            preset = getattr(project.score.tracks[track_idx].instrument, "preset", None) or {}
             explicit_state = (
                 self._resolve_existing_state(preset.get("path"), project)
                 if str(preset.get("kind") or "") == "state"
@@ -4660,12 +5125,14 @@ class LiveTransport:
                 project,
                 plugin=plugin,
                 target="instrument",
-                track_idx=int(track_idx),
+                track_idx=track_idx,
                 fx_idx=0,
                 slot_uid=slot_uid,
                 state_path=explicit_state,
             )
             window_uid = self._window_uid(owner_uid, slot_uid, generation)
+            self._operation_phase("opening_plugin_editor")
+            self._assert_live_request_current()
             result = self._open_editor_rpc(
                 client,
                 "track",
@@ -4679,6 +5146,18 @@ class LiveTransport:
             )
             if not isinstance(result, dict):
                 raise LiveEditorError("实时宿主 open_editor 未返回状态对象")
+            try:
+                self._assert_live_request_current()
+            except LiveRequestSuperseded:
+                self._close_stale_editor_rpc(
+                    client,
+                    "track",
+                    track=engine_track,
+                    fx_index=0,
+                    slot_uid=slot_uid,
+                    window_uid=str(result.get("window_uid") or window_uid),
+                )
+                raise
             self._keep_device_for_editor(client)
             return {
                 **result,
@@ -4686,7 +5165,7 @@ class LiveTransport:
                 "mode": "live",
                 "target": "instrument",
                 "track": engine_track,
-                "score_track": int(track_idx),
+                "score_track": track_idx,
                 "fx_index": 0,
                 "state_path": str(state_path),
                 "window_uid": str(result.get("window_uid") or window_uid),
@@ -4701,38 +5180,58 @@ class LiveTransport:
         target: str,
         track_idx: int,
         fx_idx: int,
+        *,
+        project: Any | None = None,
     ) -> dict[str, Any]:
         """Open a track/master VST3 effect in the active multi-window sidecar."""
-
-        del score
         target = str(target or "track").strip()
         if target == "bus":
             raise LiveEditorUnavailable("总线效果器暂不支持实时编辑器")
         if target not in ("track", "master"):
             raise LiveEditorError(f"未知 effect editor target：{target!r}")
-        project = self._editor_project()
+        project = project or self._editor_project()
         if project is None:
             raise LiveEditorUnavailable("没有活动工程，无法打开实时效果编辑器")
+        return self._run_live_operation(
+            project,
+            "open_editor",
+            lambda: self._open_effect_editor_for_project(
+                project, target, int(track_idx), int(fx_idx)
+            ),
+        )
+
+    def _open_effect_editor_for_project(
+        self,
+        project: Any,
+        target: str,
+        track_idx: int,
+        fx_idx: int,
+    ) -> dict[str, Any]:
         self._ensure_latest_live_sync(project)
+        self._assert_live_request_current()
         with self._lifecycle_lock:
             if target == "track":
-                self._wake_dormant_track_if_needed(project, int(track_idx))
-            plugin = self._effect_vst3_plugin(project, target, int(track_idx), int(fx_idx))
+                self._wake_dormant_track_if_needed(project, track_idx)
+            self._assert_live_request_current()
+            plugin = self._effect_vst3_plugin(project, target, track_idx, fx_idx)
             try:
                 client = self._ensure_client(project)
+            except LiveRequestSuperseded:
+                raise
             except Exception as exc:  # noqa: BLE001
                 raise LiveEditorUnavailable(f"实时宿主未就绪：{exc}") from exc
-            engine_track = self._engine_track(int(track_idx)) if target == "track" else 0
+            self._assert_live_request_current()
+            engine_track = self._engine_track(track_idx) if target == "track" else 0
             owner_uid, slot_uid, generation = self._slot_identity(
                 project,
                 target=target,
-                track_idx=int(track_idx),
-                fx_idx=int(fx_idx),
+                track_idx=track_idx,
+                fx_idx=fx_idx,
             )
             if target == "master":
-                effect = list(project.score.master.effects or [])[int(fx_idx)]
+                effect = list(project.score.master.effects or [])[fx_idx]
             else:
-                effect = list(project.score.tracks[int(track_idx)].instrument.effects or [])[int(fx_idx)]
+                effect = list(project.score.tracks[track_idx].instrument.effects or [])[fx_idx]
             explicit_state = self._resolve_existing_state(
                 (getattr(effect, "params", None) or {}).get("state_path"),
                 project,
@@ -4741,8 +5240,8 @@ class LiveTransport:
                 project,
                 plugin=plugin,
                 target=target,
-                track_idx=int(track_idx),
-                fx_idx=int(fx_idx),
+                track_idx=track_idx,
+                fx_idx=fx_idx,
                 slot_uid=slot_uid,
                 state_path=explicit_state,
             )
@@ -4751,6 +5250,8 @@ class LiveTransport:
             )
             host_target = "effect" if target == "track" else "master_effect"
             window_uid = self._window_uid(owner_uid, slot_uid, generation)
+            self._operation_phase("opening_plugin_editor")
+            self._assert_live_request_current()
             result = self._open_editor_rpc(
                 client,
                 host_target,
@@ -4764,6 +5265,18 @@ class LiveTransport:
             )
             if not isinstance(result, dict):
                 raise LiveEditorError("实时宿主 open_editor 未返回状态对象")
+            try:
+                self._assert_live_request_current()
+            except LiveRequestSuperseded:
+                self._close_stale_editor_rpc(
+                    client,
+                    host_target,
+                    track=engine_track,
+                    fx_index=host_fx,
+                    slot_uid=slot_uid,
+                    window_uid=str(result.get("window_uid") or window_uid),
+                )
+                raise
             self._keep_device_for_editor(client)
             return {
                 **result,
@@ -4771,7 +5284,7 @@ class LiveTransport:
                 "mode": "live",
                 "target": target,
                 "track": engine_track,
-                "fx_index": int(fx_idx),
+                "fx_index": fx_idx,
                 "host_fx_index": host_fx,
                 "state_path": str(state_path),
                 "window_uid": str(result.get("window_uid") or window_uid),

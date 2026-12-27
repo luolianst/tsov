@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 
 from fastapi import HTTPException
+from fastapi.responses import FileResponse
 
 from ..agent.workbench import validate
+from .audition import CACHE, audition
 from .helpers import project_state, score_duration
 from .record import _recorder
 
@@ -32,6 +35,8 @@ def register(app):
         action = data["action"]
         if action != "status":
             validate(data)
+        if action == "audition":
+            return audition(state.get_project(name), state.engine(), data)
         start_record, stop_record, record_status = state.record_commands
         live = state.live
         with lock:
@@ -86,6 +91,22 @@ def register(app):
             return live.stop(name)
 
     state.workbench = run
+
+    @app.post("/api/projects/{name}/workbench/audition")
+    def hear_changes(name: str, body: dict):
+        try:
+            return run(name, {**body, "action": "audition"})
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/api/projects/{name}/workbench/audition/{file}")
+    def clip(name: str, file: str):
+        root = state.project_root(name).resolve()
+        path = root / CACHE / file
+        if (not re.fullmatch(r"[0-9a-f]{32}\.wav", file) or not path.is_file()
+                or not path.resolve().is_relative_to(root)):
+            raise HTTPException(404, "回听片段不存在")
+        return FileResponse(path, media_type="audio/wav")
 
     @app.post("/api/projects/{name}/workbench")
     def workbench(name: str, body: dict):

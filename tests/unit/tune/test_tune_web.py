@@ -1,7 +1,7 @@
 """M-V8 E4 段2 单测：调参域 REST（analyze / suggest / apply / preview / discard / file / staging）。
 
 重活全部打桩（facts 渲染 / LLM / 音频渲染 / LUFS），只验证路由编排与真值落盘：
-- apply → score.json 变化 + 对拍报告 + .tsov-state.json 处置 + events.jsonl + agents.md 历史 + 用户统计
+- apply → score.json 变化 + 对拍报告 + .tsov-state.json 处置 + events.jsonl + agents.md 历史，全局偏好保持不变
 - preview → 工程零改动；file 防穿越；discard 不动工程；staging 列表出现 tune 条目（producer）
 """
 
@@ -165,8 +165,8 @@ def test_apply_full_chain(env, monkeypatch):
     # agents.md 历史（公式兜底）+ 用户统计（确定性累计）
     md = (proj.root / "agents.md").read_text(encoding="utf-8")
     assert "调参应用（20260926-999999）" in md and "应用 1 条建议" in md
-    umd = env["user_md"].read_text(encoding="utf-8")
-    assert "累计采纳建议：1 条（电平 1 / 声像 0 / 效果 0）" in umd
+    assert not env["user_md"].exists()
+
 
     # staging 列表：tune 条目（producer=tune，已采纳）
     lst = env["client"].get(f"/api/projects/{name}/staging").json()

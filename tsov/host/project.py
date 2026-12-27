@@ -390,7 +390,8 @@ class Project:
         return self.journal.can_redo()
 
     def apply_score(self, new_score: Score, commit_message: str = "整谱替换", *,
-                    source: str = "user", record: bool = True) -> dict:
+                    source: str = "user", record: bool = True,
+                    expected_score: dict | None = None, action: dict | None = None) -> dict:
         """整谱落定（agent 高层语义编辑结果的采用入口，与 apply_batch 同协议）。
 
         - 与 apply_batch 的区别：不经命令动词，直接用新 Score 替换（edit_score/style 等
@@ -399,6 +400,9 @@ class Project:
         - 无实际改动时：返回 {ok: False, applied: 0, ...}，工程不变、不产生空条目
         """
         with self._lock:
+            if expected_score is not None and self.score.to_dict() != expected_score:
+                return {"ok": False, "applied": 0, "errors": ["合并期间工程已改变，请重试"],
+                        "changed": False, "seq": None, "commit": None}
             old_notes = self.score.tracks[0].notes if self.score.tracks else []
             ensure_parts(new_score)  # S3.1：入站整谱也统一到 Part 形态，避免结构差异被当成编辑
             new_notes = new_score.tracks[0].notes if new_score.tracks else []
@@ -430,7 +434,12 @@ class Project:
             self.score = copy.deepcopy(new_score)
             self.save()
             seq = None
-            if record:
+            if record and action is not None:
+                # 工具卡只记录实际落地的宿主前后态，冲突草稿不进入撤销窗口。
+                j = self.journal
+                seq = j.append(source=source, label=commit_message, pre=j.snapshot(pre_dict),
+                               post=j.snapshot(self.score.to_dict()), **action)["seq"]
+            elif record:
                 seq = self._journal_append_apply(pre_dict, commit_message, source, note_diff.summary())
             rev = self._bump_rev()
             payload = {

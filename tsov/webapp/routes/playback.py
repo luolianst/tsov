@@ -483,13 +483,10 @@ def register(app: FastAPI) -> None:
         proj = state.get_project(name)
         try:
             if body.fx is None:
-                opened = state.live.open_instrument_editor(proj.score, int(body.track))
+                opened = state.live.open_instrument_editor(proj.score, int(body.track), project=proj)
             else:
                 opened = state.live.open_effect_editor(
-                    proj.score,
-                    "track",
-                    int(body.track),
-                    int(body.fx),
+                    proj.score, "track", int(body.track), int(body.fx), project=proj,
                 )
         except (LiveUnsupported, LiveEditorUnavailable, LiveSyncError, HostError) as exc:
             raise HTTPException(409, f"无法打开实时编辑器：{exc}") from exc
@@ -497,6 +494,8 @@ def register(app: FastAPI) -> None:
             raise HTTPException(400, str(exc)) from exc
         if not isinstance(opened, dict):
             raise HTTPException(502, "实时宿主未返回编辑器状态")
+        if opened.get("superseded"):
+            return {**opened, "wait_close": False, "watch_started": False}
         if not body.wait_close:
             return {**opened, "wait_close": False, "watch_started": False}
         if body.sync_wait:

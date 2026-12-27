@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
+import os
+import re
 import socket
 import subprocess
 import sys
@@ -20,6 +23,45 @@ from typing import Any
 
 class HostError(RuntimeError):
     pass
+
+
+_LOG = logging.getLogger(__name__)
+_LOG_LOCK = threading.Lock()
+_SECRET_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|authorization)"
+    r"(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;&]+)"
+)
+
+
+def _redact_log_text(text: str) -> str:
+    clean = re.sub(r"(?i)\bBearer\s+[^\s,;]+", "Bearer [REDACTED]", str(text))
+    clean = _SECRET_RE.sub(r"\1\2[REDACTED]", clean)
+    return re.sub(r"\bsk-[A-Za-z0-9_-]{12,}\b", "sk-[REDACTED]", clean)
+
+
+def _write_host_log(message: str) -> None:
+    """Write a redacted, correlated event to the bundle log and Python logger."""
+    version = os.environ.get("TSOV_VERSION") or "unknown"
+    line = (
+        f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} | version={version} | "
+        f"source=tsov-host-client | {_redact_log_text(message)}"
+    )
+    log_path = os.environ.get("TSOV_STARTUP_LOG")
+    if log_path:
+        try:
+            path = Path(log_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            encoded = (line + "\n").encode("utf-8", errors="replace")
+            with _LOG_LOCK:
+                fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+                try:
+                    os.write(fd, encoded)
+                finally:
+                    os.close(fd)
+        except OSError:
+            _LOG.warning("HostClient diagnostic log write failed")
+    else:
+        _LOG.info("%s", line)
 
 
 class HostClient:
@@ -54,9 +96,30 @@ class HostClient:
         self.revision = 0
         self.graph_rev: int | None = None
         self._io_lock = threading.Lock()
+        self._stdout_thread: threading.Thread | None = None
+        self._active_request_id: int | None = None
+
+    def _log_native_line(self, line: str) -> None:
+        request_id = self._active_request_id
+        _write_host_log(f"native_line req={request_id if request_id is not None else '-'} {line}")
+
+    def _drain_host_output(self) -> None:
+        stream = self.proc.stdout if self.proc is not None else None
+        if stream is None:
+            return
+        try:
+            for line in iter(stream.readline, ""):
+                stripped = line.rstrip("\r\n")
+                if stripped:
+                    self._log_native_line(stripped)
+        except (OSError, ValueError):
+            pass
 
     def start(self, timeout: float = 30.0) -> dict[str, Any]:
+        started = time.perf_counter()
+        _write_host_log(f"op=host.start result=running timeout_ms={int(timeout * 1000)}")
         if not self.manifest.exists():
+            _write_host_log(f"op=host.start result=error reason=manifest_missing timeout_ms={int(timeout * 1000)}")
             raise HostError(f"manifest not found: {self.manifest}")
         cmd = [
             str(self.host),
@@ -75,16 +138,23 @@ class HostClient:
             cmd += ["--input-channels", str(self.input_channels)]
         if self.monitor:
             cmd += ["--monitor"]
-        self.proc = subprocess.Popen(
-            cmd,
-            cwd=str(self.root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                cwd=str(self.root),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except OSError as exc:
+            _write_host_log(
+                f"op=host.start result=error reason=spawn_failed error_type={type(exc).__name__} "
+                f"elapsed_ms={int((time.perf_counter() - started) * 1000)} timeout_ms={int(timeout * 1000)}"
+            )
+            raise
 
         deadline = time.monotonic() + timeout
         ready = False
@@ -92,10 +162,12 @@ class HostClient:
         while time.monotonic() < deadline:
             line = self.proc.stdout.readline() if self.proc.stdout else ""
             if line:
+                stripped = line.rstrip("\r\n")
+                if stripped:
+                    self._log_native_line(stripped)
                 if line.startswith("ipc_ready"):
                     ready = True
                     break
-                stripped = line.rstrip("\r\n")
                 if stripped:
                     startup_lines = (startup_lines + [stripped])[-40:]
             if self.proc.poll() is not None:
@@ -103,6 +175,10 @@ class HostClient:
                 if rem:
                     startup_lines.extend(s for s in rem.splitlines() if s.strip())
                 detail = "\n".join(startup_lines[-10:]).strip()
+                _write_host_log(
+                    f"op=host.start result=error reason=process_exit exit_code={self.proc.returncode} "
+                    f"elapsed_ms={int((time.perf_counter() - started) * 1000)} timeout_ms={int(timeout * 1000)}"
+                )
                 raise HostError(
                     f"host exited before IPC ready (code={self.proc.returncode}): {detail}"
                 )
@@ -112,7 +188,15 @@ class HostClient:
             detail = "\n".join(startup_lines[-10:]).strip()
             self.stop()
             msg = "timeout waiting for ipc_ready" + (f": {detail}" if detail else "")
+            _write_host_log(
+                f"op=host.start result=timeout elapsed_ms={int((time.perf_counter() - started) * 1000)} "
+                f"timeout_ms={int(timeout * 1000)}"
+            )
             raise HostError(msg)
+
+        self._stdout_thread = threading.Thread(target=self._drain_host_output, daemon=True,
+                                               name="tsov-host-output")
+        self._stdout_thread.start()
 
         while time.monotonic() < deadline:
             try:
@@ -122,6 +206,10 @@ class HostClient:
                 time.sleep(0.05)
         if self.sock is None:
             self.stop()
+            _write_host_log(
+                f"op=host.connect result=timeout elapsed_ms={int((time.perf_counter() - started) * 1000)} "
+                f"timeout_ms={int(timeout * 1000)}"
+            )
             raise HostError("cannot connect to host IPC")
         # 1s connect timeout would otherwise truncate heavy VST3 calls (open_editor / acquire_device).
         self.sock.settimeout(30.0)
@@ -130,6 +218,10 @@ class HostClient:
         self.revision = int(self.info.get("revision", 0))
         if self.info.get("graph_rev") is not None:
             self.graph_rev = int(self.info["graph_rev"])
+        _write_host_log(
+            f"op=host.start result=ok elapsed_ms={int((time.perf_counter() - started) * 1000)} "
+            f"timeout_ms={int(timeout * 1000)}"
+        )
         return self.info
 
     def request(
@@ -147,22 +239,63 @@ class HostClient:
         self._next_id += 1
         request_id = self._next_id
         payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}}
-        with self._io_lock:
-            self.sock.settimeout(effective_timeout)
-            try:
-                self.sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
-                line = self._reader.readline()
-            finally:
-                self.sock.settimeout(30.0)
-        if not line:
-            raise HostError("host closed the IPC connection")
-        response = json.loads(line)
-        if response.get("id") != request_id:
-            raise HostError(f"unexpected response id: {response}")
-        if "error" in response:
-            error = response["error"]
-            raise HostError(f"{error.get('code')}: {error.get('message')}")
-        return response.get("result")
+        started = time.perf_counter()
+        timeout_ms = int(effective_timeout * 1000)
+        _write_host_log(f"req={request_id} op={method} phase=start timeout_ms={timeout_ms}")
+        try:
+            with self._io_lock:
+                self._active_request_id = request_id
+                self.sock.settimeout(effective_timeout)
+                try:
+                    self.sock.sendall((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+                    line = self._reader.readline()
+                finally:
+                    self.sock.settimeout(30.0)
+                    self._active_request_id = None
+            if not line:
+                _write_host_log(
+                    f"req={request_id} op={method} phase=end result=closed "
+                    f"elapsed_ms={int((time.perf_counter() - started) * 1000)} timeout_ms={timeout_ms}"
+                )
+                raise HostError("host closed the IPC connection")
+            response = json.loads(line)
+            if response.get("id") != request_id:
+                _write_host_log(
+                    f"req={request_id} op={method} phase=end result=protocol_error "
+                    f"elapsed_ms={int((time.perf_counter() - started) * 1000)} timeout_ms={timeout_ms}"
+                )
+                raise HostError(f"unexpected response id: {response}")
+            if "error" in response:
+                error = response["error"]
+                code = error.get("code", "unknown")
+                _write_host_log(
+                    f"req={request_id} op={method} phase=end result=error error_code={code} "
+                    f"elapsed_ms={int((time.perf_counter() - started) * 1000)} timeout_ms={timeout_ms}"
+                )
+                raise HostError(f"{error.get('code')}: {error.get('message')}")
+            _write_host_log(
+                f"req={request_id} op={method} phase=end result=ok "
+                f"elapsed_ms={int((time.perf_counter() - started) * 1000)} timeout_ms={timeout_ms}"
+            )
+            return response.get("result")
+        except socket.timeout:
+            _write_host_log(
+                f"req={request_id} op={method} phase=end result=timeout "
+                f"elapsed_ms={int((time.perf_counter() - started) * 1000)} timeout_ms={timeout_ms}"
+            )
+            raise
+        except json.JSONDecodeError:
+            _write_host_log(
+                f"req={request_id} op={method} phase=end result=invalid_json "
+                f"elapsed_ms={int((time.perf_counter() - started) * 1000)} timeout_ms={timeout_ms}"
+            )
+            raise
+        except OSError as exc:
+            _write_host_log(
+                f"req={request_id} op={method} phase=end result=transport_error error_type={type(exc).__name__} "
+                f"elapsed_ms={int((time.perf_counter() - started) * 1000)} timeout_ms={timeout_ms}"
+            )
+            raise
 
     def state(self) -> dict[str, Any]:
         state = self.request("state")

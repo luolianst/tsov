@@ -104,6 +104,22 @@ def _read_json(path: Path) -> dict:
         return {}
 
 
+def _clean_roots(roots: list[str] | tuple[str, ...]) -> list[str]:
+    """去除空白项和等价重复路径，保留用户输入的首个路径文本。"""
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in roots:
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        key = os.path.normcase(os.path.normpath(value)).casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(value)
+    return result
+
+
 def _file_hash(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -338,7 +354,8 @@ class SourceLibrary:
 
     def __init__(self, path: str | Path | None = None, roots: list[str] | None = None):
         self.path = Path(path) if path is not None else default_sources_path()
-        self.roots = list(roots) if roots is not None else []
+        self._roots_were_provided = roots is not None
+        self.roots = _clean_roots(roots or [])
         self.sources: dict[str, Source] = {}
         self.recent: list[str] = []
         self.errors: list[str] = []
@@ -349,9 +366,12 @@ class SourceLibrary:
     def load(self) -> "SourceLibrary":
         data = _read_json(self.path)
         raw_roots = data.get("roots")
-        if not self.roots and isinstance(raw_roots, list):
-            self.roots = [str(x) for x in raw_roots if str(x).strip()]
-        if not self.roots:
+        if self._roots_were_provided:
+            self.roots = _clean_roots(self.roots)
+        elif isinstance(raw_roots, list):
+            # [] 是用户明确清空后的合法状态；只有字段缺失时才使用内置默认值。
+            self.roots = _clean_roots(raw_roots)
+        else:
             self.roots = list(DEFAULT_ROOTS)
         self.sources = {}
         for item in data.get("sources") or []:
@@ -484,7 +504,7 @@ class SourceLibrary:
     def scan(self, roots: list[str] | None = None, *, force: bool = False) -> dict:
         """增量扫描并原子落盘；返回统计（added/updated/missing/total/errors）。"""
         if roots is not None:
-            self.roots = [str(r) for r in roots if str(r).strip()]
+            self.roots = _clean_roots(roots)
         self.errors = []
         old_by_path = {_norm_path(s.path): s for s in self.sources.values()}
         old_by_id = dict(self.sources)

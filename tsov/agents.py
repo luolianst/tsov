@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import re
 import time
 from pathlib import Path
@@ -94,10 +95,10 @@ def _default_skeleton(name: str, block: str) -> str:
 def _user_skeleton() -> str:
     return (
         "# agents-user.md — 用户级偏好（跨工程 · tsov）\n\n"
-        "> 人 + LLM 双读的跨工程偏好集：手写为主；「统计」块段 2 接线后由 tsov 从 journal 提炼。\n"
+        "> 手写偏好与收尾时逐条确认的偏好。\n"
         "> 使用：tsov 在对话 / 调参 / 配器时读本文件 + 各工程 `agents.md`；冲突时**工程覆盖全局**。\n\n"
         "## 偏好\n（手写：混音口味 / 配器口味 / 评审偏好——如「贝斯别太高」「副歌要更炸」「不接受自动应用」）\n\n"
-        "## 统计\n（待沉淀：段 2 接线后由 AI 从前述 journal 事件提炼：采纳率 / 常用强度档 / 常改参数）\n"
+        "## 统计\n"
     )
 
 
@@ -117,7 +118,10 @@ def sync_project_agents(proj_root, score, *, name: str | None = None, ts: float 
         text = _default_skeleton(nm, block)
     else:
         text = path.read_text(encoding="utf-8")
-        if STATE_BEGIN in text and STATE_END in text:
+        if STATE_BEGIN in text or STATE_END in text:
+            if (text.count(STATE_BEGIN) != 1 or text.count(STATE_END) != 1
+                    or text.index(STATE_BEGIN) > text.index(STATE_END)):
+                raise ValueError("工程摘要标记不完整或重复，请先检查 agents.md")
             pre, _, rest = text.partition(STATE_BEGIN)
             _, _, post = rest.partition(STATE_END)
             text = f"{pre}{STATE_BEGIN}\n{block}\n{STATE_END}{post}"
@@ -213,3 +217,113 @@ def update_user_stats(*, delta: dict | None = None, path=None, ts: float | None 
         text = text.rstrip("\n") + f"\n{block}\n"
     write_text_atomic(p, text)
     return {"path": str(p), "total": total, "level": lv, "pan": pn, "effect": ef, "last": stamp}
+
+# 仅允许向具名工程写结构化历史。读版本绑定目录，空白工程之间也不可复用。
+KINDS = {"intent": "创作者原话", "proposal": "Agent 提案", "decision": "共同确认",
+         "applied": "已落地", "preference": "已确认偏好"}
+
+
+def _version(path, text):
+    import hashlib
+    return hashlib.sha256((str(path.resolve()) + "\0" + text).encode()).hexdigest()
+
+
+def _document(path):
+    if path.is_symlink() or path.resolve().parent != path.parent.resolve():
+        raise ValueError("上下文文件不能指向其他位置")
+    return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+def context_read(root):
+    path = Path(root) / FILE
+    text = _document(path)
+    return {"project": path.parent.name, "project_md": text or None, "version": _version(path, text)}
+
+
+class ContextConflict(ValueError):
+    pass
+
+
+@contextmanager
+def _exclusive(path):
+    """Web / MCP 共用短临界区，冲突时要求重新读取。"""
+    lock = path.with_name("." + path.name + ".lock")
+    try:
+        stream = lock.open("x")
+    except FileExistsError as exc:
+        raise ContextConflict("上下文正在更新，请重读后重试") from exc
+    try:
+        with stream:
+            yield
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def _field(value, limit):
+    if (not isinstance(value, str) or not 0 < len(value.strip()) <= limit
+            or len(value.splitlines()) != 1 or "<!--" in value or " · " in value
+            or "TSOV-" in value or any(ord(c) < 32 for c in value)):
+        raise ValueError(f"请输入单行文本，最多 {limit} 字，不能含自动块标记或分隔符")
+    return value.strip()
+
+
+def context_action(proj, data, *, user_path=None):
+    path = Path(proj.root) / FILE
+    op = data.get("action")
+    fields = {"sync": set(), "append": {"kind", "text", "source"},
+              "closeout": set(), "confirm": {"candidate", "confirmed"}}
+    if not isinstance(op, str) or op not in fields or set(data) - (fields[op] | {"version", "action"}):
+        raise ValueError("未知上下文动作或多余参数")
+    with _exclusive(path):
+        current = context_read(proj.root)
+        text = current["project_md"] or ""
+        if op == "append":
+            kind = data.get("kind")
+            if not isinstance(kind, str) or kind not in KINDS:
+                raise ValueError("请选择意图、提案、决定、落地或已确认偏好")
+            source = _field(data.get("source"), 60)
+            value = _field(data.get("text"), 500)
+            suffix = f" · {source} · {KINDS[kind]} · {value}"
+            if any(line.startswith("- ") and line.endswith(suffix) for line in text.splitlines()):
+                return {**current, "appended": False}
+        if data.get("version") != current["version"]:
+            raise ContextConflict("工程上下文已变更或工程不匹配，请重读后重试")
+        if op == "sync":
+            result = sync_project_agents(proj.root, proj.score, name=proj.name)
+            return {**context_read(proj.root), "summary": result}
+        if op == "append":
+            if not path.is_file():
+                sync_project_agents(proj.root, proj.score, name=proj.name)
+            append_history(proj.root, _fmt_time() + suffix)
+            return {**context_read(proj.root), "appended": True}
+
+        # 只提取显式标为跨曲偏好的已确认条目。普通决定、试案、试听均不外溢。
+        user = Path(user_path) if user_path is not None else user_agents_path()
+        old = _document(user)
+        options = {}
+        for line in text.splitlines():
+            parts = line.split(" · ")
+            if (len(parts) == 4 and parts[2] == KINDS["preference"]
+                    and re.fullmatch(r"- \d{4}-\d\d-\d\d \d\d:\d\d", parts[0])):
+                preference = _field(parts[-1], 500)
+                if f"- {preference}" not in old.splitlines():
+                    token = _version(user, old + "\0" + current["version"] + "\0" + preference)
+                    options[token] = preference
+        if op == "closeout":
+            return {"project": proj.name, "version": current["version"], "candidates": options}
+        if data.get("confirmed") is not True:
+            raise ValueError("需逐项取得创作者确认")
+        candidate = options.get(str(data.get("candidate")))
+        if candidate is None:
+            raise ContextConflict("候选不存在、已写入或偏好有变更，请重新收尾")
+        with _exclusive(user):
+            if _document(user) != old:
+                raise ContextConflict("全局偏好已变更，请重新收尾")
+            updated = old or _user_skeleton()
+            heading = "## 偏好\n"
+            if heading in updated:
+                updated = updated.replace(heading, heading + f"- {candidate}\n", 1)
+            else:
+                updated = updated.rstrip() + f"\n\n## 偏好\n- {candidate}\n"
+            write_text_atomic(user, updated)
+        return {"project": proj.name, "saved": True}

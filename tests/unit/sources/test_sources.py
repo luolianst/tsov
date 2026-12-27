@@ -327,3 +327,24 @@ def test_load_preserves_custom_roots_from_file(tmp_path):
     empty_db.write_text(json.dumps({"schema_version": 1, "sources": []}), encoding="utf-8")
     fallback = SourceLibrary(empty_db)
     assert fallback.roots == list(DEFAULT_ROOTS)
+
+
+def test_empty_roots_are_a_persistent_explicit_setting(tmp_path):
+    """P152：roots=[] 表示已清空；重启后保持空列表，缺省字段仍使用默认目录。"""
+    db = tmp_path / "sources.json"
+    lib = SourceLibrary(db, roots=[])
+    lib.scan()
+
+    reloaded = SourceLibrary(db)
+    assert reloaded.roots == []
+    assert reloaded.scan()["missing"] == 0
+    assert SourceLibrary(db).roots == []
+
+
+def test_scan_roots_trim_and_deduplicate(tmp_path):
+    root = tmp_path / "library"
+    root.mkdir()
+    lib = SourceLibrary(tmp_path / "sources.json", roots=[])
+    result = lib.scan(roots=[f" {root} ", str(root), "  "])
+    assert result["total"] == 0
+    assert lib.roots == [str(root)]

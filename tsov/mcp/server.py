@@ -31,6 +31,22 @@ _PROJECT_PROP = {"type": "string", "description": "工程名（output/ 下的目
 # 会话层（MCP 自有工具）：(名, 级[ R 常开 / B 需 --allow-write], 描述, schema)
 SESSION_TOOL_DEFS = [
     (
+        "project_context", "R", "接手前读取本工程 agents.md 原话、历史和版本。只返回本曲。",
+        {"type": "object", "additionalProperties": False,
+         "properties": {"project": _PROJECT_PROP}, "required": ["project"]},
+    ),
+    (
+        "update_project_context", "B",
+        "先读 project_context。append 追加单行历史，source 写来源，保留旧决定及变更理由。"
+        "sync 刷新本曲摘要。仅显式收尾时 closeout 列已确认偏好候选，创作者逐项同意后 confirm 写全局。",
+        {"type": "object", "additionalProperties": False, "required": ["project", "version", "action"],
+         "properties": {"project": _PROJECT_PROP, "version": {"type": "string"},
+                        "action": {"type": "string", "enum": ["append", "sync", "closeout", "confirm"]},
+                        "kind": {"type": "string", "enum": ["intent", "proposal", "decision", "applied", "preference"]},
+                        "source": {"type": "string"}, "text": {"type": "string"},
+                        "candidate": {"type": "string"}, "confirmed": {"type": "boolean"}}},
+    ),
+    (
         "list_projects", "R",
         "列出全部 tsov 工程（name/title/tracks/notes/mtime，最近修改在前）。",
         {"type": "object", "properties": {}},
@@ -238,6 +254,16 @@ def build_server(store: ProjectStore) -> Server:
         if name == "list_projects":
             return _dump(store.list_projects())
         nm = str((args or {}).get("project") or (args or {}).get("name") or "").strip()
+        if name in ("project_context", "update_project_context"):
+            from .. import agents
+            root = store.project_root(nm)
+            if name == "project_context":
+                return _dump(agents.context_read(root))
+            store.web_guard_note()
+            with store.write_lock(nm):
+                return _dump(agents.context_action(store.get_project(nm),
+                             {k: v for k, v in args.items() if k != "project"},
+                             user_path=store.repo_root / agents.USER_FILE))
         if nm and name != "create_project":
             store.flush_pending_editors(nm)
 

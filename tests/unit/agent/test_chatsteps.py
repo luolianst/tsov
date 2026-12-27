@@ -170,5 +170,6 @@ def test_journal_single_instance_and_apply_no_lost_update():
 def test_agent_session_reuses_project_journal_source_guard():
     """回归守护：agent_session 必须复用 proj.journal（防双实例全量覆盖丢账）。"""
     src = Path("tsov/webapp/agent_session.py").read_text(encoding="utf-8")
-    assert "journal = proj.journal" in src
-    assert "journal = ActionJournal(root)" not in src
+    # P144 将工具动作委托给 Project.apply_score，在确认采用的同一个锁内落账。
+    assert "ActionJournal(" not in src
+    assert "proj.apply_score(" in src and "action=action" in src

@@ -20,7 +20,7 @@ from pathlib import Path
 from ..core.score import Score
 from ..host.diff import diff_notes
 from ..host.state import ProjectState
-from ..web_actions import (READ_TOOLS, SCORE_WRITING_TOOLS, ActionJournal,
+from ..web_actions import (READ_TOOLS, SCORE_WRITING_TOOLS,
                            impact_of, summarize_args, tool_label, tool_stats)
 from . import config
 from .helpers import project_state
@@ -60,20 +60,22 @@ def _cumulative_note_diff(preseed: dict | None, post_snap: dict | None) -> dict 
 
 
 def _adopt_mid_round(proj, project_name: str, bus, preseed: dict | None,
-                     post_snap: dict, label: str) -> bool:
+                     post_snap: dict, label: str, *, merge_base: dict | None = None,
+                     action: dict | None = None, receipt: dict | None = None) -> bool:
     """批B2（P41）逐工具下放：把工作副本中间态同步采用到宿主（返回值 = 是否实际采用）。
 
-    P0 A6：三方合并（轮首预置 / 当前宿主 / agent 结果）——用户轮中手改不被覆盖；
+    三方合并（上次成功采用的工作副本 / 当前宿主 / agent 结果），累计 diff 仍从轮首算。
     同位置冲突 → 放弃本次采用并推提示（轮末仍会再试一次）。
-    - ok → 发 diff_applied（累计口径 + live 标志）+ state_updated；journal 经
-      _journal_append_apply 与已记工具条目去重（seq 复用，不产生重复条目）
+    - ok → 发 diff_applied（累计口径 + live 标志）+ state_updated，返回实际采用的 seq。
     - 失败静默（轮末兜底仍在；中间态下放绝不阻塞会话）
     """
     try:
         from ..core.merge import three_way_merge
 
         cur = proj.score.to_dict()
-        base = preseed if isinstance(preseed, dict) else cur
+        base = merge_base if merge_base is not None else preseed
+        if base is None:
+            base = cur
         merged, conflicts = three_way_merge(base, cur, post_snap)
         if conflicts:
             bus.publish(project_name, "agent_tool", {
@@ -83,9 +85,12 @@ def _adopt_mid_round(proj, project_name: str, bus, preseed: dict | None,
                                 + ("…" if len(conflicts) > 3 else "") + "）"),
             })
             return False
-        result = proj.apply_score(Score.from_dict(merged), label, source="agent")
+        result = proj.apply_score(Score.from_dict(merged), label, source="agent",
+                                  expected_score=cur, action=action)
         if not result.get("ok"):
             return False
+        if receipt is not None:
+            receipt["seq"] = result.get("seq")
         payload = _cumulative_note_diff(preseed, post_snap) or result.get("diff") or {}
         bus.publish(project_name, "diff_applied",
                     {**payload, "commit": None, "seq": result.get("seq"), "live": True})
@@ -545,7 +550,6 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
     proj = state.get_project(project_name)
     root = proj.root
     edited_path = root / config.EDITED_SCORE_NAME
-    journal = proj.journal   # 快照窗口——与工程共享单例（防双实例全量覆盖丢账）
     round_key = f"{session_id}:{int(time.time())}"   # 本对话轮标识（agent 窗口淘汰口径）
     # 批B P22：工作副本不再轮首删除——在人工标注应用后预置为「本轮起点」副本（见下方 preseed）
 
@@ -616,7 +620,9 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
         f"工具会把新谱自动落盘为同目录的 {config.EDITED_SCORE_NAME}\n"
         f"- 改完谱自查：用 load_score 读 {config.EDITED_SCORE_NAME}，检查全部音高是否属于目标调式音阶"
         f"（如 D 多利亚 = D E F G A B C）；不纯（含调外音）就再用 edit_score 修一轮，直到纯净\n"
-        f"- 自查通过后再用 render_wav 渲染新谱试听（score_path={edited_path}，out_wav={render_path}）\n"
+        "- 局部回听用 workbench_control 的 audition，默认最近改动与两侧衔接。"
+        "多处用 ranges，音色诊断用 tracks 独听。用户明确要求全曲才用 full=true。\n"
+        f"- 正式全曲渲染用 render_wav（score_path={edited_path}，out_wav={render_path}）\n"
         f"- 完成后用中文一句话汇报改动要点（含调式与音阶名）"
     )
 
@@ -639,6 +645,8 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
     turns = 0
     stopped = False
     adopted_any = False   # 批B2（P41）：本轮任一次采用（逐工具下放或轮末）——agent_answer 口径
+    # P144：只推进已经采用的 agent 分支。宿主可能合入了工作副本中没有的手改。
+    merge_base = preseed
     try:
         registry = build_default_registry(skills=skills_lib)
         if hasattr(state, "workbench"):
@@ -678,7 +686,6 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
                 targs = tc["arguments"] if isinstance(tc["arguments"], dict) else {}
                 # 批B（ADR-0017）：动作前快照——scratch 不存在 = 轮首，取工程当前谱
                 pre_snap = _read_json_safe(edited_path) or proj.score.to_dict()
-                pre_hash = journal.snapshot(pre_snap)
                 try:
                     observation = registry.get(tool_name).handler(tc["arguments"])
                 except Exception as e:  # noqa: BLE001 工具出错也作为观测回喂（与 AgentLoop 同策略）
@@ -686,16 +693,19 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
                 tool_count += 1
                 # 批B：动作后快照 → 影响范围（"改了哪些轨/几个音/哪个参数"）+ 动作日志（可撤销）
                 post_snap = _read_json_safe(edited_path)
-                post_hash = journal.snapshot(post_snap)
                 impact = impact_of(pre_snap, post_snap) if (post_snap and tool_name in SCORE_WRITING_TOOLS) else None
                 tstats = tool_stats(tool_name, targs, impact) if tool_name in SCORE_WRITING_TOOLS else {}
-                entry = None
+                receipt = {}
                 if impact is not None and impact.get("text") and tool_name in SCORE_WRITING_TOOLS:
-                    entry = journal.append(source="agent", label=tool_label(tool_name),
-                                           session_id=session_id, turn=turn, round=round_key,
-                                           tool=tool_name, args=summarize_args(tool_name, targs),
-                                           pre=pre_hash, post=post_hash, impact=impact,
-                                           stats=tstats)
+                    action = dict(session_id=session_id, turn=turn, round=round_key, tool=tool_name,
+                                  args=summarize_args(tool_name, targs), impact=impact, stats=tstats)
+                    if _adopt_mid_round(proj, project_name, bus, preseed, post_snap,
+                                        f"agent：{tool_label(tool_name)}", merge_base=merge_base,
+                                        action=action, receipt=receipt):
+                        merge_base = post_snap
+                        adopted_any = True
+                    else:
+                        observation = f"宿主未采用，请先回读工程。以下仅为工作副本结果：{observation}"
                 bus.publish(
                     project_name,
                     "agent_tool",
@@ -711,15 +721,10 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
                         "summary": summarize_args(tool_name, targs),
                         "impact": impact,
                         "read_only": tool_name in READ_TOOLS,
-                        "seq": entry["seq"] if entry else None,
-                        "undoable": bool(entry),
+                        "seq": receipt.get("seq"),
+                        "undoable": bool(receipt.get("seq")),
                     },
                 )
-                # 批B2（P41）：逐工具下放——写类工具有实际变化 → 立即同步宿主（叠层/卷帘边做边长）
-                if entry is not None and post_snap is not None:
-                    if _adopt_mid_round(proj, project_name, bus, preseed, post_snap,
-                                        f"agent：{tool_label(tool_name)}"):
-                        adopted_any = True
                 session.add("tool", observation, tool_call_id=tc["id"])
         else:
             answer = f"已达最大轮次（{config.AGENT_MAX_TURNS}）未形成最终回答；会话已落盘。"
@@ -730,20 +735,19 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
             except Exception:  # noqa: BLE001
                 pass
 
-        # 采用编辑结果：agent-edited-score.json 相对「轮首预置」有差异 → 采用（零 commit + 三色 diff）
+        # 仅兜底尚未采用的工作副本，避免重复合并或覆盖最后一次采用之后的手改。
         adopted: dict | None = None
         if edited_path.is_file():
             try:
                 edited_dict = json.loads(edited_path.read_text(encoding="utf-8"))
-                # 批B P22：与预置一致 = agent 本轮未改 → 跳过采用（防旧副本压掉用户轮中手改）
-                if preseed is not None and edited_dict == preseed:
+                if merge_base is not None and edited_dict == merge_base:
                     new_score = None
                 else:
                     # P0 A6：三方合并——用户轮中手改与 agent 改动各归其位；冲突则不采用
                     from ..core.merge import three_way_merge
 
                     cur = proj.score.to_dict()
-                    base = preseed if isinstance(preseed, dict) else cur
+                    base = merge_base if merge_base is not None else cur
                     merged, conflicts = three_way_merge(base, cur, edited_dict)
                     if conflicts:
                         bus.publish(project_name, "agent_tool", {
@@ -758,7 +762,10 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
                     else:
                         new_score = Score.from_dict(merged)
                 if new_score is not None:
-                    result = proj.apply_score(new_score, f"agent：{task[:40]}", source="agent")
+                    result = proj.apply_score(new_score, f"agent：{task[:40]}", source="agent", expected_score=cur)
+                    if not result.get("ok"):
+                        bus.publish(project_name, "agent_tool", {"session_id": session_id, "tool": "apply_score",
+                                    "observation": "轮末采用失败：" + "；".join(map(str, result.get("errors", [])))})
                     adopted = result if result["ok"] else None
             except Exception as e:  # noqa: BLE001 坏文件不阻塞回答
                 bus.publish(

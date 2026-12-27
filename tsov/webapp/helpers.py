@@ -12,19 +12,25 @@ from ..host import Project
 
 
 def project_state(proj: Project) -> dict:
+    # 采用过程中会先换谱，再落撤销记录。状态读取必须与写入共享同一事务边界。
+    with proj._lock:
+        snapshot = _score_state(proj)
+    snapshot["git_log"] = proj.log(20)
+    snapshot["chat"] = _chat_info(proj.name)
+    return snapshot
+
+
+def _score_state(proj: Project) -> dict:
     return {
         "project": proj.name,
         "score": proj.score.to_dict(),
         "selection": {"track": 0, "indices": []},  # 选择集是前端所有，后端只回默认值
         "history": {"can_undo": proj.can_undo, "can_redo": proj.can_redo},
-        "git_log": proj.log(20),
         "summary": proj.summary(),
         # M-V8 E6：总时长（含音频 clip 尾 +1s 释放；前端 fit/时长显示用——音频轨一等公民）
         "duration": score_duration(proj.score, proj.root),
         # M-V8 E6 段2：保存状态可见性——score.json 落盘时间（epoch 秒；顶栏「已保存 hh:mm:ss」）
         "saved_at": saved_at_of(proj),
-        # 批I：当前会话摘要（标题/轮数/状态；会话面板与指示条用；无绑定 → None）
-        "chat": _chat_info(proj.name),
         # ADR-0031：各冻结轨健康态（unfrozen 不占条目；仅含 {track_idx: "frozen"|"stale"|"missing"}）
         "freeze_statuses": _freeze_statuses(proj),
     }

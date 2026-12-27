@@ -166,12 +166,12 @@ def test_rest_agents_flow(env, monkeypatch, tmp_path_factory):
         s = client.post("/api/projects/p1/agents/sync")
         assert s.status_code == 200, s.text
         body = s.json()
-        assert body["project"]["created"] is True and body["user"]["created"] is True
-        assert Path(body["project"]["path"]).is_file() and up.is_file()
+        assert body["project"]["created"] is True and body["user"]["created"] is False
+        assert Path(body["project"]["path"]).is_file() and not up.exists()
 
         g1 = client.get("/api/projects/p1/agents").json()
         assert "状态摘要" in g1["project_md"] and "速度：120 BPM" in g1["project_md"]
-        assert "## 偏好" in g1["user_md"]
+        assert g1["user_md"] is None
 
         s2 = client.post("/api/projects/p1/agents/sync").json()
         assert s2["project"]["created"] is False and s2["user"]["created"] is False

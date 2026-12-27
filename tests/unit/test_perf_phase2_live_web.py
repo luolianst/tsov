@@ -601,7 +601,7 @@ def test_live_open_editor_route_uses_instrument_and_effect_paths(web_env, monkey
     monkeypatch.setattr(
         live,
         "open_instrument_editor",
-        lambda score, track: calls.append(("instrument", track)) or {
+        lambda score, track, *, project: calls.append(("instrument", track)) or {
             "ok": True,
             "state_path": "editor.state",
         },
@@ -609,7 +609,7 @@ def test_live_open_editor_route_uses_instrument_and_effect_paths(web_env, monkey
     monkeypatch.setattr(
         live,
         "open_effect_editor",
-        lambda score, target, track, fx: calls.append(("effect", target, track, fx)) or {
+        lambda score, target, track, fx, *, project: calls.append(("effect", target, track, fx)) or {
             "ok": True,
             "state_path": "effect.state",
         },
@@ -630,6 +630,47 @@ def test_live_open_editor_route_uses_instrument_and_effect_paths(web_env, monkey
     assert calls == [
         ("instrument", 0),
         ("effect", "track", 0, 1),
+    ]
+
+
+def test_live_open_editor_route_passes_the_named_project(web_env, monkeypatch):
+    response = web_env["client"].post(
+        "/api/projects",
+        json={"name": "p2", "score": _web_score()},
+    )
+    assert response.status_code == 200
+
+    live = web_env["app"].state.tsov.live
+    calls = []
+    monkeypatch.setattr(
+        live,
+        "open_instrument_editor",
+        lambda score, track, *, project: calls.append(
+            ("instrument", project.name, score, track)
+        ) or {"ok": True, "state_path": "instrument.state"},
+    )
+    monkeypatch.setattr(
+        live,
+        "open_effect_editor",
+        lambda score, target, track, fx, *, project: calls.append(
+            ("effect", project.name, score, target, track, fx)
+        ) or {"ok": True, "state_path": "effect.state"},
+    )
+
+    instrument = web_env["client"].post(
+        "/api/projects/p2/live/open-editor",
+        json={"track": 0, "wait_close": False},
+    )
+    effect = web_env["client"].post(
+        "/api/projects/p2/live/open-editor",
+        json={"track": 0, "fx": 0, "wait_close": False},
+    )
+
+    assert instrument.status_code == 200
+    assert effect.status_code == 200
+    assert [call[:2] for call in calls] == [
+        ("instrument", "p2"),
+        ("effect", "p2"),
     ]
 
 

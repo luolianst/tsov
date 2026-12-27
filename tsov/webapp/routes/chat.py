@@ -49,10 +49,14 @@ def register(app: FastAPI) -> None:
         except Exception:  # noqa: BLE001
             pass
         state.agent_stop.clear()
+        # 捕获发送当时的位置，避免推理期间继续播放使“刚才”漂移。
+        message = body.message
+        if body.playhead is not None:
+            message += f"\n[发送时播放头 {body.playhead:.3f} 秒，‘刚才’指此位置之前的片段]"
         try:
             threading.Thread(
                 target=_run_agent_session,
-                args=(state, body.project, body.message, session_id, body.base_rev,
+                args=(state, body.project, message, session_id, body.base_rev,
                       body.annotations, body.selection, body.user_actions, body.refs),
                 daemon=True,
                 name=f"tsov-agent-{session_id[-8:]}",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,7 +10,11 @@ import pytest
 from tsov.core.notes import Note
 from tsov.core.score import Bus, Effect, Instrument, Score, Track
 from tsov.host.host_client import HostClient, HostError
-from tsov.webapp.live_transport import LiveSyncError, LiveTransport
+from tsov.webapp.live_transport import (
+    LiveRequestSuperseded,
+    LiveSyncError,
+    LiveTransport,
+)
 from tsov.webapp.state import EventBus
 
 
@@ -589,6 +594,426 @@ def test_frontend_consumes_live_sync_and_reasoned_closures():
     assert "setLiveSync" in main
     assert "announceLiveSync" in main
     assert "'live_sync'" in events
+
+
+def test_live_operation_status_is_pollable_without_host_state_rpc(tmp_path, monkeypatch):
+    project = _Project(Score(title="p"), tmp_path)
+    fake = _FakeClient()
+    state_calls: list[bool] = []
+    fake.state = lambda: state_calls.append(True) or {"playing": False}
+    transport = LiveTransport(EventBus())
+    transport._client = fake
+    transport._project = project
+    transport._project_name = project.name
+    transport._active_project = project
+    monkeypatch.setattr(transport, "_schedule_release", lambda: None)
+    monkeypatch.setattr(transport, "_schedule_idle_shutdown", lambda *_args: None)
+
+    request_id = transport._begin_live_operation("p", "play")
+    transport._operation_local.request_id = request_id
+    snapshot = transport.status(project)
+
+    assert snapshot["loading"] is True
+    assert snapshot["plugin_load"]["state"] == "loading"
+    assert snapshot["plugin_load"]["action"] == "play"
+    assert state_calls == []
+
+    assert transport.stop("p")["cancelled_loading"] is True
+    with pytest.raises(LiveRequestSuperseded, match="实时宿主请求已被更新操作取代"):
+        transport._assert_live_request_current()
+    assert transport.status(project)["plugin_load"]["state"] == "cancelled"
+
+
+def test_latest_play_request_wins_after_shared_cold_load(tmp_path, monkeypatch):
+    project = _Project(Score(title="p"), tmp_path)
+    transport = LiveTransport(EventBus())
+    client = _FakeClient()
+    client.info["sampleRate"] = 44100.0
+    client.set_metronome = lambda *_args, **_kwargs: {"ok": True}
+    transport_calls: list[tuple[str, dict]] = []
+    client.transport = lambda action, **kwargs: transport_calls.append(
+        (str(action), dict(kwargs))
+    ) or {"ok": True}
+    entered_load = threading.Event()
+    release_load = threading.Event()
+    second_begun = threading.Event()
+    call_lock = threading.Lock()
+    ensure_calls = 0
+    begin_calls = 0
+
+    monkeypatch.setattr(transport, "_ensure_latest_live_sync", lambda _project: None)
+    monkeypatch.setattr(transport, "_acquire_device", lambda _client: None)
+    monkeypatch.setattr(transport, "_sync_bridge", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(transport, "_stream_playhead", lambda *_args: None)
+
+    def slow_ensure(_project):
+        nonlocal ensure_calls
+        with call_lock:
+            ensure_calls += 1
+            is_first = ensure_calls == 1
+        if is_first:
+            entered_load.set()
+            assert release_load.wait(3.0)
+        return client
+
+    original_begin = transport._begin_live_operation
+
+    def observe_begin(project_name, action):
+        nonlocal begin_calls
+        request_id = original_begin(project_name, action)
+        if action == "play":
+            begin_calls += 1
+            if begin_calls == 2:
+                second_begun.set()
+        return request_id
+
+    monkeypatch.setattr(transport, "_ensure_client", slow_ensure)
+    monkeypatch.setattr(transport, "_begin_live_operation", observe_begin)
+    first_result: list[dict] = []
+    second_result: list[dict] = []
+    first = threading.Thread(
+        target=lambda: first_result.append(transport.play(project, start=1.0)),
+        daemon=True,
+    )
+    second = threading.Thread(
+        target=lambda: second_result.append(transport.play(project, start=2.0)),
+        daemon=True,
+    )
+    first.start()
+    assert entered_load.wait(2.0)
+    second.start()
+    assert second_begun.wait(2.0)
+    release_load.set()
+    first.join(timeout=4.0)
+    second.join(timeout=4.0)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert first_result[0]["superseded"] is True
+    assert second_result[0]["mode"] == "live"
+    assert [action for action, _params in transport_calls].count("play") == 1
+    seek_positions = [
+        params.get("position")
+        for action, params in transport_calls
+        if action == "seek"
+    ]
+    assert seek_positions == [88200]
+
+
+def test_stop_is_serialized_after_an_inflight_play_sequence(tmp_path, monkeypatch):
+    project = _Project(Score(title="p"), tmp_path)
+    transport = LiveTransport(EventBus())
+    client = _FakeClient()
+    transport._client = client
+    transport._project_name = project.name
+    client.set_metronome = lambda *_args, **_kwargs: {"ok": True}
+    entered_loop = threading.Event()
+    release_loop = threading.Event()
+    stop_cancelled = threading.Event()
+    actions: list[str] = []
+
+    def transport_call(action, **_kwargs):
+        actions.append(str(action))
+        if action == "loop":
+            entered_loop.set()
+            assert release_loop.wait(3.0)
+        return {"ok": True}
+
+    client.transport = transport_call
+    monkeypatch.setattr(transport, "_ensure_latest_live_sync", lambda _project: None)
+    monkeypatch.setattr(transport, "_ensure_client", lambda _project: client)
+    monkeypatch.setattr(transport, "_acquire_device", lambda _client: None)
+    monkeypatch.setattr(transport, "_sync_bridge", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(transport, "_stream_playhead", lambda *_args: None)
+    monkeypatch.setattr(transport, "_schedule_release", lambda: None)
+    monkeypatch.setattr(transport, "_schedule_idle_shutdown", lambda *_args: None)
+    original_cancel = transport._cancel_live_operation_with_id
+
+    def observe_cancel(project_name=""):
+        result = original_cancel(project_name)
+        stop_cancelled.set()
+        return result
+
+    monkeypatch.setattr(transport, "_cancel_live_operation_with_id", observe_cancel)
+
+    play_result: list[dict] = []
+    play_thread = threading.Thread(
+        target=lambda: play_result.append(transport.play(project, start=1.0)),
+        daemon=True,
+    )
+    play_thread.start()
+    assert entered_loop.wait(2.0)
+
+    stop_result: list[dict] = []
+    stop_thread = threading.Thread(
+        target=lambda: stop_result.append(transport.stop("p")),
+        daemon=True,
+    )
+    stop_thread.start()
+    assert stop_cancelled.wait(2.0)
+    release_loop.set()
+    play_thread.join(timeout=4.0)
+    stop_thread.join(timeout=4.0)
+
+    assert not play_thread.is_alive()
+    assert not stop_thread.is_alive()
+    assert stop_result[0]["ok"] is True
+    assert actions[-1] == "stop"
+    assert "play" not in actions
+    assert play_result[0]["superseded"]
+
+
+def test_client_commit_and_stop_cancellation_have_one_atomic_order(tmp_path, monkeypatch):
+    project = _Project(Score(title="p"), tmp_path)
+    transport = LiveTransport(EventBus())
+    client = _FakeClient()
+    request_id = transport._begin_live_operation("p", "load")
+    commit_entered = threading.Event()
+    release_commit = threading.Event()
+    cancel_started = threading.Event()
+    commit_result: list[bool] = []
+    cancel_result: list[bool] = []
+
+    def delayed_commit(*_args, **_kwargs):
+        commit_entered.set()
+        assert release_commit.wait(3.0)
+
+    monkeypatch.setattr(transport, "_commit_client", delayed_commit)
+
+    def commit():
+        transport._operation_local.request_id = request_id
+        commit_result.append(
+            transport._commit_client_if_current(
+                project,
+                client,
+                tmp_path / "manifest.json",
+                "Windows Audio",
+                [],
+                [],
+                [],
+                [],
+            )
+        )
+
+    def cancel():
+        cancel_started.set()
+        cancel_result.append(transport._cancel_live_operation("p"))
+
+    commit_thread = threading.Thread(target=commit, daemon=True)
+    commit_thread.start()
+    assert commit_entered.wait(2.0)
+    lock_was_held = not transport._operation_lock.acquire(blocking=False)
+    if not lock_was_held:
+        transport._operation_lock.release()
+    assert lock_was_held
+    cancel_thread = threading.Thread(target=cancel, daemon=True)
+    cancel_thread.start()
+    assert cancel_started.wait(2.0)
+    assert not cancel_result
+
+    release_commit.set()
+    commit_thread.join(timeout=3.0)
+    cancel_thread.join(timeout=3.0)
+
+    assert not commit_thread.is_alive()
+    assert not cancel_thread.is_alive()
+    assert commit_result == [True]
+    assert cancel_result == [True]
+
+
+def test_superseded_editor_rpc_closes_its_stale_window(tmp_path, monkeypatch):
+    plugin = _plugin(tmp_path, "Instrument.vst3")
+    project = _Project(Score(tracks=[_track("track", plugin)]), tmp_path)
+    client = _FakeClient()
+    close_calls: list[tuple] = []
+    client.close_editor = (
+        lambda *args, **kwargs: close_calls.append((args, kwargs)) or {"ok": True}
+    )
+    transport = LiveTransport(EventBus())
+    monkeypatch.setattr(transport, "_ensure_latest_live_sync", lambda _project: None)
+    monkeypatch.setattr(transport, "_wake_dormant_track_if_needed", lambda *_args: None)
+    monkeypatch.setattr(transport, "_ensure_client", lambda _project: client)
+    monkeypatch.setattr(transport, "_engine_track", lambda _track_idx: 0)
+    monkeypatch.setattr(
+        transport,
+        "_slot_identity",
+        lambda *_args, **_kwargs: ("owner", "slot", 1),
+    )
+    monkeypatch.setattr(
+        transport,
+        "_editor_state_for",
+        lambda *_args, **_kwargs: tmp_path / "editor.state",
+    )
+
+    def supersede_during_open(_client, _target, **_kwargs):
+        transport._begin_live_operation("p", "newer_action")
+        return {"ok": True, "window_uid": "opened-by-old-request"}
+
+    monkeypatch.setattr(transport, "_open_editor_rpc", supersede_during_open)
+    result = transport.open_instrument_editor(
+        project.score,
+        0,
+        project=project,
+    )
+
+    assert result["superseded"] is True
+    assert len(close_calls) == 1
+    assert close_calls[0][0][0] == "track"
+    assert close_calls[0][1]["window_uid"] == "opened-by-old-request"
+
+
+def test_stop_timeout_shutdown_waits_in_background_for_lifecycle_lock():
+    transport = LiveTransport(EventBus())
+    client = _FakeClient()
+    stop_entered = threading.Event()
+    release_host_stop = threading.Event()
+    client_stopped = threading.Event()
+
+    def blocked_transport(action, **_kwargs):
+        if action == "stop":
+            stop_entered.set()
+            release_host_stop.wait(2.0)
+        return {"ok": True}
+
+    client.transport = blocked_transport
+    client.stop = lambda: client_stopped.set()
+    transport._client = client
+    transport._project_name = "p"
+    transport._stop_send_timeout = 0.02
+
+    transport._lifecycle_lock.acquire()
+    try:
+        result = transport.stop("p")
+        assert result == {"ok": True}
+        assert stop_entered.wait(1.0)
+        assert client_stopped.is_set() is False
+        assert transport._client is client
+    finally:
+        transport._lifecycle_lock.release()
+
+    release_host_stop.set()
+    assert client_stopped.wait(2.0)
+    assert transport._client is None
+
+
+def test_timeout_shutdown_does_not_stop_a_newer_client():
+    transport = LiveTransport(EventBus())
+    stale_client = _FakeClient()
+    current_client = _FakeClient()
+    old_request_id = transport._begin_live_operation("p", "play")
+    transport._client = stale_client
+    transport._begin_live_operation("p", "newer_play")
+    transport._client = current_client
+
+    shut_down = transport._shutdown_client_if_current(
+        stale_client,
+        old_request_id,
+        send_stop=False,
+    )
+
+    assert shut_down is False
+    assert stale_client.stopped == 0
+    assert transport._client is current_client
+
+
+def test_switching_project_discards_stale_cold_sidecar(tmp_path, monkeypatch):
+    project = _Project(Score(title="old"), tmp_path, name="old")
+    transport = LiveTransport(EventBus())
+    fake = _FakeClient()
+    manifest = tmp_path / "stale-manifest.json"
+    entered_load = threading.Event()
+    release_load = threading.Event()
+    committed: list[object] = []
+    result: list[dict] = []
+    monkeypatch.setattr(transport, "_validate_live_sources", lambda _project: None)
+    monkeypatch.setattr(transport, "_prune_assets", lambda *_args: 0)
+    monkeypatch.setattr(
+        transport,
+        "_manifest_for",
+        lambda _project: ([{"type": "sf2", "soundfont": "fake.sf2", "effects": []}], [0]),
+    )
+
+    def delayed_sidecar(_project, **_kwargs):
+        entered_load.set()
+        assert release_load.wait(3.0)
+        manifest.write_text("[]", encoding="utf-8")
+        return fake, manifest, "Windows Audio"
+
+    monkeypatch.setattr(transport, "_start_sidecar", delayed_sidecar)
+    monkeypatch.setattr(
+        transport,
+        "_commit_client",
+        lambda *_args, **_kwargs: committed.append("committed"),
+    )
+
+    worker = threading.Thread(
+        target=lambda: result.append(transport._ensure_client(project)),
+        daemon=True,
+    )
+    worker.start()
+    assert entered_load.wait(2.0)
+    transport._begin_live_operation("new-project", "play")
+    release_load.set()
+    worker.join(timeout=4.0)
+
+    assert not worker.is_alive()
+    assert result[0]["superseded"] is True
+    assert committed == []
+    assert fake.stopped == 1
+    assert not manifest.exists()
+
+
+def test_failed_live_load_is_retryable_and_retry_clears_failure(tmp_path, monkeypatch):
+    project = _Project(Score(title="p"), tmp_path)
+    transport = LiveTransport(EventBus())
+    monkeypatch.setattr(transport, "_validate_live_sources", lambda _project: None)
+    monkeypatch.setattr(transport, "_prune_assets", lambda *_args: 0)
+    monkeypatch.setattr(
+        transport,
+        "_manifest_for",
+        lambda _project: ([{"type": "sf2", "soundfont": "fake.sf2", "effects": []}], [0]),
+    )
+    monkeypatch.setattr(
+        transport,
+        "_start_sidecar",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("plugin load failed")),
+    )
+
+    with pytest.raises(RuntimeError, match="plugin load failed"):
+        transport._ensure_client(project)
+    failed = transport.status(project)["plugin_load"]
+    assert failed["state"] == "failed"
+    assert failed["retryable"] is True
+
+    client = _FakeClient()
+    monkeypatch.setattr(
+        transport,
+        "_start_sidecar",
+        lambda *_args, **_kwargs: (
+            client,
+            tmp_path / "retry-manifest.json",
+            "Windows Audio",
+        ),
+    )
+    monkeypatch.setattr(transport, "_commit_client", lambda *_args, **_kwargs: None)
+    assert transport._ensure_client(project) is client
+    retried = transport.status(project)["plugin_load"]
+    assert retried["state"] == "ready"
+    assert retried["error"] is None
+
+
+def test_frontend_surfaces_live_plugin_loading_and_retry_state():
+    root = Path(__file__).resolve().parents[3] / "tsov" / "web" / "static" / "js"
+    state = (root / "state.js").read_text(encoding="utf-8")
+    main = (root / "main.js").read_text(encoding="utf-8")
+    playback = (root / "playback.js").read_text(encoding="utf-8")
+    events = (root / "events.js").read_text(encoding="utf-8")
+
+    assert "liveOperation" in state
+    assert "status.plugin_load" in main
+    assert "live_operation" in events
+    assert "实时插件加载失败，可重试" in playback
+    assert "r.superseded" in playback
 
 
 def test_ensure_client_refreshes_graph_rev_and_retries_once(monkeypatch):
