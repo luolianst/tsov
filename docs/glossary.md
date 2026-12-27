@@ -37,6 +37,8 @@ The one-click path from a hummed recording to editable notes. Every step is a sm
 | adopt | 采纳 | Accept a computed result into the project — as a real, undoable edit. |
 | discard | 丢弃 | Reject it — nothing enters the project. |
 | audition | 试听 | Preview a candidate before you decide. |
+| workbench audition | 工作台回听 | Listen to recent edits, selected tracks or time ranges without changing the export range. |
+| batch freeze | 批量冻结 | Freeze several tracks together. One undo restores the tracks changed in that batch. |
 
 ## Working with the agent
 

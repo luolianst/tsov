@@ -135,7 +135,13 @@ Open http://127.0.0.1:8790 and import MIDI into a new project. Move a note in th
 
 </details>
 
-**In development for v0.4** · Mouse-free arranging. The source build adds live workstation controls for web chat and MCP. Voice-only operation is still in development. The v0.3 preview does not include these controls.
+**Source update · v0.3.1** · Web chat and MCP can control the live workbench. The Windows download above is the earlier v0.3 preview. Voice-only arranging is still in development for v0.4.
+
+The workbench checks consecutive chat edits against the most recently adopted score. To review changes with a connected workbench, use `workbench_control(action="audition")`. By default it returns short WAV clips around the latest edit. Use `tracks=[0]` to isolate a part or `ranges=[[2,3],[18,19]]` for separate passages in seconds. Request `full=true` only for a whole-song review. These previews leave the export range unchanged.
+
+For handover, read `project_context` and pass its version to `update_project_context` before appending decisions. Refreshing the summary only updates the song. Saving a preference for other songs requires explicit closeout and individual confirmation.
+
+In the web workbench, save and rescan plugin folders from Sources. Use the track controls to freeze selected tracks together. One undo reverses the successful changes in that batch. If a recording is active when you switch projects, the workbench stops it and saves the take to the original project first. The project list updates as soon as the new track is saved.
 
 ## Community and feedback
 
