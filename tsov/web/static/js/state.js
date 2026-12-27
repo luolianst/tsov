@@ -26,6 +26,15 @@ export const store = {
   gitLog: [],
   history: { can_undo: false, can_redo: false },
   chat: null,                  // 批I：当前会话摘要（session_id/title/turns/status；服务端 state.chat）
+  sourceLibrary: {
+    loaded: false,
+    scanning: false,
+    roots: [],
+    draftRoots: [],
+    dirty: false,
+    lastScan: null,
+    error: null,
+  },                         // P152：本机音源扫描目录与最近一次扫描反馈（不进工程）
 
   /* 交互态 */
   selection: { track: 0, indices: [] },
@@ -34,6 +43,10 @@ export const store = {
   playhead: 0,
   playing: null,               // null | 'host'
   liveSync: { state: 'idle', pending_rev: 0, synced_rev: 0, error: null },
+  liveOperation: {
+    request_id: 0, state: 'idle', project: null, action: null,
+    phase: null, elapsed_ms: 0, error: null, retryable: false,
+  },
   liveBlockSize: 256,
   liveDeviceMode: 'shared',
   liveDeviceType: 'Windows Audio',
@@ -182,6 +195,24 @@ export function setLiveSync(status, opts) {
   return store.liveSync;
 }
 
+export function setLiveOperation(status, opts) {
+  if (!status || typeof status !== 'object') return store.liveOperation;
+  const project = status.project == null ? null : String(status.project);
+  if (project && store.project && project !== store.project) return store.liveOperation;
+  store.liveOperation = {
+    request_id: Math.max(0, Number(status.request_id) || 0),
+    state: String(status.state || 'idle'),
+    project,
+    action: status.action == null ? null : String(status.action),
+    phase: status.phase == null ? null : String(status.phase),
+    elapsed_ms: Math.max(0, Number(status.elapsed_ms) || 0),
+    error: status.error == null ? null : String(status.error),
+    retryable: !!status.retryable,
+  };
+  if (!(opts && opts.silent)) bus.dispatch('live_operation', store.liveOperation);
+  return store.liveOperation;
+}
+
 /* M-V7 D2（ADR-0019）：编辑不再逐条 commit——展示引用优先 commit（收藏点），否则窗口快照号 */
 export function refTag(r) {
   if (!r) return '';
@@ -200,9 +231,16 @@ export function favSource(tag) {
 
 /* 用 GET state / state_updated 事件的数据装载 store（保持选区不闪断） */
 export function setState(s, opts) {
+  const switched = store.project !== s.project;
   const keep = (opts && opts.preserveSelection) ? store.selection : null;
   if (store.project && s.project !== store.project) { store.pendingAnnotations = []; bus.dispatch('annotations'); store.pendingRefs = []; bus.dispatch('refs'); }
   store.project = s.project;
+  if (switched) {
+    store.audition = null;
+    store.locations = null;
+    store.staging.agents = null;
+    setLiveOperation({ project: store.project, state: 'idle' });
+  }
   store.score = s.score;
   store.summary = s.summary || '';
   store.duration = Number(s.duration) || 0;   /* M-V8 E6：含音频 clip 尾（fit/时长用） */
@@ -229,6 +267,12 @@ export function setState(s, opts) {
 }
 
 export function setDiff(d) { store.diff = d; bus.dispatch('diff'); }
+
+/* P152：本机音源库快照；目录编辑与重扫仍统一走 /api/sources/scan。 */
+export function setSourceLibraryState(partial) {
+  Object.assign(store.sourceLibrary, partial || {});
+  bus.dispatch('source_library');
+}
 
 // Send a bounded snapshot to the local Agent. No polling or note contents.
 let selectionTimer;
@@ -1011,6 +1055,22 @@ export function snapshot() {
     project: store.project,
     score: store.score,               // ADR-0005 schema（大对象，按需取字段）
     summary: store.summary,
+    audition: store.audition?.project === store.project ? store.audition : null,
+    recording: store.recording ? { ...store.recording } : null,
+    locations: store.locations?.map(row => ({ ...row })) || [],
+    sources: {
+      loaded: !!store.sourceLibrary.loaded,
+      scanning: !!store.sourceLibrary.scanning,
+      roots: (store.sourceLibrary.roots || []).slice(),
+      draftRoots: (store.sourceLibrary.draftRoots || []).slice(),
+      dirty: !!store.sourceLibrary.dirty,
+      lastScan: store.sourceLibrary.lastScan
+        ? Object.assign({}, store.sourceLibrary.lastScan, {
+          errors: (store.sourceLibrary.lastScan.errors || []).slice(),
+        })
+        : null,
+      error: store.sourceLibrary.error || null,
+    },
     duration: store.duration || 0,    /* M-V8 E6：总时长（含音频尾，服务端口径） */
     savedAt: store.savedAt || null,   /* M-V8 E6 段2：落盘时间（CDP 断言保存徽章用） */
     gitLog: store.gitLog,
@@ -1048,6 +1108,7 @@ export function snapshot() {
       peakRenderLoad: store.peakRenderLoad || 0,
       overloadedTracks: (store.overloadedTracks || []).slice(),
       running: !!store.liveRunning,
+      operation: Object.assign({}, store.liveOperation),
     },
     previewSnapshot: {
       state: (store.previewSnapshot && store.previewSnapshot.state) || 'missing',

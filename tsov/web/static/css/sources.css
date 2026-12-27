@@ -1,0 +1,30 @@
+/* P152：音源扫描目录设置与扫描反馈。 */
+.src-roots {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  max-height: 152px;
+  overflow-y: auto;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-note);
+  background: var(--bg-sunken);
+}
+.src-roots-heading { display: flex; align-items: center; gap: 7px; font-size: var(--fs-sm); }
+.src-roots-heading b { font-weight: 600; }
+.src-roots-count, .src-roots-note, .src-roots-empty, .src-scan-report { color: var(--faint); font-size: var(--fs-xs); }
+.src-roots-list { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.src-root-row { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.src-root-row input { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: var(--fs-xs); }
+.src-root-remove, .src-root-add, .src-root-submit { flex: none; font-size: var(--fs-xs); }
+.src-root-remove { padding: 2px 6px; }
+.src-roots-actions { display: flex; gap: 5px; }
+.src-roots-error { color: var(--err); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.src-scan-report { order: -1; }
+.src-scan-errors { color: var(--warn, var(--muted)); font-size: var(--fs-xs); }
+.src-scan-errors summary { cursor: pointer; }
+.src-scan-errors ul { max-height: 72px; overflow: auto; margin: 3px 0 0; padding-left: 18px; }
+.src-scan-errors li { overflow-wrap: anywhere; }
+#dock:not(.folded)[data-pane="src"] .src-roots { max-height: 152px; }

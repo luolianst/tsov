@@ -14,6 +14,7 @@ import { t } from '../i18n.js';
 
 import { bus } from '../events.js';
 import { api } from '../api.js';
+import { askDialog, confirmDialog } from '../dialog.js';
 import { store, setError, setStagingState, setTuneState } from '../state.js';
 import { renderArrangeBlock, refreshArrange, enterArrange, initArrange,
          doArrangeApply, doArrangeDiscard, doArrangePreview } from './arrange.js';
@@ -108,7 +109,7 @@ function artifactBtn(item, file) {
 
 /* ---------------- 试听（调参） ---------------- */
 
-function stopTuneAudio() {
+export function stopTuneAudio() {
   if (tuneAudio) { try { tuneAudio.pause(); } catch (e) { /* ignore */ } }
   tuneAudio = null;
   tunePlaying = null;
@@ -119,14 +120,24 @@ function playTune(url) {
   const wasSame = !!(tunePlaying && tunePlaying.url === url);
   stopAudio();
   stopTuneAudio();
-  if (wasSame) { renderStaging(); return; }
+  if (wasSame) { renderStaging(); bus.dispatch('audition_changed'); return; }
   try {
     tuneAudio = new Audio(url);
     try { window.__tsovTuneAudio = tuneAudio; } catch (e) { /* ignore */ }   // CDP 调参试听钩子
-    tuneAudio.addEventListener('ended', () => { stopTuneAudio(); renderStaging(); });
-    tuneAudio.play().catch(() => { /* ignore */ });
+    const current = tuneAudio;
+    const ended = () => {
+      if (tuneAudio !== current) return;
+      stopTuneAudio();
+      renderStaging();
+      bus.dispatch('audition_changed');
+    };
+    current.addEventListener('ended', ended);
+    current.play().catch((e) => {
+      if (tuneAudio === current) { ended(); setError(e.message); }
+    });
     tunePlaying = { url };
     bus.dispatch('audio_started', { owner: 'tune' });   // 音频互斥（停暂存/配器试听）
+    bus.dispatch('audition_changed');
   } catch (e) { /* ignore */ }
   renderStaging();
 }
@@ -359,7 +370,7 @@ async function doPreview(batch, s, btn) {
 
 export function renderAgentsBlock() {
   const wrap = el('div', 'stg-ctx');
-  const a = store.staging.agents;
+  const a = store.staging.agents?.project === store.project ? store.staging.agents : null;
   wrap.appendChild(el('span', 'stg-title-main', t('工程上下文')));
   wrap.appendChild(el('span', 'stg-ctx-item',
     'agents.md：' + (a && a.project_md ? t('✓ 已生成') : t('— 未生成'))));
@@ -368,6 +379,92 @@ export function renderAgentsBlock() {
   const btn = el('button', 'stg-btn stg-sync', a && a.project_md ? t('↻ 刷新状态摘要') : t('＋ 生成 agents.md'));
   btn.addEventListener('click', () => doSyncAgents(btn));
   wrap.appendChild(btn);
+  const kind = el('select', 'stg-btn');
+  kind.setAttribute('aria-label', t('记录类型'));
+  for (const [id, label] of [['intent', '本曲意图'], ['decision', '共同决定'], ['preference', '跨曲偏好候选']]) {
+    const option = el('option', '', t(label));
+    option.value = id;
+    kind.appendChild(option);
+  }
+  const record = el('button', 'stg-btn', t('追加记录'));
+  const finish = el('button', 'stg-btn', t('收尾'));
+  wrap.append(kind, record, finish);
+  if (a?.project_md) {
+    const details = el('details', 'stg-ctx-item');
+    details.append(el('summary', '', t('查看本曲记录')), el('pre', '', a.project_md));
+    wrap.append(details);
+  }
+  async function updateContext(closeout) {
+    const project = store.project;
+    if (!project || busy) return;
+    busy = true;
+    try {
+      const current = await api.agentsGet(project);
+      if (project !== store.project) return;
+      const version = current.version;
+      if (closeout) {
+        const result = await api.agentsContext(project, { action: 'closeout', version });
+        if (project !== store.project) return;
+        const candidates = Object.entries(result.candidates);
+        if (!candidates.length) bus.dispatch('toast', t('没有待确认的跨曲偏好'));
+        for (const [candidate, text] of candidates) {
+          const approved = await confirmDialog({ title: t('将这条偏好用于其他工程？'), message: text });
+          if (project !== store.project) return;
+          if (!approved) continue;
+          await api.agentsContext(project, { action: 'confirm', candidate, confirmed: true, version });
+          bus.dispatch('toast', t('已保存跨曲偏好'));
+          break; // 写入后其余候选需按新版全局文件重新生成。
+        }
+      } else {
+        const text = await askDialog({ title: t('追加记录'), label: t('记录本曲的想法和理由') });
+        if (project !== store.project || !text?.trim()) return;
+        await api.agentsContext(project, { action: 'append', kind: kind.value, source: 'Web', text, version });
+      }
+      const agents = await api.agentsGet(project);
+      if (project === store.project) {
+        setStagingState({ agents });
+        bus.dispatch('audition_changed');
+      }
+    } catch (e) { setError(e.message); }
+    finally { busy = false; renderStaging(); }
+  }
+  record.addEventListener('click', () => updateContext(false));
+  finish.addEventListener('click', () => updateContext(true));
+  for (const [label, params] of [
+    ['回听改动', () => ({})],
+    ['独听选中轨', () => ({ tracks: [...store.selectedTracks] })],
+    ['回听全曲', () => ({ full: true })],
+  ]) {
+    const hear = el('button', 'stg-btn', t(label));
+    hear.addEventListener('click', async () => {
+      if (busy || !store.project) return;
+      const project = store.project;
+      busy = true;
+      hear.disabled = true;
+      hear.textContent = t('渲染中…');
+      try {
+        const result = await api.audition(project, params());
+        if (project !== store.project) return;
+        store.audition = { ...result, project };
+        playTune(result.clips[0].url);
+      } catch (e) { setError(e.message); }
+      finally {
+        busy = false;
+        renderStaging();
+        bus.dispatch('audition_changed');
+      }
+    });
+    wrap.appendChild(hear);
+  }
+  if (store.audition?.project === store.project) {
+    for (const clip of store.audition.clips) {
+      const playingNow = tunePlaying?.url === clip.url;
+      const item = el('button', 'stg-btn', (playingNow ? '■ ' : '▶ ') +
+        clip.start.toFixed(2) + '–' + clip.end.toFixed(2) + ' s');
+      item.addEventListener('click', () => playTune(clip.url));
+      wrap.appendChild(item);
+    }
+  }
   return wrap;
 }
 
@@ -722,9 +819,11 @@ export async function refreshStaging() {
 }
 
 export async function refreshAgents() {
-  if (!store.project) return;
+  const project = store.project;
+  if (!project) return;
   try {
-    setStagingState({ agents: await api.agentsGet(store.project) });
+    const agents = await api.agentsGet(project);
+    if (project === store.project) setStagingState({ agents });
   } catch (e) { /* 端点缺失/网络异常：状态区显示未生成 */ }
 }
 

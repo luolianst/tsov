@@ -661,7 +661,9 @@ body.chat-folded #rail-chat { display: flex; }
 #eng-ctx { border-bottom: 1px solid var(--border); }
 #eng-ctx > summary { cursor: pointer; font-size: var(--fs-xs); color: var(--muted); padding: 5px 10px; user-select: none; }
 #eng-ctx > summary:hover { color: var(--text); }
-#eng-ctx-body { padding: 2px 10px 8px; }
+#eng-ctx-body { padding: 2px 10px 8px; max-height: 36vh; overflow: auto; }
+#eng-ctx-body details { width: 100%; min-width: 0; }
+#eng-ctx-body pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 #eng-ctx-body .stg-ctx { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .step-itembox { display: flex; flex-direction: column; gap: 4px; }
 .step-itembody { padding: 4px 2px 2px; }
@@ -1014,6 +1016,11 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .set-row button { padding: 2px 8px; font-size: var(--fs-sm); }
 .set-hint.ok { color: var(--ok); }
 .set-hint.bad { color: var(--err); }
+.set-location-row { display: grid; grid-template-columns: 58px minmax(0, 1fr) auto auto; align-items: center; gap: 4px; padding: 4px 0; border-top: 1px solid var(--border); }
+.set-location-label { color: var(--muted); font-size: var(--fs-sm); }
+.set-location-path { min-width: 0; overflow-wrap: anywhere; color: var(--faint); font: 10px/1.35 ui-monospace, Consolas, monospace; }
+.set-location-row button { padding: 2px 6px; font-size: var(--fs-xs); }
+.set-location-row button:disabled { opacity: .45; cursor: default; }
 
 /* ---- dock「通道」页（选中轨 / 项目 profile） ---- */
 .chan { display: flex; align-items: center; gap: 16px; flex: 1; min-width: 0; flex-wrap: wrap; }
@@ -1379,6 +1386,9 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .live-warmup-pill { font-size: var(--fs-xs); font-family: var(--font-mono); color: var(--muted); border: 1px solid var(--border); border-radius: var(--r-pill); padding: 2px 8px; white-space: nowrap; }
 .live-warmup-pill.active { color: var(--accent-ink); border-color: var(--accent); }
 .live-warmup-pill.ready { color: var(--ok); border-color: var(--ok); }
+.live-operation-pill { font-size: var(--fs-xs); font-family: var(--font-mono); color: var(--muted); border: 1px solid var(--border); border-radius: var(--r-pill); padding: 2px 8px; white-space: nowrap; max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
+.live-operation-pill.active { color: var(--accent-ink); border-color: var(--accent); }
+.live-operation-pill.failed { color: var(--warn); border-color: var(--warn); }
 .snapshot-btn.playing { border-color: var(--warn); color: var(--warn); }
 .snapshot-btn.stale { border-style: dashed; }
 .snapshot-handoff-btn { border-color: var(--accent); color: var(--accent-ink); }

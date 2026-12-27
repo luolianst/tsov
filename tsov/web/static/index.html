@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>the shape of voice — 可视化宿主</title>
 <link rel="stylesheet" href="css/app.css">
+<link rel="stylesheet" href="css/sources.css">
 </head>
 <body>
 <header id="topbar">
@@ -73,6 +74,7 @@
 
   <div class="tb-right">
     <span id="live-warmup-pill" class="live-warmup-pill" hidden title="实时宿主后台热身进度" data-i18n-title></span>
+    <span id="live-operation-pill" class="live-operation-pill" hidden title="实时插件加载状态" data-i18n-title></span>
     <button id="btn-keys" title="快捷键速查（?）" aria-label="快捷键速查（?）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#keyboard"/></svg></button>
     <span id="save-state" class="save-state" title="工程保存状态" data-i18n-title>—</span>
     <button id="btn-theme" title="切换深/浅（母版双态）" aria-label="切换深/浅（母版双态）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#contrast"/></svg></button>
@@ -153,6 +155,12 @@
             <button id="set-llm-clear" title="清除设置档里的 Key（环境变量/.env 的仍生效）" data-i18n-title data-i18n>清除 Key</button>
           </div>
           <div class="set-hint" id="set-llm-status"></div>
+        </div>
+        <div class="set-group" id="set-locations-group">
+          <div class="sg-t" data-i18n>常用目录</div>
+          <div class="set-hint" id="set-locations-status" role="status" data-i18n>本机目录快捷表</div>
+          <div class="set-row"><button id="set-locations-refresh" type="button" data-i18n>刷新列表</button></div>
+          <div id="set-locations-list" aria-live="polite"></div>
         </div>
         <div class="set-foot" data-i18n>留存设置改动即生效 · 对话设置改完点「保存」</div>
       </div>

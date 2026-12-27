@@ -2,8 +2,9 @@
 
 import { t, initI18n, getLang, setLang } from './i18n.js';
 import { api } from './api.js';
+import { initLocationShortcuts } from './location-shortcuts.js';
 import { bus, connectEvents } from './events.js';
-import { KEYS_W, store, setState, setError, toast, setLiveSync, setLiveMetrics, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, setSelection, splitPartner, setPartner, clearPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs, tempo, beatsPerBar, cycleFollowMode, setRowHeightPx, setLaneHeightMode, setWheelMode } from './state.js';
+import { KEYS_W, store, setState, setError, toast, setLiveSync, setLiveOperation, setLiveMetrics, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, setSelection, splitPartner, setPartner, clearPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs, tempo, beatsPerBar, cycleFollowMode, setRowHeightPx, setLaneHeightMode, setWheelMode } from './state.js';
 import { xOf } from './geom.js';
 import { bumpPlayheadMove } from './render/scheduler.js';
 import * as roll from './editor/roll.js';
@@ -170,6 +171,7 @@ async function syncLiveSettings(project = store.project) {
         : [],
       running: !!(status && status.running),
     });
+    if (status && status.plugin_load) setLiveOperation(status.plugin_load);
     const outSel = $('set-out');
     if (outSel) outSel.value = deviceMode;
     const devLabel = $('set-device');
@@ -207,6 +209,10 @@ async function openProject(name) {
      否则旧工程的音乐会在新工程界面下继续响（P86 保活后尤其明显），
      且播放轴/循环区间会带到新工程上（B 从 A 停下的位置起播的旧 bug）。 */
   if (store.project && store.project !== name) {
+    if (!(await dock.finishBeforeSwitch(store.project, () => loadProjects(true)))) {
+      refreshToolbar();
+      return;
+    }
     try { await playback.stopAll(); } catch (e) { /* 停播失败不阻断切工程 */ }
     setPlayhead(0);
     setLoop(null);
@@ -518,6 +524,7 @@ function boot() {
   timeline.initMarkers($('markers'));   // M-V8 E1：段道
   /* 修正轮2.1：段轨已删（洛怜：段落/和弦两行可以删；后续以「书签」替代，见 Q46） */
   dock.init($('dock'));
+  initLocationShortcuts();
   initDiffBadge($('status-diff'));
   chat.init({
     logEl: $('chat-log'),
@@ -545,6 +552,7 @@ function boot() {
   });
   playback.init({
     playBtn: $('btn-play'),
+    operationPill: $('live-operation-pill'),
     followBtn: $('btn-follow'),
     stopBtn: $('btn-stop'),
     loopBtn: $('btn-loop'),      // M-V8 E1：循环开关
@@ -1384,6 +1392,7 @@ function boot() {
     setLiveSync(d, { silent: true });
     announceLiveSync(d);
   });
+  bus.on('live_operation', (d) => setLiveOperation(d, { silent: true }));
   bus.on('sse_reconnected', async () => {
     /* 断线期间事件已丢——重连回补：重拉一次全量 state（修「文件夹 M/S 点击看似无反应」根因链）。 */
     try {

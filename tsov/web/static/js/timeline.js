@@ -20,6 +20,7 @@ function refreshCssMetrics() {
 /* v0.2 批C 后段（P4/P5 轨管理）：拖拽状态（dragstart 记源；drop 端兼容 CDP 注入的 dataTransfer） */
 let dragTrack = -1;      // 正在拖的轨 index（-1 = 无）
 let dragFolder = '';     // 正在拖的文件夹名（'' = 无）
+const freezeBusyTracks = new Set();
 
 function resize() {
   dpr = window.devicePixelRatio || 1;
@@ -53,31 +54,85 @@ function canFreezeTrack(tr) {
   const p = String((tr.instrument && tr.instrument.program) || '');
   return !(p.startsWith('vst2:') || p.toLowerCase().endsWith('.dll'));
 }
-function freezeTrack(ti, force) {
-  const tr = store.score && store.score.tracks[ti];
-  if (!tr || !store.project) return;
-  const name = tr.name || ('track ' + ti);
-  bus.dispatch('toast', t('冻结中（会先停止播放）…'));
-  api.freeze(store.project, ti, !!force)
-    .then((r) => {
-      bus.dispatch('toast', t('已冻结「') + name + t('」：轨道源侧锁定，混音仍可调'));
-      if (r && r.resumed) bus.dispatch('toast', t('已恢复播放'));
-      else if (r && r.was_playing) bus.dispatch('toast', t('原播放已停止；按播放键从当前位置继续'));
-      /* 不依赖 SSE 时序：拉一次全量 state，确保徽章/锁定立即反映 */
-      api.getState(store.project).then((s) => bus.dispatch('state_updated', s)).catch(() => {});
-    })
-    .catch((e) => setError(t('冻结失败：') + e.message));
+function setFreezeButtonBusy(ti, busy) {
+  const button = document.querySelector(`#track-list .track-freeze-quick[data-track="${ti}"]`);
+  if (button) button.disabled = !!busy;
 }
-function unfreezeTrack(ti) {
+
+async function refreshFreezeState(project) {
+  try {
+    const state = await api.getState(project);
+    bus.dispatch('state_updated', state);
+  } catch (e) { /* SSE 仍会推送；失败时保留现有视图 */ }
+}
+
+async function freezeTrack(ti, force) {
   const tr = store.score && store.score.tracks[ti];
-  if (!tr || !store.project) return;
+  if (!tr || !store.project || freezeBusyTracks.has(ti)) return;
   const name = tr.name || ('track ' + ti);
-  api.unfreeze(store.project, ti)
-    .then(() => {
-      bus.dispatch('toast', t('已解冻「') + name + t('」'));
-      api.getState(store.project).then((s) => bus.dispatch('state_updated', s)).catch(() => {});
-    })
-    .catch((e) => setError(t('解冻失败：') + e.message));
+  freezeBusyTracks.add(ti);
+  setFreezeButtonBusy(ti, true);
+  bus.dispatch('toast', t('冻结中（会先停止播放）…'));
+  const project = store.project;
+  try {
+    const r = await api.freeze(project, ti, !!force);
+    bus.dispatch('toast', t('已冻结「') + name + t('」：轨道源侧锁定，混音仍可调'));
+    if (r && r.resumed) bus.dispatch('toast', t('已恢复播放'));
+    else if (r && r.was_playing) bus.dispatch('toast', t('原播放已停止；按播放键从当前位置继续'));
+    await refreshFreezeState(project);
+  } catch (e) { setError(t('冻结失败：') + e.message); }
+  finally {
+    freezeBusyTracks.delete(ti);
+    setFreezeButtonBusy(ti, false);
+  }
+}
+async function unfreezeTrack(ti) {
+  const tr = store.score && store.score.tracks[ti];
+  if (!tr || !store.project || freezeBusyTracks.has(ti)) return;
+  const name = tr.name || ('track ' + ti);
+  freezeBusyTracks.add(ti);
+  setFreezeButtonBusy(ti, true);
+  const project = store.project;
+  try {
+    const r = await api.unfreeze(project, ti);
+    bus.dispatch('toast', t('已解冻「') + name + t('」'));
+    if (r && r.resumed) bus.dispatch('toast', t('已恢复播放'));
+    else if (r && r.was_playing) bus.dispatch('toast', t('原播放已停止；按播放键从当前位置继续'));
+    await refreshFreezeState(project);
+  } catch (e) { setError(t('解冻失败：') + e.message); }
+  finally {
+    freezeBusyTracks.delete(ti);
+    setFreezeButtonBusy(ti, false);
+  }
+}
+
+async function batchFreezeTracks(action, tracks, label) {
+  if (!store.project) return;
+  const targets = Array.from(new Set((tracks || []).filter((x) => Number.isInteger(x))));
+  if (!targets.length) { setError(t('没有可操作的轨道')); return; }
+  const project = store.project;
+  bus.dispatch('toast', t(action === 'freeze' ? '批量冻结中…' : '批量解冻中…'));
+  try {
+    const result = await api.freezeBatch(project, { action, tracks: targets, force: false });
+    const completed = Array.isArray(result.completed) ? result.completed : [];
+    const skipped = Array.isArray(result.skipped) ? result.skipped : [];
+    const failed = Array.isArray(result.failed) ? result.failed : [];
+    bus.dispatch('toast', t('{label}：完成 {done} · 跳过 {skipped} · 失败 {failed}', {
+      label, done: completed.length, skipped: skipped.length, failed: failed.length,
+    }));
+    if (failed.length) {
+      setError(t('批量操作失败：') + failed.map((x) =>
+        (x.name || (t('轨道 ') + x.track)) + '：' + x.error).join('；'));
+    }
+    await refreshFreezeState(project);
+  } catch (e) {
+    setError(t('批量操作失败：') + e.message);
+  }
+}
+
+function selectedFreezeTargets(clickedTrack) {
+  const selected = Array.from(store.selectedTracks || []).filter(Number.isInteger);
+  return selected.includes(clickedTrack) ? selected : [clickedTrack];
 }
 
 export function draw() {
@@ -510,6 +565,18 @@ function renderTracks(el) {
           reorderFolder(src.folder, tr.folder, (e.clientY - r2.top) < r2.height / 2);
         }
       });
+      hd.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const folder = tr.folder;
+        const indices = folderTracks(folder);
+        openBmMenu(e.clientX, e.clientY, [
+          { label: t('冻结文件夹「') + folder + t('」'),
+            fn: () => batchFreezeTracks('freeze', indices.filter((i) => canFreezeTrack(store.score.tracks[i])), t('冻结文件夹')) },
+          { label: t('解冻文件夹「') + folder + t('」'),
+            fn: () => batchFreezeTracks('unfreeze', indices, t('解冻文件夹')) },
+        ]);
+      });
       hd.addEventListener('click', () => setSelFolder(store.selFolder === tr.folder ? '' : tr.folder));
       el.appendChild(hd);
     }
@@ -621,6 +688,22 @@ function renderTracks(el) {
     }
     top.appendChild(m);
     top.appendChild(s);
+    if (canFreezeTrack(tr)) {
+      const quickFreeze = document.createElement('button');
+      quickFreeze.type = 'button';
+      quickFreeze.className = 'ms track-freeze-quick' + (tr.freeze ? ' on' : '');
+      quickFreeze.dataset.track = String(ti);
+      quickFreeze.dataset.testid = 'track-freeze-quick-' + ti;
+      quickFreeze.textContent = '❄';
+      quickFreeze.title = tr.freeze ? t('解冻此轨') : t('冻结此轨');
+      quickFreeze.setAttribute('aria-label', quickFreeze.title);
+      quickFreeze.disabled = freezeBusyTracks.has(ti);
+      quickFreeze.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (tr.freeze) unfreezeTrack(ti); else freezeTrack(ti, false);
+      });
+      top.appendChild(quickFreeze);
+    }
     top.appendChild(eye);
     if (tr.freeze) {
       const fStatus = (store.freezeStatuses && store.freezeStatuses[String(ti)]) || 'frozen';
@@ -675,12 +758,22 @@ function renderTracks(el) {
       const cur = tr.folder || '';
       const tname = tr.name || ('track ' + ti);
       const nTracks = store.score ? store.score.tracks.length : 0;
+      const selectedTargets = selectedFreezeTargets(ti);
+      const allTargets = (store.score && store.score.tracks || []).map((_track, index) => index);
       openBmMenu(e.clientX, e.clientY, [
         /* E3 段2：音频轨 → 转乐谱（挂「哼唱快车道」链并切到处理链面板） */
         ...(tr.kind === 'audio' ? [{
           label: t('转乐谱…（实验性）'),
           fn: () => bus.dispatch('voice2score', { track: ti }),
         }] : []),
+        { label: t('冻结所选轨道（') + selectedTargets.length + t('）'),
+          fn: () => batchFreezeTracks('freeze', selectedTargets, t('冻结所选')) },
+        { label: t('解冻所选轨道（') + selectedTargets.length + t('）'),
+          fn: () => batchFreezeTracks('unfreeze', selectedTargets, t('解冻所选')) },
+        { label: t('冻结全工程可冻结轨道'),
+          fn: () => batchFreezeTracks('freeze', allTargets.filter((i) => canFreezeTrack(store.score.tracks[i])), t('冻结全工程')) },
+        { label: t('解冻全工程'),
+          fn: () => batchFreezeTracks('unfreeze', allTargets, t('解冻全工程')) },
         ...(canFreezeTrack(tr) ? (tr.freeze ? [
           { label: t('解冻此轨'), fn: () => unfreezeTrack(ti) },
           { label: t('重新冻结（修复过期资产）'), fn: () => freezeTrack(ti, true) },

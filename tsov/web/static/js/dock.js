@@ -4,11 +4,12 @@ import { t } from './i18n.js';
 
 import { bus } from './events.js';
 import { api } from './api.js';
-import { store, setError, setSelection, refTag } from './state.js';
+import { store, setError, setSelection, refTag, setSourceLibraryState } from './state.js';
 import { themeName, trackColorFor } from './theme.js';
 import { initChain, enterChain } from './chain.js';
 import { openEffectEditor, openPluginEditor } from './warnings.js';
 import { askDialog } from './dialog.js';
+import { renderSourceRoots } from './source_roots.js';
 
 let dockEl = null, chanPane = null, fxPane = null, srcPane = null, mixPane = null, hintEl = null;
 let recPane = null;
@@ -287,11 +288,23 @@ function renderFx() {
 async function loadSourceLibrary() {
   if (srcLibLoading) return;
   srcLibLoading = true;
+  if (srcPane) renderSrc();
   try {
     /* P91：分组视图要全量（后端默认 limit=200 会截断，469 件里只回 200） */
     srcLib = await api.sources({ limit: 5000 });
+    const roots = Array.isArray(srcLib.summary?.roots) ? srcLib.summary.roots.slice() : [];
+    const prior = store.sourceLibrary || {};
+    const draftRoots = prior.dirty ? (prior.draftRoots || []).slice() : roots.slice();
+    setSourceLibraryState({
+      loaded: true,
+      roots,
+      draftRoots,
+      dirty: !!prior.dirty && JSON.stringify(draftRoots) !== JSON.stringify(roots),
+      error: null,
+    });
   } catch (e) {
     srcLib = { sources: [], summary: null, error: e.message };
+    setSourceLibraryState({ loaded: true, error: e.message });
     setError(t('音源库：') + e.message);
   } finally {
     srcLibLoading = false;
@@ -299,14 +312,36 @@ async function loadSourceLibrary() {
   }
 }
 
-async function scanSourceLibrary() {
+async function scanSourceLibrary(roots = null) {
   if (srcLibBusy) return;
   srcLibBusy = true;
+  setSourceLibraryState({ scanning: true, error: null });
+  if (srcPane) renderSrc();
   try {
-    const r = await api.scanSources();
-    bus.dispatch('toast', t('音源库扫描完成：') + (r.total || 0) + t(' 件'));
-    srcLib = await api.sources();
+    const r = await api.scanSources(roots);
+    const savedRoots = Array.isArray(r.summary?.roots) ? r.summary.roots.slice() : (roots || []);
+    const result = {
+      added: Number(r.added) || 0,
+      updated: Number(r.updated) || 0,
+      missing: Number(r.missing) || 0,
+      total: Number(r.total) || 0,
+      errors: Array.isArray(r.errors) ? r.errors.slice() : [],
+    };
+    setSourceLibraryState({
+      loaded: true,
+      roots: savedRoots,
+      draftRoots: savedRoots.slice(),
+      dirty: false,
+      lastScan: result,
+      scanning: false,
+      error: null,
+    });
+    bus.dispatch('toast', t('扫描完成：新增 {added} · 更新 {updated} · 缺失 {missing} · 问题 {errors}', {
+      added: result.added, updated: result.updated, missing: result.missing, errors: result.errors.length,
+    }));
+    srcLib = await api.sources({ limit: 5000 });
   } catch (e) {
+    setSourceLibraryState({ scanning: false, error: e.message });
     setError(t('音源库扫描：') + e.message);
   } finally {
     srcLibBusy = false;
@@ -635,11 +670,29 @@ function renderSourceLib(host) {
        + (sum.missing ? (' · ' + t('缺失 ') + sum.missing) : ''))
     : '');
   const scan = document.createElement('button');
-  scan.textContent = srcLibBusy ? t('扫描中…') : t('扫描音源库');
-  scan.disabled = srcLibBusy;
-  scan.onclick = scanSourceLibrary;
+  scan.textContent = srcLibBusy ? t('扫描中…')
+    : (srcLibLoading ? t('正在载入音源库…') : t('扫描音源库'));
+  scan.disabled = srcLibBusy || srcLibLoading;
+  scan.onclick = () => scanSourceLibrary();
   head.appendChild(title);
   head.appendChild(scan);
+
+  const sourceState = store.sourceLibrary || {};
+  const rootsPanel = renderSourceRoots({
+    roots: sourceState.roots || (srcLib?.summary?.roots || []),
+    draftRoots: sourceState.draftRoots,
+    busy: srcLibBusy || srcLibLoading,
+    lastScan: sourceState.lastScan,
+    error: sourceState.error,
+    onDraftChange: (draftRoots) => {
+      const saved = (store.sourceLibrary && store.sourceLibrary.roots) || [];
+      setSourceLibraryState({
+        draftRoots,
+        dirty: JSON.stringify(draftRoots) !== JSON.stringify(saved),
+      });
+    },
+    onSubmit: (draftRoots) => scanSourceLibrary(draftRoots),
+  });
 
   const search = document.createElement('input');
   search.className = 'src-search';
@@ -652,6 +705,7 @@ function renderSourceLib(host) {
   fillSourceRows(list);
 
   host.appendChild(head);
+  host.appendChild(rootsPanel);
   host.appendChild(renderTemplateBar());
   host.appendChild(search);
   host.appendChild(list);
@@ -669,9 +723,11 @@ function renderSrc() {
   srcPane.innerHTML = '';
   const cur = selectedTrack();
   if (!cur) {
-    srcPane.innerHTML = t('<div class="fx-none">（先选一条轨道）</div>');
-    return;
-  }
+    const note = document.createElement('div');
+    note.className = 'fx-none';
+    note.textContent = t('先选一条轨道可挂载音源；扫描目录仍可在右侧管理。');
+    srcPane.appendChild(note);
+  } else {
   const inst = cur.track.instrument || {};
   const form = document.createElement('div');
   form.className = 'src-form';
@@ -728,6 +784,7 @@ function renderSrc() {
   form.appendChild(row2);
   form.appendChild(note);
   srcPane.appendChild(form);
+  }
 
   /* S4.1：全局音源库浏览器（懒加载；挂载走命令层） */
   const libHost = document.createElement('div');
@@ -1095,9 +1152,13 @@ function renderRec() {
   };
   (async () => {
     try {
-      recState.devs = recState.devs || await api.recordDevices();
+      btn.disabled = true;
+      recState.devs = await api.recordDevices();
       fill(selIn, recState.devs.inputs, recState.devs.default_in);
       fill(selOut, recState.devs.outputs, recState.devs.default_out);
+      if (!recState.devs.inputs.length) {
+        btn.textContent = t('未找到输入设备，连接后重新打开录音页');
+      } else btn.disabled = false;
     } catch (e) { setError(t('设备枚举失败：') + e.message); }
   })();
   btn.addEventListener('click', () => recToggle(btn, selIn, selOut));
@@ -1106,23 +1167,68 @@ function renderRec() {
   if (v2s) v2s.addEventListener('click', () => bus.dispatch('voice2score', {}));
 }
 
+function resetRecording() {
+  clearInterval(recState.timer);
+  recState.timer = null;
+  recState.recording = false;
+  store.recording = null;
+  renderRec();
+}
+
+export async function finishBeforeSwitch(project, refreshProjects) {
+  if (recState.busy) {
+    setError(t('录音操作进行中，请稍后切换工程'));
+    return false;
+  }
+  recState.busy = true;
+  try {
+    const status = await api.recordStatus(project);
+    if (status.recording) {
+      const result = await api.recordStop(project, { add_track: true });
+      // P158：入轨后重读列表，切换时旧工程的轨数、音符数与修改时间一起更新。
+      if (result.added) await refreshProjects();
+    }
+    if (recState.recording) resetRecording();
+    return true;
+  } catch (e) {
+    if (e.status === 404 && !recState.recording) return true;
+    setError(t('无法确认录音已停止，暂留在当前工程。') + e.message);
+    return false;
+  } finally { recState.busy = false; }
+}
+
 function showRecording(btn) {
   clearInterval(recState.timer);
   recState.recording = true;
   recState.startedAt = Date.now();
+  const project = recState.project;
+  store.recording = { project, startedAt: recState.startedAt };
   btn.textContent = t('■ 停止');
   btn.classList.add('recording');
-  recState.timer = setInterval(() => {
+  let ticks = 0;
+  let checking = false;
+  const timer = recState.timer = setInterval(async () => {
     const el = recPane.querySelector('#rec-timer');
     if (el) el.textContent = recFmt((Date.now() - recState.startedAt) / 1000);
+    if (++ticks % 5 || checking || recState.busy) return;
+    checking = true;
+    try {
+      const s = await api.recordStatus(project);
+      if (timer !== recState.timer || recState.busy) return;
+      if (s.error && s.recording) {
+        try { await api.recordStop(project, {}); }
+        catch (e) { setError(e.message); return; }
+      }
+      if (!s.recording || s.error) resetRecording();
+      if (s.error) setError(t('录音：') + s.error);
+    } catch (e) { setError(t('录音状态未知：') + e.message); }
+    finally { checking = false; }
   }, 200);
 }
 
 bus.on('agent_record', (d) => {
   if (!d.active) {
-    clearInterval(recState.timer);
-    recState.recording = false;
-    renderRec();
+    resetRecording();
     return;
   }
   bus.dispatch('focus-rec');
@@ -1151,18 +1257,14 @@ async function recToggle(btn, selIn, selOut) {
     } else {
       btn.disabled = true;
       const r = await api.recordStop(recState.project, {});
-      clearInterval(recState.timer);
-      recState.timer = null;
-      recState.recording = false;
+      resetRecording();
       const secs = Number(r.seconds || 0);
       bus.dispatch('toast', t('已录音 ') + secs.toFixed(1) + t('s → 时间线') + (r.added ? t('（已入轨）') : t('（未加轨）')));
-      renderRec();
     }
   } catch (e) {
-    if (recState.timer) { clearInterval(recState.timer); recState.timer = null; }
-    recState.recording = false;
+    if (!recState.recording) resetRecording();
+    else btn.disabled = false;
     setError(t('录音：') + e.message);
-    renderRec();
   } finally {
     recState.busy = false;
   }

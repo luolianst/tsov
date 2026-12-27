@@ -20,6 +20,7 @@ async function req(path, opts) {
       ? detail
       : (detail && typeof detail === 'object' ? (detail.message || JSON.stringify(detail)) : '');
     const err = new Error(body.error || detailText || ('HTTP ' + res.status));
+    err.status = res.status;
     if (Array.isArray(body.warnings)) err.warnings = body.warnings;   /* P62a：结构化警告（如静音拦截） */
     throw err;
   }
@@ -37,6 +38,8 @@ function post(path, data) {
 export const api = {
   health: () => req('/api/health'),
   meta: () => req('/api/meta'),
+  locations: (project) => req('/api/locations/' + encodeURIComponent(project)),
+  openLocation: (project, category) => post('/api/locations/' + encodeURIComponent(project), { category }),
   sources: (params) => {
     const qs = new URLSearchParams();
     if (params && params.q) qs.set('q', params.q);
@@ -45,7 +48,7 @@ export const api = {
     if (params && params.limit) qs.set('limit', String(params.limit));
     return req('/api/sources' + (qs.toString() ? '?' + qs.toString() : ''));
   },
-  scanSources: (roots) => post('/api/sources/scan', { roots: roots || null, force: false }),
+  scanSources: (roots) => post('/api/sources/scan', { roots: roots == null ? null : roots, force: false }),
   relinkSource: (sourceId, path) => post('/api/sources/relink', { source_id: sourceId, path }),
   favoriteSource: (sourceId, on) => post('/api/sources/' + encodeURIComponent(sourceId) + '/favorite', { on: !!on }),
   recentSource: (sourceId) => post('/api/sources/' + encodeURIComponent(sourceId) + '/recent', {}),
@@ -54,6 +57,7 @@ export const api = {
   applyTemplate: (project, name) => post('/api/projects/' + encodeURIComponent(project) + '/template/apply', { name }),
   freeze: (project, track, force) => post('/api/projects/' + encodeURIComponent(project) + '/freeze',
     { track, force: !!force }),
+  freezeBatch: (project, data) => post('/api/projects/' + encodeURIComponent(project) + '/freeze/batch', data || {}),
   unfreeze: (project, track) => post('/api/projects/' + encodeURIComponent(project) + '/unfreeze', { track }),
   freezeInfo: (project, track) => req('/api/projects/' + encodeURIComponent(project) + '/freeze?track=' + encodeURIComponent(track)),
   repairStaleFreeze: (project) => post('/api/projects/' + encodeURIComponent(project) + '/freeze/repair-stale', {}),
@@ -63,6 +67,7 @@ export const api = {
   importProject: (source, name) => post('/api/projects/import', { source, name: name || null }),
 
   getState: (name) => req('/api/projects/' + encodeURIComponent(name) + '/state'),
+  audition: (name, data) => post('/api/projects/' + encodeURIComponent(name) + '/workbench/audition', data || {}),
   postBatch: (name, label, commands, commitMessage) => {
     const desc = label || (t('命令层：') + (commands || []).map((c) => c.op).join(' + '));
     bus.dispatch('save_begin', { name });   /* M-V8 E6 段2：保存徽章「保存中…」 */
@@ -121,7 +126,7 @@ export const api = {
     const suffix = qs.toString() ? '?' + qs.toString() : '';
     return post('/api/projects/' + encodeURIComponent(name) + '/play/stop' + suffix, {});
   },
-  chat: (project, message, baseRev, annotations, selection, userActions, refs) => post('/api/chat', { project, message, base_rev: baseRev || 'HEAD', annotations: annotations || null, selection: selection || null, user_actions: userActions || null, refs: refs || null }),
+  chat: (project, message, baseRev, annotations, selection, userActions, refs, playhead) => post('/api/chat', { project, message, playhead, base_rev: baseRev || 'HEAD', annotations: annotations || null, selection: selection || null, user_actions: userActions || null, refs: refs || null }),
   chatStop: () => post('/api/chat/stop', {}),
   chatReset: (project) => post('/api/chat/reset', { project }),
   setTitle: (name, title) => post('/api/projects/' + encodeURIComponent(name) + '/title', { title }),
@@ -221,6 +226,8 @@ export const api = {
     req('/api/projects/' + encodeURIComponent(name) + '/agents'),
   agentsSync: (name) =>
     post('/api/projects/' + encodeURIComponent(name) + '/agents/sync', {}),
+  agentsContext: (name, body) =>
+    post('/api/projects/' + encodeURIComponent(name) + '/agents/context', body),
 
   /* M-V8 E4 段2：AI 调参（事实 / 建议 / 应用 / 试听 / 丢弃；与 agent 同动作路径） */
   tuneAnalyze: (name, pack) =>

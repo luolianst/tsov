@@ -7,7 +7,7 @@ import { t } from '../i18n.js';
 import { api } from '../api.js';
 import { bus } from '../events.js';
 import { mdToHtml } from './md.js';   // 批B P10：LLM 输出 markdown 安全子集渲染
-import { renderAgentsBlock, refreshAgents } from './staging.js';   // D 件：工程上下文折叠条
+import { renderAgentsBlock, refreshAgents, stopTuneAudio } from './staging.js';
 import { store, setAgentBusy, clearDiff, toast, setError, clearAnnotations, refTag, favSource,
          setSelection, setSingleTrack, addAgentTracks, clearAgentTracks,
          peekUserActions, clearUserActions, setRefs, clearRefs } from '../state.js';
@@ -594,7 +594,7 @@ async function send(message) {
     + (ua.length ? t('含 ') + ua.length + t(' 条手动操作摘要；') : '')
     + t('SSE 事件流；目标版本 ') + baseRev + '）…');
   try {
-    const res = await api.chat(store.project, message, baseRev, anns.length ? anns : null, sel, ua.length ? ua : null, refs.length ? refs : null);
+    const res = await api.chat(store.project, message, baseRev, anns.length ? anns : null, sel, ua.length ? ua : null, refs.length ? refs : null, store.playhead);
     sysMsg('session：' + res.session_id);
     refreshChatBar();
     if (anns.length) clearAnnotations();   // 已随消息送达（后端确定性应用；失败会出 agent_error）
@@ -976,6 +976,7 @@ async function deleteSelected() {
 /* ---------------- 工程切换（外部调用） ---------------- */
 
 export function switchProject(project) {
+  if (currentProject !== project) stopTuneAudio();
   currentProject = project;
   if (!logs[currentProject]) logs[currentProject] = loadLogs(currentProject);
   streamCard = null;
@@ -1070,6 +1071,9 @@ export function init(opts) {
   renderEngCtx();
   bus.on('state', renderEngCtx);
   bus.on('agents_synced', renderEngCtx);
+  bus.on('audition_changed', () => {
+    if (engCtxBody && store.project) engCtxBody.replaceChildren(renderAgentsBlock());
+  });
 
   sendBtn.addEventListener('click', () => send(inputEl.value));
   inputEl.addEventListener('keydown', (e) => {

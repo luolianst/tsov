@@ -7,7 +7,7 @@ import { api } from './api.js';
 import { bus } from './events.js';
 import {
   KEYS_W, store, setPlayhead, setPlaying, setLoopOn, setMetronome,
-  setView, toast, setError, setMeter, setLiveMetrics, resumeFollow,
+  setView, toast, setError, setMeter, setLiveMetrics, setLiveOperation, resumeFollow,
 } from './state.js';
 import { noteLiveLoad } from './warnings.js';
 
@@ -18,7 +18,63 @@ let liveSeen = false;    // 是否已有实时基线，用于 SSE 帧间平滑
 let lastPlayStart = 0;   // 本次播放起点（单击停止回这里）
 let pausedAt = 0;        // 真暂停位置（续播不改 lastPlayStart）
 let isPaused = false;
-let hostPending = false; // 播放请求在途：连点不重复起播
+let hostPending = null;
+function cancelPendingPlay() {
+  if (!hostPending) return;
+  clearInterval(hostPending.timer);
+  hostPending = null;
+  const btn = document.getElementById('btn-play');
+  if (btn) {
+    btn.disabled = false;
+    const label = btn.querySelector('.btn-txt');
+    if (label) label.textContent = t('播放');
+  }
+}
+let operationPill = null;
+
+function renderLiveOperation(operation = store.liveOperation) {
+  if (!operationPill) return;
+  if (operation?.project && operation.project !== store.project) return;
+  const state = String(operation && operation.state || 'idle');
+  if (state === 'loading') {
+    const seconds = Math.max(0, Math.floor((Number(operation.elapsed_ms) || 0) / 1000));
+    const phase = String(operation.phase || '');
+    const phaseText = phase === 'graph_patch' || phase === 'loading_plugin_graph'
+      ? t('正在加载插件图')
+      : phase === 'opening_plugin_editor'
+        ? t('正在打开插件窗口')
+        : phase === 'acquiring_audio_device'
+          ? t('正在准备音频设备')
+          : t('正在准备实时宿主');
+    operationPill.textContent = `${phaseText} · ${seconds}s`;
+    operationPill.title = String(operation.error || t('实时插件加载状态'));
+    operationPill.className = 'live-operation-pill active';
+    operationPill.hidden = false;
+    const btnLabel = document.querySelector('#btn-play .btn-txt');
+    if (btnLabel && hostPending) btnLabel.textContent = t('加载插件…');
+    return;
+  }
+  if (state === 'failed') {
+    operationPill.textContent = operation.retryable
+      ? t('实时插件加载失败，可重试')
+      : t('实时插件加载失败');
+    operationPill.title = String(operation.error || t('实时插件加载失败'));
+    operationPill.className = 'live-operation-pill failed';
+    operationPill.hidden = false;
+    return;
+  }
+  if (state === 'cancelled') {
+    operationPill.textContent = t('实时插件加载已取消');
+    operationPill.title = t('实时插件加载已取消');
+    operationPill.className = 'live-operation-pill';
+    operationPill.hidden = false;
+    return;
+  }
+  operationPill.hidden = true;
+  operationPill.textContent = '';
+  operationPill.title = t('实时插件加载状态');
+  operationPill.className = 'live-operation-pill';
+}
 
 /* ---------------- 实时立体声电平表（M3.3 sidecar 峰值入口） ---------------- */
 
@@ -170,6 +226,7 @@ export async function pauseAll() {
 
 /** 只停实时宿主，不改播放头；供换工程等调用方随后自行复位传输态。 */
 export async function stopAll() {
+  cancelPendingPlay();
   liveSeen = false;
   isPaused = false;
   setPlaying(null);
@@ -182,6 +239,7 @@ export async function stopAll() {
 
 /** ⏹ 单击：停止并回到本次播放起点。 */
 export async function stopToOrigin() {
+  cancelPendingPlay();
   const back = Math.max(0, Number(lastPlayStart) || 0);
   isPaused = false;
   pausedAt = back;
@@ -197,6 +255,7 @@ export async function stopToOrigin() {
 
 /** ⏹ 双击：停止并回零点。 */
 export async function stopToZero() {
+  cancelPendingPlay();
   isPaused = false;
   liveSeen = false;
   setPlaying(null);
@@ -211,8 +270,10 @@ export async function stopToZero() {
 export async function playHost() {
   if (!store.project) { setError(t('先打开一个工程')); return; }
   if (hostPending) return;
+  const playProject = store.project;
   resumeFollow();
-  hostPending = true;
+  const pending = hostPending = { timer: null };
+  const current = () => hostPending === pending && store.project === playProject;
   const btn = document.getElementById('btn-play');
   const btnLabel = btn ? btn.querySelector('.btn-txt') : null;
   const restoreLabel = btnLabel ? btnLabel.textContent : '';
@@ -228,7 +289,19 @@ export async function playHost() {
   pausedAt = body.start;
   try {
     toast(t('正在启动音频引擎…'));
-    const r = await api.play(store.project, body);
+    const refreshOperation = async () => {
+      if (!current()) return;
+      try {
+        const status = await api.liveStatus(playProject);
+        const operation = status && status.plugin_load;
+        if (current() && operation && operation.project === playProject && operation.action === 'play') {
+          setLiveOperation(operation);
+        }
+      } catch (e) { /* loading status is advisory; the play request remains authoritative */ }
+    };
+    pending.timer = window.setInterval(() => { void refreshOperation(); }, 700);
+    const r = await api.play(playProject, body);
+    if (!current() || (r && r.superseded)) return;
     if (r && r.mode === 'live') {
       isPaused = false;
       if (r.device_fallback) {
@@ -240,16 +313,28 @@ export async function playHost() {
       toast(t('宿主播放完毕（') + r.duration + 's）');
     }
   } catch (e) {
-    setError(String(e && e.message ? e.message : e));
+    if (current()) setError(String(e && e.message ? e.message : e));
   } finally {
-    hostPending = false;
-    if (btn) btn.disabled = false;
-    if (btnLabel) btnLabel.textContent = store.playing ? t('暂停') : restoreLabel;
+    clearInterval(pending.timer);
+    if (current()) {
+      hostPending = null;
+      if (btn) btn.disabled = false;
+      if (btnLabel) btnLabel.textContent = store.playing ? t('暂停') : restoreLabel;
+      try {
+        const status = await api.liveStatus(playProject);
+        if (!hostPending && store.project === playProject && status?.plugin_load?.project === playProject) {
+          setLiveOperation(status.plugin_load);
+        }
+      } catch (e) { /* keep the last observable operation state */ }
+    }
   }
 }
 
 export function init(opts) {
   const playBtn = opts.playBtn;
+  operationPill = opts.operationPill || null;
+  bus.on('live_operation', (operation) => renderLiveOperation(operation));
+  renderLiveOperation();
   if (playBtn) playBtn.addEventListener('click', togglePlay);
 
   const syncTransportUi = () => {
