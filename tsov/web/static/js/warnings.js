@@ -263,11 +263,11 @@ const seenLiveWindows = new Map();
 
 function liveWinKey(w) {
   if (!w) return '';
+  if (w.state_path) return String(w.state_path);
   if (w.window_uid) return String(w.window_uid);
   if (w.slot_uid) {
     return String(w.slot_uid) + '@' + Number(w.instance_generation || 1);
   }
-  if (w.state_path) return String(w.target || 'track') + ':state:' + String(w.state_path);
   return String(w.target || 'track') + ':' + Number(w.track || 0) + ':' + Number(w.fx_index || 0);
 }
 
@@ -286,6 +286,7 @@ function liveWinAliases(w) {
 }
 
 function sameLiveWindow(a, b) {
+  if (a.state_path && b.state_path) return a.state_path === b.state_path;
   const aa = liveWinAliases(a);
   for (const key of liveWinAliases(b)) if (aa.has(key)) return true;
   return false;
@@ -297,7 +298,12 @@ function recentCloseReason(w, status) {
     if (Array.isArray(source)) records.push(...source.filter((x) => x && typeof x === 'object'));
   }
   for (const record of records) {
-    if (sameLiveWindow(w, record)) return String(record.reason || '');
+    if (!sameLiveWindow(w, record)) continue;
+    if (record.save_attempted && !record.saved_ok) {
+      toast(t('插件状态保存失败，原预设未改变'));
+      return 'save_failed';
+    }
+    return String(record.reason || '');
   }
   return String((status && status.reason) || '');
 }
@@ -310,10 +316,10 @@ function toSyncTarget(rawTarget) {
 }
 
 async function syncClosedLiveWindow(w, reason) {
-  if (!store.project || !w || !w.state_path) return;
+  if (!w || !w.project || !w.state_path) return;
   const target = toSyncTarget(w.target);
   try {
-    await api.syncEditorState(store.project, {
+    await api.syncEditorState(w.project, {
       target,
       track: Number(w.track || 0),
       fx_index: Number(w.fx_index || 0),
@@ -323,7 +329,7 @@ async function syncClosedLiveWindow(w, reason) {
       instance_generation: Number(w.instance_generation || 1),
     });
     toast(t('已保存插件状态（免重启同步）'));
-  } catch (e) { /* 静默：状态同步失败不阻断关窗流程 */ }
+  } catch (e) { toast(e.message); return; }
   bus.dispatch('editor_closed', {
     mode: 'live',
     target,
@@ -355,12 +361,13 @@ function notifyClosedLiveWindow(w, reason) {
 
 async function openEditorCommand(label, ops, liveHint) {
   if (!store.project) return;
+  const project = store.project;
   pendingOpenCount++;
   startEditorWatch(() => pendingOpenCount === 0 && settledOpenCount > 0);
   let ok = false;
   let errMsg = '';
   try {
-    const r = await api.postBatch(store.project, label, ops, null);
+    const r = await api.postBatch(project, label, ops, null);
     ok = !!(r && r.applied > 0);   /* 命令层拒绝 = HTTP 200 + applied:0（不 reject） */
     if (!ok && r && Array.isArray(r.errors) && r.errors.length) errMsg = String(r.errors[0]);
   } catch (e) {
@@ -371,16 +378,19 @@ async function openEditorCommand(label, ops, liveHint) {
   if (ok) {
     settledOpenCount++;
     try {
-      const st = await api.editorStatus(store.project);
+      const st = await api.editorStatus(project);
       if (st && st.mode === 'live') {
         knownClosedEpoch = Number(st.closed_epoch || knownClosedEpoch || 0);
         for (const w of (st.windows || [])) {
-          if (w && w.state_path) seenLiveWindows.set(liveWinKey(w), w);
+          if (w && w.state_path) seenLiveWindows.set(liveWinKey(w), { ...w, project });
         }
         toast(liveHint || t('实时插件界面已打开 —— 可直接点播放/循环边听边调，支持多窗口同时打开'));
         return;
       }
     } catch (e) { /* 查状态异常仍保留监视 */ }
+    const op = ops[0];
+    lastWorkerTarget = { project, track: op.track, fx_index: op.value?.index || 0,
+      target: op.op === 'open_instrument_editor' ? 'instrument' : (op.value.target === 'master' ? 'master' : 'effect') };
     toast(t('插件界面已打开 —— 完成界面内操作后关闭窗口，实时状态会同步回工程'));
     return;
   }
@@ -402,14 +412,12 @@ async function openEditorCommand(label, ops, liveHint) {
 async function openEditorFor(ws) {
   const w = ws.find((x) => typeof x.track === 'number');
   if (!w) return;
-  lastWorkerTarget = { track: w.track };
   await openPluginEditor(w.track);
 }
 
 /* P62b-5a（c+）：vst3 音源轨常驻开窗入口 */
 export async function openPluginEditor(trackIndex) {
   if (typeof trackIndex !== 'number' || !store.project) return;
-  lastWorkerTarget = { track: trackIndex };
   await openEditorCommand(
     t('打开插件界面'),
     [{ op: 'open_instrument_editor', track: trackIndex }],
@@ -443,7 +451,8 @@ function startEditorWatch(isSettled) {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     if (!store.project || Date.now() - t0 > 15 * 60 * 1000) { stopEditorWatch(); return; }
     try {
-      const r = await api.editorStatus(store.project);
+      const project = lastWorkerTarget?.project || store.project;
+      const r = await api.editorStatus(project);
       if (!isSettled()) return;   /* C1：落定前 open=false 是「加载中」正常态，不得判关窗 */
       if (r && r.syncing) return; /* 热同步/重排期间窗口列表是暂态，不能当关窗 */
       if (r && r.mode === 'live') {
@@ -463,7 +472,7 @@ function startEditorWatch(isSettled) {
             seenLiveWindows.delete(oldKey);
           }
           const k = liveWinKey(w);
-          seenLiveWindows.set(k, { ...(oldWindow || {}), ...w });
+          seenLiveWindows.set(k, { ...oldWindow, ...w, project: oldWindow?.project || project });
           matched.add(k);
         }
         const closedList = [];
@@ -501,20 +510,13 @@ function startEditorWatch(isSettled) {
         }
         stopEditorWatch();
         const payload = { mode: 'worker', plugin: r.plugin || null, state_path: r.state_path || null };
-        if (payload.state_path && store.project && lastWorkerTarget && typeof lastWorkerTarget.track === 'number') {
-          try {
-            await api.syncEditorState(store.project, {
-              target: 'instrument',
-              track: lastWorkerTarget.track,
-              fx_index: 0,
-              state_path: payload.state_path,
-            });
-          } catch (e) { /* 静默：可能已由命令层/下次 flush 同步 */ }
-        }
+        const owner = lastWorkerTarget;
         lastWorkerTarget = null;
-        /* S2.7 G1：P62b 关窗已保存 state；若 live sidecar 在跑，重启并加载同一 state。 */
-        if (payload.plugin && payload.state_path && store.project) {
-          try { await api.reloadLiveState(store.project, payload.plugin, payload.state_path); } catch (e) { /* 静默：live 未运行时无需重载 */ }
+        if (owner && payload.state_path) {
+          const { project: origin, ...slot } = owner;
+          try {
+            await api.syncEditorState(origin, { ...slot, state_path: payload.state_path });
+          } catch (e) { toast(e.message); return; }
         }
         bus.dispatch('editor_closed', payload);
       }
