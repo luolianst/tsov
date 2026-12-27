@@ -17,6 +17,17 @@ tsov 一键开箱包 v{VERSION}（最小可播包）—— 使用说明
   4. 关闭那个黑色窗口 = 退出 tsov。
   移动或改名了文件夹：照常双击启动即可，启动器每次会自愈内部路径。
 
+【启动诊断】
+  启动器会在包根目录追加「启动日志.txt」，记录时间、版本、操作、耗时、超时和结果；凭据字段会脱敏。
+  自愈清单：python-base 提供可搬家的 Python；bootstrap 每次启动修复 venv 路径和 uv trampoline；
+  ffmpeg 与 ffprobe 成对随包；打包时检查启动器 CRLF 与 zip 内字节；没有 git 时版本功能停用，其余功能可用。
+  遇到端口监听失败，日志会写明端口。若提示 Windows 10013，可在 PowerShell 运行：
+    Get-NetTCPConnection -State Bound -LocalPort 8790 | Select-Object LocalAddress,LocalPort,OwningProcess
+  用返回的 OwningProcess 查进程并退出占用程序，或运行「启动tsov.bat --port 8791」更换端口。
+  使用 sfizz VST3 时，SFZ 文件和采样所在路径需使用 ASCII 字符；含中文路径时请将 SFZ 与采样移到纯英文目录后重挂。
+  可运行 启动tsov.bat check "D:\Samples\Piano.sfz" 检查指定文件及其直接采样引用。此项不加载插件。
+  「启动日志.txt」会持续追加；确认自检后再打包时，打包器会清掉自检产生的日志和源码缓存。
+
 【试试公开示例】
   本包根目录自带「示例工程-Creation-Carnival.zip」（16 轨钢琴示例工程）。
   把它解压到本包 output\ 下（得到 output\Creation-Carnival\score.json），刷新工程列表后打开。

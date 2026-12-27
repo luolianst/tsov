@@ -20,6 +20,16 @@ def _load_make_bundle():
     return mod
 
 
+def _load_bootstrap():
+    spec = importlib.util.spec_from_file_location(
+        "bundle_bootstrap_mod", ROOT / "scripts" / "bundle-template" / "bootstrap.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def test_read_version_matches_package():
     import tsov
 
@@ -121,3 +131,69 @@ def test_default_paths_stay_inside_repo():
     mod = _load_make_bundle()
     assert str(mod.DEFAULT_STAGE).lower().startswith(str(ROOT).lower())
     assert str(mod.DEFAULT_OUT_DIR).lower().startswith(str(ROOT).lower())
+
+
+def test_bundle_cleanup_removes_bootstrap_log_and_source_caches(tmp_path: Path):
+    mod = _load_make_bundle()
+    root = tmp_path / "bundle"
+    log = root / "启动日志.txt"
+    log.parent.mkdir(parents=True)
+    log.write_text("selftest residue", encoding="utf-8")
+    source_cache = root / "tsov" / "host" / "__pycache__"
+    source_cache.mkdir(parents=True)
+    (source_cache / "host_client.pyc").write_bytes(b"cache")
+    venv_cache = root / "tsov" / ".venv" / "Lib" / "site-packages" / "__pycache__"
+    venv_cache.mkdir(parents=True)
+    (venv_cache / "dependency.pyc").write_bytes(b"kept startup cache")
+
+    result = mod.cleanup_stage_runtime_artifacts(root)
+
+    assert result == {"logs": 1, "caches": 1}
+    assert not log.exists()
+    assert not source_cache.exists()
+    assert (venv_cache / "dependency.pyc").is_file()
+
+
+def test_bundle_bootstrap_diagnostics_redact_secrets_and_explain_bound_ports(capsys):
+    bootstrap = _load_bootstrap()
+    text = bootstrap._redact_log_text(
+        "api_key=super-secret Authorization: Bearer top-secret sk-abcdefghijklmnop"
+    )
+    assert "super-secret" not in text
+    assert "top-secret" not in text
+    assert "sk-abcdefghijklmnop" not in text
+    assert "[REDACTED]" in text
+
+    assert bootstrap._is_port_bind_failure(["[WinError 10013] cannot listen on 127.0.0.1:8790"])
+    bootstrap._print_port_recovery(8790)
+    output = capsys.readouterr().out
+    assert "Get-NetTCPConnection -State Bound -LocalPort 8790" in output
+    assert "启动tsov.bat --port 8791" in output
+
+
+def test_bundle_launcher_template_has_persistent_startup_log_and_crlf():
+    data = (ROOT / "scripts" / "bundle-template" / "start-tsov.bat").read_bytes()
+    crlf = data.count(b"\r\n")
+    assert crlf > 0
+    assert data.count(b"\n") == crlf
+    assert "启动日志.txt".encode("utf-8") in data
+    assert b"python-base_missing" in data
+
+
+def test_bound_port_and_sfz_diagnostics(tmp_path, capsys, monkeypatch):
+    import socket
+    bootstrap = _load_bootstrap()
+    monkeypatch.setattr(bootstrap, "LOG_PATH", tmp_path / "check.log")
+    with socket.socket() as bound:
+        bound.bind(("127.0.0.1", 0))
+        port = bound.getsockname()[1]
+        failures = []
+        assert bootstrap._pick_port(port, 2, failures) != port
+        assert failures[0][0] == port
+    path = tmp_path / "piano.sfz"
+    path.write_text("<region> sample=钢琴/音.wav key=60", encoding="utf-8")
+    assert bootstrap._check_sfz(path) == 1
+    assert "纯英文目录" in capsys.readouterr().out
+    missing = tmp_path / "missing.sfz"
+    assert bootstrap._check_sfz(missing) == 1
+    assert "找不到 SFZ" in capsys.readouterr().out

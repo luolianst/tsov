@@ -537,6 +537,38 @@ def run_bat_smoke(name_root: Path) -> None:
     print("      ✓ 启动器本体冒烟（cmd 解析 + 自检标记）")
 
 
+def cleanup_stage_runtime_artifacts(name_root: Path) -> dict[str, int]:
+    """移除包内自检生成的现场日志和源码 pycache；保留 venv 预编译缓存。"""
+    removed_log = 0
+    log_path = name_root / "启动日志.txt"
+    try:
+        removed_log = int(log_path.is_file())
+        log_path.unlink(missing_ok=True)
+    except OSError as exc:
+        raise SystemExit(f"打包清理失败：无法移除自检日志 {log_path}: {exc}") from exc
+
+    removed_caches = 0
+    for dirpath, dirnames, filenames in os.walk(name_root, topdown=True):
+        rel = Path(dirpath).relative_to(name_root).parts
+        if rel and (rel[0] == "python-base" or rel[:2] == ("tsov", ".venv")):
+            dirnames[:] = []
+            continue
+        for dirname in list(dirnames):
+            if dirname == "__pycache__":
+                cache = Path(dirpath) / dirname
+                shutil.rmtree(cache)
+                dirnames.remove(dirname)
+                removed_caches += 1
+        for filename in filenames:
+            if filename.endswith((".pyc", ".pyo")):
+                try:
+                    (Path(dirpath) / filename).unlink()
+                    removed_caches += 1
+                except FileNotFoundError:
+                    pass
+    return {"logs": removed_log, "caches": removed_caches}
+
+
 def verify_zip_bat(out: Path, folder: str) -> None:
     """zip 级静态预验：包内启动器必须全 CRLF（打完 zip 再对一次账）。"""
     with zipfile.ZipFile(out) as zf:
@@ -671,6 +703,9 @@ def main() -> int:
     gate_no_trampoline(name_root)
     run_check(name_root)
     run_bat_smoke(name_root)
+    cleanup = cleanup_stage_runtime_artifacts(name_root)
+    print(f"      ✓ 自检残物清理（启动日志 {cleanup['logs']} 件，源码缓存 {cleanup['caches']} 件）")
+    gate_stage(name_root, tracked)
     sanitize_portable_paths(name_root)
     gate_no_private_paths(name_root)
     print("[5/7] 自检通过 ✓")
