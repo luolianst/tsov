@@ -7,6 +7,18 @@ import { themeName, uiScale, trackColors } from './theme.js';
 export const KEYS_W = 56;   // 卷帘左侧钢琴键盘列宽（roll/timeline 共用）
 export const ROW_HEIGHT_PRESETS = { S: 28, M: 46, L: 72 };
 
+let projectListRevision = 0;
+let projectListRequestId = 0;
+
+/* 工程列表只在明确请求时读取。状态快照到达后递增 revision，丢弃早于编辑的列表响应。 */
+export function beginProjectListLoad() {
+  return { id: ++projectListRequestId, revision: projectListRevision };
+}
+
+export function isProjectListLoadCurrent(token) {
+  return !!token && token.id === projectListRequestId && token.revision === projectListRevision;
+}
+
 function _savedStr(k, def) {
   try {
     const v = localStorage.getItem(k);
@@ -231,8 +243,12 @@ export function favSource(tag) {
 
 /* 用 GET state / state_updated 事件的数据装载 store（保持选区不闪断） */
 export function setState(s, opts) {
+  if (opts && Object.prototype.hasOwnProperty.call(opts, 'expectedProject') && s.project !== opts.expectedProject) {
+    return false;
+  }
   const switched = store.project !== s.project;
   const keep = (opts && opts.preserveSelection) ? store.selection : null;
+  projectListRevision += 1;
   if (store.project && s.project !== store.project) { store.pendingAnnotations = []; bus.dispatch('annotations'); store.pendingRefs = []; bus.dispatch('refs'); }
   store.project = s.project;
   if (switched) {
@@ -242,6 +258,22 @@ export function setState(s, opts) {
     setLiveOperation({ project: store.project, state: 'idle' });
   }
   store.score = s.score;
+  if (s.score && Array.isArray(s.score.tracks)) {
+    const projectIndex = store.projects.findIndex((project) => project && project.name === s.project);
+    if (projectIndex >= 0) {
+      const tracks = s.score.tracks;
+      const current = store.projects[projectIndex];
+      const next = {
+        ...current,
+        title: s.score.title || s.project,
+        tracks: tracks.length,
+        notes: tracks.reduce((sum, track) => sum + (Array.isArray(track && track.notes) ? track.notes.length : 0), 0),
+      };
+      const savedAt = Number(s.saved_at);
+      if (Number.isFinite(savedAt) && savedAt > 0) next.mtime = savedAt;
+      store.projects = store.projects.map((project, index) => index === projectIndex ? next : project);
+    }
+  }
   store.summary = s.summary || '';
   store.duration = Number(s.duration) || 0;   /* M-V8 E6：含音频 clip 尾（fit/时长用） */
   store.derived = computeDerived(store.score, store.duration);
@@ -264,6 +296,7 @@ export function setState(s, opts) {
   for (const t of Array.from(store.selectedTracks)) if (t >= nTracks) store.selectedTracks.delete(t);
   if (!store.selectedTracks.size && nTracks > 0) store.selectedTracks.add(Math.min(store.selection.track || 0, nTracks - 1));
   bus.dispatch('state');
+  return true;
 }
 
 export function setDiff(d) { store.diff = d; bus.dispatch('diff'); }
@@ -1051,8 +1084,10 @@ export function audioClipsOf(trk) {
    window.__tsovState() —— 返回当前前端状态快照（只读，调用即取新值）。
    用途：CDP 实测断言 / 外部 agent（MCP 线）观察宿主状态；不提供写入口（写走命令层）。 */
 export function snapshot() {
+  const projectSummary = store.projects.find((project) => project && project.name === store.project);
   return {
     project: store.project,
+    projectSummary: projectSummary ? { ...projectSummary } : null,
     score: store.score,               // ADR-0005 schema（大对象，按需取字段）
     summary: store.summary,
     audition: store.audition?.project === store.project ? store.audition : null,

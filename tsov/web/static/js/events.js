@@ -65,6 +65,7 @@ function open() {
   const es = new EventSource('/api/projects/' + encodeURIComponent(name) + '/events');
   for (const t of SSE_TYPES) {
     es.addEventListener(t, (ev) => {
+      if (current !== es) return;
       let data = {};
       try { data = JSON.parse(ev.data); } catch (e) { /* 忽略坏帧 */ }
       bus.dispatch(t, data);

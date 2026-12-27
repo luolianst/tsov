@@ -4,7 +4,7 @@ import { t, initI18n, getLang, setLang } from './i18n.js';
 import { api } from './api.js';
 import { initLocationShortcuts } from './location-shortcuts.js';
 import { bus, connectEvents } from './events.js';
-import { KEYS_W, store, setState, setError, toast, setLiveSync, setLiveOperation, setLiveMetrics, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, setSelection, splitPartner, setPartner, clearPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs, tempo, beatsPerBar, cycleFollowMode, setRowHeightPx, setLaneHeightMode, setWheelMode } from './state.js';
+import { KEYS_W, store, setState, setError, toast, setLiveSync, setLiveOperation, setLiveMetrics, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, setSelection, splitPartner, setPartner, clearPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs, tempo, beatsPerBar, cycleFollowMode, setRowHeightPx, setLaneHeightMode, setWheelMode, beginProjectListLoad, isProjectListLoadCurrent } from './state.js';
 import { xOf } from './geom.js';
 import { bumpPlayheadMove } from './render/scheduler.js';
 import * as roll from './editor/roll.js';
@@ -185,8 +185,10 @@ async function syncLiveSettings(project = store.project) {
 }
 
 async function loadProjects(keep) {
+  const request = beginProjectListLoad();
   try {
     const r = await api.listProjects();
+    if (!isProjectListLoadCurrent(request)) return;
     store.projects = r.projects || [];
     const names = store.projects.map((p) => p.name);
     if (!keep && store.projects.length && !names.includes(store.project)) {
@@ -199,12 +201,16 @@ async function loadProjects(keep) {
     } else {
       refreshToolbar();
     }
-  } catch (e) { setError(e.message); }
+  } catch (e) {
+    if (isProjectListLoadCurrent(request)) setError(e.message);
+  }
   syncEmptyHero();
 }
 
+let projectOpenId = 0;
 async function openProject(name) {
   if (!name) return;
+  const id = ++projectOpenId;
   /* 换工程必须先收掉上一工程的实时宿主播放——
      否则旧工程的音乐会在新工程界面下继续响（P86 保活后尤其明显），
      且播放轴/循环区间会带到新工程上（B 从 A 停下的位置起播的旧 bug）。 */
@@ -218,8 +224,10 @@ async function openProject(name) {
     setLoop(null);
     setLoopOn(false);
   }
+  if (id !== projectOpenId) return;
   try {
     const s = await api.getState(name);
+    if (id !== projectOpenId || s.project !== name) return;
     setState(s, { preserveSelection: false });
     clearDiff();   // 审计修 M-V2.3：清掉上一个工程的 diff 徽章（切工程残留实测）
     store.project = name;
@@ -249,7 +257,9 @@ async function openProject(name) {
     syncEmptyHero();
     /* M-V7 D1：打开工程时做一次 stem 缓存 GC（无引用即清 + 清退役 .render-cache） */
     api.cacheGc(name).catch(() => {});
-  } catch (e) { setError(e.message); }
+  } catch (e) {
+    if (id === projectOpenId) { refreshToolbar(); setError(e.message); }
+  }
 }
 
 async function newProject() {
@@ -1387,7 +1397,10 @@ function boot() {
   });
 
   /* SSE → store（本地直接消费事件负载，契约 §六 数据流） */
-  bus.on('state_updated', (s) => setState(s, { preserveSelection: true }));
+  bus.on('state_updated', (s) => {
+    if (!s || s.project !== store.project) return;
+    setState(s, { preserveSelection: true, expectedProject: store.project });
+  });
   bus.on('live_sync', (d) => {
     setLiveSync(d, { silent: true });
     announceLiveSync(d);
@@ -1396,7 +1409,12 @@ function boot() {
   bus.on('sse_reconnected', async () => {
     /* 断线期间事件已丢——重连回补：重拉一次全量 state（修「文件夹 M/S 点击看似无反应」根因链）。 */
     try {
-      if (store.project) setState(await api.getState(store.project), { preserveSelection: true });
+      const project = store.project;
+      if (!project) return;
+      const request = beginProjectListLoad();
+      const s = await api.getState(project);
+      if (store.project !== project || !isProjectListLoadCurrent(request)) return;
+      setState(s, { preserveSelection: true, expectedProject: project });
       bus.dispatch('toast', t('已重新连接（状态已同步）'));
     } catch (e) { /* 拉取失败：留给下一次事件或手动刷新 */ }
   });
