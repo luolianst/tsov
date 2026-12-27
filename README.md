@@ -6,9 +6,9 @@
 
 Describe what you want to hear. Your agent writes notes directly into your project. Play it back, move a few notes yourself, then ask the agent to pick up where you left off.
 
-**[Download for Windows](https://github.com/luolianst/tsov/releases/download/v0.3.0-preview/tsov-v0.3.0rc1-win64-fixed.zip)** · [Watch the trailer](https://youtu.be/i8LqJ1KfKlY) · [Quick start](#quick-start) · [China mirror](https://pan.quark.cn/s/5492bdc95fb8?pwd=WYgU)
+**[Download for Windows](https://github.com/luolianst/tsov/releases/download/v0.3.1/tsov-v0.3.1-win64.zip)** · [Watch the trailer](https://youtu.be/i8LqJ1KfKlY) · [Quick start](#quick-start) · [China mirror · older preview](https://pan.quark.cn/s/5492bdc95fb8?pwd=WYgU)
 
-[`v0.3 preview`](https://github.com/luolianst/tsov/releases/tag/v0.3.0-preview) · `Windows x64` · `403 MiB` · [`AGPL-3.0`](LICENSE)
+[`v0.3.1`](https://github.com/luolianst/tsov/releases/tag/v0.3.1) · `Windows x64` · `430 MiB` · [`AGPL-3.0`](LICENSE)
 
 Play the demo, edit notes and export MIDI without an API key. To start collaborating, [set up chat](#arrange-with-an-agent) or [connect your own agent](#bring-your-own-agent).
 
@@ -135,7 +135,7 @@ Open http://127.0.0.1:8790 and import MIDI into a new project. Move a note in th
 
 </details>
 
-**Source update · v0.3.1** · Web chat and MCP can control the live workbench. The Windows download above is the earlier v0.3 preview. Voice-only arranging is still in development for v0.4.
+**Windows release · v0.3.1** · Web chat and MCP can control the live workbench. [Verify the ZIP with SHA-256](https://github.com/luolianst/tsov/releases/download/v0.3.1/SHA256SUMS.txt). Voice-only arranging is still in development for v0.4.
 
 The workbench checks consecutive chat edits against the most recently adopted score. To review changes with a connected workbench, use `workbench_control(action="audition")`. By default it returns short WAV clips around the latest edit. Use `tracks=[0]` to isolate a part or `ranges=[[2,3],[18,19]]` for separate passages in seconds. Request `full=true` only for a whole-song review. These previews leave the export range unchanged.
 

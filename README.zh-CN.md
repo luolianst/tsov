@@ -6,9 +6,9 @@
 
 说说你想怎么编，Agent 就能把音符写进工程。听一遍，用鼠标改几个音，再让它接着写。
 
-**[下载 Windows 便携版](https://github.com/luolianst/tsov/releases/download/v0.3.0-preview/tsov-v0.3.0rc1-win64-fixed.zip)** · [观看宣传片](https://www.bilibili.com/video/BV1wFUZzuEoK/) · [快速开始](#快速开始) · [国内镜像](https://pan.quark.cn/s/5492bdc95fb8?pwd=WYgU)
+**[下载 Windows 便携版](https://github.com/luolianst/tsov/releases/download/v0.3.1/tsov-v0.3.1-win64.zip)** · [观看宣传片](https://www.bilibili.com/video/BV1wFUZzuEoK/) · [快速开始](#快速开始) · [国内镜像 · 旧预览版](https://pan.quark.cn/s/5492bdc95fb8?pwd=WYgU)
 
-[`v0.3 预览版`](https://github.com/luolianst/tsov/releases/tag/v0.3.0-preview)　`Windows x64`　`403 MiB`　[`AGPL-3.0`](LICENSE)
+[`v0.3.1`](https://github.com/luolianst/tsov/releases/tag/v0.3.1)　`Windows x64`　`430 MiB`　[`AGPL-3.0`](LICENSE)
 
 试听示例、编辑音符和导出 MIDI 无需 API 密钥。想一起编曲？[配置内置对话](#和-agent-一起编曲) 或 [接入外部 Agent](#接入外部-agent)。
 
@@ -135,7 +135,7 @@ cmake --build native/tsov-host/build --config Release
 
 </details>
 
-**v0.3.1 源码更新** · 内置对话和 MCP 可控制实时工作台。上方 Windows 下载仍为较早的 v0.3 预览包。纯语音编曲仍在 v0.4 开发中。
+**v0.3.1 Windows 便携版** · 内置对话和 MCP 可控制实时工作台。[下载 SHA-256 校验文件](https://github.com/luolianst/tsov/releases/download/v0.3.1/SHA256SUMS.txt)。纯语音编曲仍在 v0.4 开发中。
 
 同轮连续修改会按最近一次已采用的谱面核对。连接工作台后，用 `workbench_control(action="audition")` 回听最近改动附近的 WAV 片段。用 `tracks=[0]` 独听第一轨，或用 `ranges=[[2,3],[18,19]]` 指定两个时间段（秒）。传入 `full=true` 可听全曲。回听不会改变导出范围。
 
