@@ -138,7 +138,7 @@ class WebState:
         shutil.move(str(root), str(dest))
         return str(dest)
 
-    def get_project(self, name: str) -> Project:
+    def get_project(self, name: str, *, activate: bool = True) -> Project:
         """懒加载 Project 单例（Project.open 自动补 git init / 基线提交）。
 
         P86h：**外部写入检测**——agent 脚本（dsh）或另一个进程用命令层直写 score.json 时，
@@ -170,9 +170,9 @@ class WebState:
                 if proj is None:
                     self.projects[name] = candidate
                     proj = candidate
-        activate = getattr(self.live, "activate_project", None)
-        if callable(activate):
-            activate(proj)
+        activate_project = getattr(self.live, "activate_project", None)
+        if activate and callable(activate_project):
+            activate_project(proj)
         if reloaded:
             # 谱面已换 → 后台丢弃旧活图；GET /state 不等待 sidecar 关闭。
             try:
