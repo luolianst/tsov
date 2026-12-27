@@ -227,102 +227,82 @@ class ProjectStore:
 
     # ---- 编辑器关窗 state 的延迟落盘 ----
 
-    def register_pending_editor(self, name: str, track: int, plugin_path: str) -> None:
-        """记录未在 MCP 调用内完成关窗的编辑器，供下一次工程访问 flush。"""
+    def register_pending_editor(self, name: str, track: int, plugin_path: str,
+                                state_path: str | None = None) -> None:
+        """Capture the exact output at open time, never look up a later plugin save."""
+        from ..host.editor_state import slot_key
+
         nm = str(name or "").strip()
-        plugin = str(Path(str(plugin_path)).resolve())
-        entry = {"track": int(track), "plugin_path": plugin, "state_path": None}
+        if not self.allow_write:
+            raise McpError("只读会话不能保存插件状态")
+        plugin = str(Path(plugin_path).resolve())
+        if not state_path:
+            worker = _started_vst_worker()
+            state_path = (getattr(worker, "_editor_state_paths", {}) or {}).get(plugin)
+        if not state_path:
+            raise McpError("编辑器未返回本次窗口的保存路径")
+        proj = self.get_project(nm)
+        entry = {"track": int(track), "plugin_path": plugin,
+                 "state_path": str(Path(state_path).resolve()),
+                 "key": slot_key(proj.root, proj.score, "instrument", int(track), 0)}
         with self._pending_lock:
             pending = self._pending_editors.setdefault(nm, [])
-            for old in pending:
-                same_track = int(old.get("track", -1)) == entry["track"]
-                same_plugin = _norm_path(old.get("plugin_path")) == _norm_path(plugin)
-                if same_track and same_plugin:
-                    return
-            pending.append(entry)
+            if entry not in pending:
+                pending.append(entry)
 
     def flush_pending_editors(self, name: str) -> list[dict]:
-        """若已有关窗 state，则经命令层写回 ``instrument.preset``。"""
+        """Consume each closed window once, checking its original slot under the lock."""
+        from ..host.editor_state import check_destination, slot_key
+
         nm = str(name or "").strip()
-        if not nm:
-            return []
         with self._pending_lock:
-            pending = [dict(item) for item in self._pending_editors.get(nm, [])]
-        if not pending:
+            pending = list(self._pending_editors.get(nm, []))
+        if not pending or not self.allow_write:
             return []
         worker = _started_vst_worker()
-        if worker is None:
-            return []
-        editor_open = getattr(worker, "editor_open_path", None)
-        saved_fn = getattr(worker, "saved_editor_state", None)
-        state_map = getattr(worker, "_editor_state_paths", {}) or {}
-        flushed: list[dict] = []
-
+        flushed = []
         for item in pending:
-            plugin_path = str(item.get("plugin_path") or "")
-            try:
-                track = int(item.get("track"))
-            except (TypeError, ValueError):
+            plugin = item["plugin_path"]
+            track = item["track"]
+            state_file = Path(item["state_path"])
+            current = (getattr(worker, "_editor_state_paths", {}) or {}).get(plugin)
+            if (getattr(worker, "editor_open_path", None) == plugin
+                    and _norm_path(current) == _norm_path(state_file)):
                 continue
-            if editor_open is not None and _norm_path(editor_open) == _norm_path(plugin_path):
-                continue
-            state_path = item.get("state_path")
-            if not state_path and callable(saved_fn):
-                try:
-                    state_path = saved_fn(plugin_path)
-                except Exception:  # noqa: BLE001 - 旧 worker/测试桩可退回映射表
-                    state_path = None
-            if not state_path:
-                state_path = state_map.get(plugin_path)
-                if not state_path:
-                    for apath, candidate in state_map.items():
-                        if _norm_path(apath) == _norm_path(plugin_path):
-                            state_path = candidate
-                            break
-            if not state_path:
-                continue
-            state_file = Path(str(state_path)).resolve()
-            if not state_file.is_file() or state_file.stat().st_size <= 0:
-                continue
-
             with self.write_lock(nm):
+                with self._pending_lock:
+                    queue = self._pending_editors.get(nm, [])
+                    if item not in queue:
+                        continue
+                    queue.remove(item)
+                    if not queue:
+                        self._pending_editors.pop(nm, None)
+                if not state_file.is_file() or not state_file.stat().st_size:
+                    raise McpError("插件关窗未保存有效状态，原预设未改变")
                 proj = self.get_project(nm)
                 try:
                     stored_path = state_file.relative_to(proj.root.resolve()).as_posix()
                 except ValueError:
                     stored_path = str(state_file)
-                result = proj.apply_batch(
-                    EditBatch(label="save_instrument_state").add(
-                        "save_instrument_state",
-                        track=track,
-                        value={"kind": "state", "state_path": stored_path},
-                    ),
-                    commit_message=f"MCP：save_instrument_state（{nm}）",
-                    source="agent",
-                )
-            if not result.get("ok") and int(result.get("applied") or 0) == 0:
-                continue
-
-            with self._pending_lock:
-                remaining = [
-                    old
-                    for old in self._pending_editors.get(nm, [])
-                    if not (
-                        int(old.get("track", -1)) == track
-                        and _norm_path(old.get("plugin_path")) == _norm_path(plugin_path)
+                with proj._lock:
+                    try:
+                        check_destination(proj, "instrument", track, 0, state_file)
+                        if slot_key(proj.root, proj.score, "instrument", track, 0) != item["key"]:
+                            raise ValueError("preset changed")
+                    except (IndexError, ValueError) as exc:
+                        raise McpError("插件状态冲突，未覆盖已修改的轨道") from exc
+                    result = proj.apply_batch(
+                        EditBatch(label="save_instrument_state").add(
+                            "save_instrument_state", track=track,
+                            value={"kind": "state", "state_path": stored_path},
+                        ),
+                        commit_message=f"MCP：save_instrument_state（{nm}）", source="agent",
                     )
-                ]
-                if remaining:
-                    self._pending_editors[nm] = remaining
-                else:
-                    self._pending_editors.pop(nm, None)
-            clear_fn = getattr(worker, "clear_saved_editor_state", None)
-            if callable(clear_fn):
-                try:
-                    clear_fn(plugin_path)
-                except Exception:  # noqa: BLE001
-                    pass
-            flushed.append({"track": track, "plugin_path": plugin_path, "state_path": stored_path, **result})
+            if not result.get("applied"):
+                raise McpError("插件状态未写入：" + "；".join(result.get("errors") or []))
+            if current and _norm_path(current) == _norm_path(state_file):
+                worker.clear_saved_editor_state(plugin)
+            flushed.append({"track": track, "plugin_path": plugin, "state_path": stored_path, **result})
         return flushed
 
     # ---- 建工程（F2；与 Web 壳导入口径同源：source 须在仓库内、Score 校验） ----

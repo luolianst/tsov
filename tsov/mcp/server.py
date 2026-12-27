@@ -394,7 +394,7 @@ def build_server(store: ProjectStore) -> Server:
             "errors": (
                 None
                 if persisted
-                else ["Web live 未确认编辑器 state 持久化"]
+                else [str(result.get("error") or "Web live 未确认编辑器 state 持久化")]
             ),
             "commit": None,
             "seq": None,
@@ -447,12 +447,15 @@ def build_server(store: ProjectStore) -> Server:
                 }
                 if "path" not in _KEEP_PROPS.get(name, ()):
                     hargs.pop("path", None)
+                hargs.pop("_editor_output", None)
                 handler_msg = spec.handler(hargs)
                 fx_action = str(args.get("action") or "").strip().lower() if name == "fx" else ""
                 if name == "open_instrument_editor" and not work_out.is_file():
                     pending_info = _pending_editor_info(proj.score, args)
                     if pending_info is not None:
-                        store.register_pending_editor(proj_name, pending_info[0], pending_info[1])
+                        store.register_pending_editor(
+                            proj_name, pending_info[0], pending_info[1], hargs.get("_editor_output")
+                        )
                     text = _dump({
                         "project": proj_name,
                         "tool": name,
@@ -476,9 +479,31 @@ def build_server(store: ProjectStore) -> Server:
                 if not outp.is_file():
                     raise McpError(f"{name} 未产出谱文件（handler 契约异常）")
                 new_score = Score.from_dict(json.loads(outp.read_text(encoding="utf-8")))
-            res = proj.apply_score(
-                new_score, commit_message=f"MCP：{name}（{proj_name}）", source="agent"
-            )
+            if name == "open_instrument_editor" and hargs.get("_editor_output"):
+                # A window can outlive a Web edit. Re-read under the write lock and
+                # commit just this slot, never the full score from before the wait.
+                from ..host.command import EditBatch
+                from ..host.editor_state import check_destination
+
+                track_idx = _pending_editor_info(new_score, args)[0]
+                proj = store.get_project(proj_name)
+                with proj._lock:
+                    try:
+                        check_destination(proj, "instrument", track_idx, 0, hargs["_editor_output"])
+                    except ValueError as exc:
+                        raise McpError(str(exc)) from exc
+                    res = proj.apply_batch(
+                        EditBatch(label=name).add(
+                            "save_instrument_state", track=track_idx,
+                            value={"state_path": hargs["_editor_output"]},
+                        ),
+                        commit_message=f"MCP：{name}（{proj_name}）", source="agent",
+                    )
+                    new_score = proj.score
+            else:
+                res = proj.apply_score(
+                    new_score, commit_message=f"MCP：{name}（{proj_name}）", source="agent"
+                )
         if not res.get("ok") and int(res.get("applied") or 0) == 0:
             raise McpError(f"{name} 未写入：" + "；".join(res.get("errors") or ["未知原因"]))
         payload = {

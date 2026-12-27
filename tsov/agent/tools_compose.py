@@ -1629,7 +1629,9 @@ def tool_fx(args: dict) -> str:
             index=idx,
             value=val,
         )
-        _new_score, result = batch.apply(score)
+        from ..host.editor_state import editor_session
+        with editor_session(args.get("_project_root") or Path(args["score_path"]).parent):
+            _new_score, result = batch.apply(score)
         if not result.ok:
             raise ValueError("；".join(result.errors))
         eff = effects[idx]
@@ -2760,7 +2762,11 @@ def tool_open_instrument_editor(args: dict) -> str:
     live_provider = get_live_editor_provider()
     batch = EditBatch(label="open_instrument_editor")
     batch.add("open_instrument_editor", track=ti)
-    new_score, result = batch.apply(score)
+    from ..host.editor_state import editor_session
+    with editor_session(args.get("_project_root") or Path(args["score_path"]).parent) as session:
+        new_score, result = batch.apply(score)
+    if session.output:
+        args["_editor_output"] = str(session.output)
     if not result.ok:
         raise ValueError("；".join(result.errors))
     pname = Path(plugin[len("vst3:"):]).stem if plugin.startswith("vst3:") else plugin
@@ -2796,7 +2802,9 @@ def tool_open_instrument_editor(args: dict) -> str:
                 state_path = saved_fn(apath)
             except Exception:  # noqa: BLE001 - 旧 worker/测试桩可退回映射表
                 state_path = None
-        if not state_path:
+        if session.output:
+            state_path = str(session.output)
+        elif not state_path:
             state_path = (getattr(worker, "_editor_state_paths", {}) or {}).get(apath)
         state_file = Path(str(state_path)).resolve() if state_path else None
         if state_file is not None and state_file.is_file() and state_file.stat().st_size > 0:

@@ -24,6 +24,7 @@ from ..preview_snapshot import (
     snapshot_paths,
 )
 from ...host.command import EditBatch
+from ...host.editor_state import check_destination
 from ...host.host_client import HostError
 from ..helpers import project_state
 from ..models import (
@@ -132,7 +133,14 @@ def _persist_editor_state(
             f"未知 target：{target!r}（instrument / track / master）",
         )
 
-    result = proj.apply_batch(batch, commit_message="同步插件编辑器状态", source="user")
+    if not state_file.is_file() or not state_file.stat().st_size:
+        raise HTTPException(409, "插件状态缺失或为空，未修改工程")
+    with proj._lock:
+        try:
+            check_destination(proj, sync_target, int(track), int(fx_index), state_file)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        result = proj.apply_batch(batch, commit_message="同步插件编辑器状态", source="user")
     if int(result.get("applied") or 0) == 0:
         raise HTTPException(400, "；".join(result.get("errors") or ["编辑器状态未写回"]))
     try:
@@ -250,8 +258,6 @@ def _watch_editor_close(
                 for rec in reversed(status.get("recent_closed") or []):
                     if not isinstance(rec, dict):
                         continue
-                    if not (rec.get("save_attempted") and rec.get("saved_ok")):
-                        continue
                     rec_path_raw = str(rec.get("state_path") or "").strip()
                     if not rec_path_raw:
                         continue
@@ -273,7 +279,9 @@ def _watch_editor_close(
                         )
                         or (not opened_win_uid and not opened_slot_uid)
                     ):
-                        saved_in_process = True
+                        if rec.get("save_attempted") and not rec.get("saved_ok"):
+                            return {"closed": True, "persisted": False, "error": "插件状态保存失败"}
+                        saved_in_process = bool(rec.get("saved_ok"))
                         break
                 try:
                     current_project = state.get_project(proj.name)
@@ -287,8 +295,9 @@ def _watch_editor_close(
                         saved_in_process=saved_in_process,
                     )
                     persisted = True
-                except Exception:  # noqa: BLE001 -- one close event, no duplicate commits
-                    return {"closed": True, "persisted": False, "state_path": state_path}
+                except Exception as exc:  # one close event, no duplicate commits
+                    return {"closed": True, "persisted": False, "state_path": state_path,
+                            "error": str(exc)}
             return {"closed": True, "persisted": persisted, "state_path": state_path}
         time.sleep(0.2)
     return {"closed": False, "persisted": False, "timed_out": True}

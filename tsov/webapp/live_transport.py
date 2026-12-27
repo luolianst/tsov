@@ -38,6 +38,7 @@ from ..host.params import effect_param_ranges
 from ..host.sfizz_state import ensure_sfizz_state
 from ..host.state import global_settings_path, set_global_settings
 from ..host.vst_worker import editor_state_path, note_editor_saved
+from ..host.editor_state import current_session, destination
 from ..midi.export import DRUM_BANK, GM_PROGRAMS
 from .helpers import score_duration
 from .state import EventBus
@@ -5082,6 +5083,9 @@ class LiveTransport:
     ) -> dict[str, Any]:
         """Open a track instrument in the active ``tsov-host`` sidecar."""
         project = project or self._editor_project()
+        session = current_session()
+        if project and session and session.root != project.root.resolve():
+            raise LiveEditorUnavailable("实时宿主已切换工程")
         if project is None:
             raise LiveEditorUnavailable("没有活动工程，无法打开实时插件编辑器")
         return self._run_live_operation(
@@ -5115,21 +5119,7 @@ class LiveTransport:
                 track_idx=track_idx,
                 fx_idx=0,
             )
-            preset = getattr(project.score.tracks[track_idx].instrument, "preset", None) or {}
-            explicit_state = (
-                self._resolve_existing_state(preset.get("path"), project)
-                if str(preset.get("kind") or "") == "state"
-                else None
-            )
-            state_path = self._editor_state_for(
-                project,
-                plugin=plugin,
-                target="instrument",
-                track_idx=track_idx,
-                fx_idx=0,
-                slot_uid=slot_uid,
-                state_path=explicit_state,
-            )
+            state_path = destination(project.root, project.score, "instrument", track_idx, 0)
             window_uid = self._window_uid(owner_uid, slot_uid, generation)
             self._operation_phase("opening_plugin_editor")
             self._assert_live_request_current()
@@ -5190,6 +5180,9 @@ class LiveTransport:
         if target not in ("track", "master"):
             raise LiveEditorError(f"未知 effect editor target：{target!r}")
         project = project or self._editor_project()
+        session = current_session()
+        if project and session and session.root != project.root.resolve():
+            raise LiveEditorUnavailable("实时宿主已切换工程")
         if project is None:
             raise LiveEditorUnavailable("没有活动工程，无法打开实时效果编辑器")
         return self._run_live_operation(
@@ -5229,21 +5222,10 @@ class LiveTransport:
                 fx_idx=fx_idx,
             )
             if target == "master":
-                effect = list(project.score.master.effects or [])[fx_idx]
-            else:
-                effect = list(project.score.tracks[track_idx].instrument.effects or [])[fx_idx]
-            explicit_state = self._resolve_existing_state(
-                (getattr(effect, "params", None) or {}).get("state_path"),
-                project,
-            )
-            state_path = self._editor_state_for(
-                project,
-                plugin=plugin,
-                target=target,
-                track_idx=track_idx,
-                fx_idx=fx_idx,
-                slot_uid=slot_uid,
-                state_path=explicit_state,
+                track_idx = 0
+            state_path = destination(
+                project.root, project.score, "master" if target == "master" else "effect",
+                track_idx, fx_idx,
             )
             host_fx = self._host_effect_index(
                 project, target, int(track_idx), int(fx_idx)

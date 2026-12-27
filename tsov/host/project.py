@@ -24,6 +24,7 @@ from ..core.validate import validate_score
 from ..core.key import detect_key  # 2026-09-22 F1：下沉 core（命令层编辑后调性同步）
 from ..core.score import Score, ensure_parts, needs_parts_migration
 from .command import EditBatch
+from .editor_state import editor_session
 from .diff import diff_notes
 from .journal import ActionJournal
 
@@ -309,7 +310,8 @@ class Project:
           （source=user/agent；record=False 供窗口自身操作静默）
         """
         with self._lock:
-            new_score, result = batch.apply(self.score)
+            with editor_session(self.root):
+                new_score, result = batch.apply(self.score)
             if result.applied == 0:
                 return {
                     "ok": False,

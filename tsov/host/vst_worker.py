@@ -27,6 +27,7 @@ import contextvars
 import hashlib
 import json
 import os
+import uuid
 import queue
 import subprocess
 import sys
@@ -595,22 +596,32 @@ class VstWorker:
     def open_editor(self, path: str, sr: int = 44100, state_path: str | None = None) -> dict:
         """打开插件编辑器窗口（worker 级单窗口；立即返回；关窗由事件清状态）。
 
-        G1：关窗后子进程把插件 state 保存到 ``state_path``（缺省为确定性缓存路径），
+        关窗后子进程写入本次窗口专属的文件，已有预设仅供读取，
         供 sidecar 重新加载（LiveTransport.reload_editor_state）。
         """
         apath = str(Path(path).resolve())
         if self._editor_open is not None:
             raise VstWorkerError(f"已有插件编辑器打开中：{self._editor_open}（单窗口——先关闭它）")
-        if apath not in self._loaded:
-            self.load(apath, sr=sr)
-        state = Path(state_path) if state_path else editor_state_path(apath)
+        from .editor_state import current_session
+
+        session = current_session()
+        settings = {}
+        if session and session.slot:
+            state, settings = session.worker_request()
+        else:
+            if apath not in self._loaded:
+                self.load(apath, sr=sr)
+            state = Path(state_path) if state_path else editor_state_path(apath)
+            if not state_path or state.exists():
+                state = state.with_name(f"{state.stem}-{uuid.uuid4().hex}.state")
+        self.clear_saved_editor_state(apath)
         state.parent.mkdir(parents=True, exist_ok=True)
         # C2（P62b-6）：置位前比对代际——「打开瞬败/秒关」时 editor_closed 可能在 ack 前已被
         # 读线程处理（彼时 _editor_open 尚为 None，清点路径不匹配）；若期间代际已 +1，不得置位
         # （否则状态永久「打开中」、后续开窗被单窗锁拒，需 worker/服务重启自愈）。
         epoch_before = self._editor_epochs.get(apath, 0)
         res = self._request("open_editor", timeout=LOAD_TIMEOUT, path=apath, sr=int(sr),
-                            state_path=str(state))
+                            state_path=str(state), **settings)
         if self._editor_epochs.get(apath, 0) != epoch_before:
             raise VstWorkerError("编辑器已关闭（打开瞬败/秒关）——请重试")
         self._editor_open = apath
@@ -1088,10 +1099,30 @@ class _ChildState:
         path = str(msg["path"])
         sr = int(msg.get("sr") or 44100)
         self._ensure_engine(sr)
-        self._plugin(path)   # 预热/加载（加载失败在 ack 前抛出，主循环返回错误响应）
         with self._editors_lock:
             if self._editor_path is not None:
                 raise RuntimeError(f"已有插件编辑器打开中：{self._editor_path}（单窗口）")
+        if "preset" in msg:
+            # A cached processor may hold another project's instrument, even when
+            # this track has no preset. Start clean and load only this slot.
+            self._plugins.pop(path, None)
+            ent = self._plugin(path)
+            try:
+                if msg["preset"]:
+                    self._apply_preset(ent["proc"], msg["preset"])
+                params = dict(msg.get("params") or {})
+                if params:
+                    ent["names"] = apply_params(ent["proc"], params, None, strict=True)
+                ent["last_params"] = params
+                ent["applied_key"] = json.dumps(
+                    [msg["preset"], sorted(params.items())], sort_keys=True, ensure_ascii=False
+                )
+            except Exception:
+                self._plugins.pop(path, None)
+                raise
+        else:
+            self._plugin(path)
+        with self._editors_lock:
             self._editor_path = path
             self._editor_state_path = str(msg.get("state_path") or "") or None
         return {"opened": True, "path": path, "state_path": self._editor_state_path}
@@ -1110,7 +1141,20 @@ class _ChildState:
             if state_path:
                 target = Path(state_path)
                 target.parent.mkdir(parents=True, exist_ok=True)
-                ent["proc"].save_state(str(target))   # G1：整包 state → sidecar/离线重载
+                if target.name.startswith("edit-") and target.parent.name == ".tsov-editor":
+                    # A managed window changed the processor, not the original preset.
+                    ent["applied_key"] = None
+                    # A crashed or failed save must never expose a partial result to MCP.
+                    temp = target.with_suffix(".partial.state")
+                    try:
+                        ent["proc"].save_state(str(temp))
+                        if not temp.is_file() or not temp.stat().st_size:
+                            raise RuntimeError("插件未保存有效状态")
+                        temp.replace(target)
+                    finally:
+                        temp.unlink(missing_ok=True)
+                else:
+                    ent["proc"].save_state(str(target))
                 ent["editor_saved_state"] = str(target.resolve())
                 ent["editor_saved_params"] = dict(ent.get("last_params") or {})
                 _emit({"event": "editor_state_saved", "plugin": path,

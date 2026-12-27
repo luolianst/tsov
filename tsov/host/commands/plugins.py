@@ -6,6 +6,7 @@ import re
 
 from ...core.score import Score, Track
 from ._types import EditCommand
+from ..editor_state import current_session
 
 
 def _apply_freeze_track(track: Track, c: EditCommand) -> str | None:
@@ -302,6 +303,8 @@ def _apply_open_instrument_editor(score: Score, c: EditCommand) -> str | None:
         kwargs: dict = {"sr": int(v.get("sr") or 44100)}
         if v.get("state_path"):
             kwargs["state_path"] = str(v["state_path"])
+        if session := current_session():
+            session.prepare(score, "instrument", ti, 0)
         vst_worker.open_editor(prog[len("vst3:"):], **kwargs)
     except Exception as exc:  # noqa: BLE001 —— worker 侧错误 → 校验错误（同批语义）
         suffix = f"\n（live 回退原因：{live_reason}）" if live_reason else ""
@@ -381,6 +384,8 @@ def _apply_open_effect_editor(score: Score, c: EditCommand) -> str | None:
         kwargs: dict = {"sr": int(v.get("sr") or 44100)}
         if v.get("state_path"):
             kwargs["state_path"] = str(v["state_path"])
+        if session := current_session():
+            session.prepare(score, "master" if target == "master" else "effect", track_idx, fx_idx)
         vst_worker.open_editor(plugin, **kwargs)
     except Exception as exc:  # noqa: BLE001
         suffix = f"\n（live 回退原因：{live_reason}）" if live_reason else ""
