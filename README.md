@@ -10,7 +10,7 @@ Describe what you want to hear. Your agent writes notes directly into your proje
 
 [`v0.3.1`](https://github.com/luolianst/tsov/releases/tag/v0.3.1) · `Windows x64` · `430 MiB` · [`AGPL-3.0`](LICENSE)
 
-**[Source v0.3.2](https://github.com/luolianst/tsov/tree/v0.3.2)** fixes plugin state isolation, recovery of silent sampler tracks and project list updates. The Windows ZIP remains at v0.3.1. The next portable build is planned for v0.4.
+**[Source v0.3.3](https://github.com/luolianst/tsov/tree/v0.3.3)** adds linked MIDI parts, selection-based agent editing, project audition history and per-track A/B comparison. The Windows ZIP remains at v0.3.1. The next portable build is planned for v0.4.
 
 Play the demo, edit notes and export MIDI without an API key. To start collaborating, [set up chat](#arrange-with-an-agent) or [connect your own agent](#bring-your-own-agent).
 
