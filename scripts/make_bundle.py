@@ -153,7 +153,7 @@ def copy_tracked_prefix(dst: Path, tracked: set[str], prefix: str) -> int:
 
 def gate_stage(name_root: Path, tracked: set[str]) -> None:
     """门禁：stage 内（除自带件/运行时外）不得出现非公开面（git 跟踪）文件。"""
-    allowed_extra = {"bootstrap.py", "启动tsov.bat", "使用说明.txt", HOST_EXE,
+    allowed_extra = {"bootstrap.py", "启动tsov.bat", "使用说明.txt", "更新tsov.bat", "update_tsov.py", HOST_EXE,
                      "THIRD_PARTY_NOTICES.md", "vendor/README.txt", SAMPLE_ZIP_NAME}
     skip_heads = {"python-base", "vendor", "ffmpeg"}
     bad: list[str] = []
@@ -661,6 +661,9 @@ def main() -> int:
             shutil.copy2(src, name_root / f)
     shutil.copy2(TEMPLATE / "bootstrap.py", name_root / "bootstrap.py")
     shutil.copy2(TEMPLATE / "start-tsov.bat", name_root / "启动tsov.bat")
+    shutil.copy2(TEMPLATE / "update_tsov.py", name_root / "update_tsov.py")
+    update_bat = (TEMPLATE / "update-tsov.bat").read_text(encoding="utf-8")
+    (name_root / "更新tsov.bat").write_bytes(update_bat.replace("\n", "\r\n").encode("utf-8"))
     (name_root / "使用说明.txt").write_text(
         (TEMPLATE / "readme-cn.txt").read_text(encoding="utf-8").replace("{VERSION}", version),
         encoding="utf-8")
