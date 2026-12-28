@@ -37,6 +37,7 @@ function post(path, data) {
 
 export const api = {
   health: () => req('/api/health'),
+  compareTracks: (project, args) => post('/api/projects/' + encodeURIComponent(project) + '/compare', args),
   meta: () => req('/api/meta'),
   locations: (project) => req('/api/locations/' + encodeURIComponent(project)),
   openLocation: (project, category) => post('/api/locations/' + encodeURIComponent(project), { category }),
@@ -118,6 +119,16 @@ export const api = {
   previewSnapshotAudioUrl: (name, version) =>
     '/api/projects/' + encodeURIComponent(name) + '/preview-snapshot/audio'
     + (version ? ('?v=' + Math.round(Number(version) * 1000)) : ''),
+  auditionHistory: (name, params) => {
+    const qs = new URLSearchParams();
+    if (params?.offset) qs.set('offset', String(params.offset));
+    if (params && params.q) qs.set('q', params.q);
+    if (params && params.source) qs.set('source', params.source);
+    if (params && params.track != null) qs.set('track', String(params.track));
+    if (params && params.limit) qs.set('limit', String(params.limit));
+    return req('/api/projects/' + encodeURIComponent(name) + '/audition-history'
+      + (qs.toString() ? ('?' + qs.toString()) : ''));
+  },
   /* M-V8 E1：停止宿主播放（打断 sounddevice；试听/宿主共用停止按钮；release=true 时立刻释放独占设备） */
   playStop: (name, opts) => {
     const qs = new URLSearchParams();
@@ -126,7 +137,7 @@ export const api = {
     const suffix = qs.toString() ? '?' + qs.toString() : '';
     return post('/api/projects/' + encodeURIComponent(name) + '/play/stop' + suffix, {});
   },
-  chat: (project, message, baseRev, annotations, selection, userActions, refs, playhead) => post('/api/chat', { project, message, playhead, base_rev: baseRev || 'HEAD', annotations: annotations || null, selection: selection || null, user_actions: userActions || null, refs: refs || null }),
+  chat: (project, message, baseRev, annotations, selection, userActions, refs, playhead, workbench) => post('/api/chat', { project, message, playhead, base_rev: baseRev || 'HEAD', annotations: annotations || null, selection: selection || null, user_actions: userActions || null, refs: refs || null, workbench: workbench || null }),
   chatStop: () => post('/api/chat/stop', {}),
   chatReset: (project) => post('/api/chat/reset', { project }),
   setTitle: (name, title) => post('/api/projects/' + encodeURIComponent(name) + '/title', { title }),

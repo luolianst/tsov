@@ -9,6 +9,7 @@ import { peaksGet } from './peaks.js';   /* E3 段1：单轨波形峰值（公�
 import { xOf, tOf } from '../geom.js';   /* v0.2 批C 前段（R2 地基件）：时间↔x 几何共享 */
 import { clipHitBand, beginAudioDrag, updateAudioDrag, finishAudioDrag, isDragging, dragPreviewOf, selOf, clearSel, splitClipAt, drawClipBlocks } from './audio_edit.js';   /* E6 段1 补：音频 clip 手势引擎（单轨/总谱共用） */
 import { partPreviewOf, partHitBand, beginPartDrag, updatePartDrag, isPartDragging, partSelOf, drawPartBands, partStripH } from './parts_edit.js';   /* S3.3：Part 顶条手势（与总谱共用） */
+import { beginPartCreate, partSelectionOf, selectPart, openPartMenu, wasPartCreateGesture, clearPartSel } from './parts_edit.js';
 import { diffLayers } from './diff.js';
 import { pal, trackColors, trackColorFor } from '../theme.js';
 
@@ -53,7 +54,7 @@ export function draw() {
 
   const v = store.view;
   const p = pal();
-  const layers = diffLayers();
+  const layers = diffLayers(store.viewMode === 'single' ? store.singleTrack : 0);
 
   /* ---- M-V8 E3 段1 / v0.2 批C2：单轨分屏（主轨上 / 副区下；splitH1 = 上区高） ---- */
   const single = store.viewMode === 'single';
@@ -135,7 +136,7 @@ export function draw() {
       const endLen = byStart ? byStart.length : tr.notes.length;
       const selSet = (sel.track === ti && sel.indices.length) ? new Set(sel.indices) : null;
 
-      if (typeof Path2D !== 'undefined' && !(layers && ti === 0)) {
+      if (typeof Path2D !== 'undefined' && !(layers && ti === layers.track)) {
         const batchPath = new Path2D();
         const selPath = selSet ? new Path2D() : null;
         for (let k = startIdx; k < endLen; k++) {
@@ -173,9 +174,9 @@ export function draw() {
         const w = Math.max(2, (n.end - n.start) * v.pxPerSec), h = v.pxPerSemi - 1;
         if (x + w < KEYS_W || x > W || y + h < 0 || y > H) continue;
 
-        /* diff 叠层（只对 track 0） */
+        /* 仅在展开的轨道着色。 */
         let stroke = null, fill = color;
-        if (layers && ti === 0) {
+        if (layers && ti === layers.track) {
           const key = Math.round(n.start * 1000) + '|' + n.pitch_midi;
           const cls = layers.classify.get(key);
           if (cls === 'add') { fill = p.diffAddFill; stroke = p.diffAddStroke; }
@@ -183,7 +184,7 @@ export function draw() {
         }
 
         /* 黄对照：旧音残影（虚线框在旧位置） */
-        if (layers && ti === 0) {
+        if (layers && ti === layers.track) {
           const old = layers.ghostOf(n);
           if (old) {
             const ox = xOf(old.start), oy = yOf(old.pitch_midi);
@@ -230,6 +231,7 @@ export function draw() {
         list, col: trackColorFor(mainTrk, store.singleTrack),
         yTop: 0, h: partStripH(),
         selId: (partSelOf() && partSelOf().ti === store.singleTrack) ? partSelOf().id : null,
+        selIds: (partSelectionOf() && partSelectionOf().track === store.singleTrack) ? partSelectionOf().ids : [],
         inDrag: !!prev, p, v, xLo: KEYS_W, xHi: W,
       });
     }
@@ -751,7 +753,11 @@ async function submitDrag() {
   try {
     if (d.mode === 'create') {
       const { start, end, pitch } = d.ghost;
-      cmd.push({ op: 'add', track: d.track, index: null, value: { pitch_midi: pitch, start: round3(start), end: round3(end) } });
+      const activePart = (store.partSelection && store.partSelection.track === d.track)
+        ? store.partSelection.primary_id : null;
+      cmd.push({ op: 'add', track: d.track, index: null, value: {
+        pitch_midi: pitch, start: round3(start), end: round3(end), ...(activePart ? { part: activePart } : {}),
+      } });
       const r = await api.postBatch(store.project, t('添加音符'), cmd, t('手绘：添加音符'));
       if (r.applied) showStatus(t('已添加 ') + midiName(pitch) + ' ' + refTag(r));
       else showStatus(t('被拒：') + (r.errors || []).join('；'), true);
@@ -1015,6 +1021,11 @@ export function init(rollCanvas) {
           canvas.style.cursor = ph.zone === 'move' ? 'grabbing' : 'ew-resize';
           return;
         }
+        if (e.offsetY >= 0 && e.offsetY <= partStripH()) {
+          clearPartSel();
+          beginPartCreate(store.singleTrack, e, draw);
+          return;
+        }
       }
     }
     /* E6 段1 补 / v0.2 C2：音频 clip 手势（主区带与副区带共引擎；带外不吃音符逻辑） */
@@ -1243,6 +1254,14 @@ export function init(rollCanvas) {
   /* M-V3：双击删除音符（命令层即时，一个 commit）
      E3 段1 / v0.2 C2：① 下区双击 = 命中音符（可编区）则删除、否则主副对调；② 主轨为音频时双击波形区 = 试听素材 */
   canvas.addEventListener('dblclick', async (e) => {
+    const activeTrack = (store.score && store.viewMode === 'single')
+      ? store.score.tracks[store.singleTrack] : null;
+    if (activeTrack && activeTrack.kind !== 'audio' && e.offsetY <= partStripH()) {
+      if (wasPartCreateGesture(store.singleTrack, e)) return;
+      const partHit = partHitBand(store.singleTrack, e.offsetX, e.offsetY, 0, partStripH());
+      if (partHit) selectPart(store.singleTrack, partHit.part.id);
+      return;
+    }
     if (splitOn && e.offsetY > splitH1) {
       const rr = regionTrack(e.offsetX, e.offsetY);
       if (rr && rr.lane) { laneRemoveAt(e); return; }   /* v0.2 C2：道副区双击=删点 */
@@ -1266,6 +1285,13 @@ export function init(rollCanvas) {
   /* M-V3：右键菜单（删除 / ±半音 / ±八度） */
   canvas.addEventListener('contextmenu', (e) => {
     e.preventDefault();
+    if (store.viewMode === 'single' && store.score) {
+      const trk = store.score.tracks[store.singleTrack];
+      if (trk && trk.kind !== 'audio' && e.offsetY <= partStripH()) {
+        const partHit = partHitBand(store.singleTrack, e.offsetX, e.offsetY, 0, partStripH());
+        if (partHit) { openPartMenu(store.singleTrack, partHit.part.id, e.clientX, e.clientY, tOf(e.offsetX)); return; }
+      }
+    }
     /* v0.2 C2：道副区右键=删点（同 lane_render 口径） */
     if (splitOn && e.offsetY > splitH1) {
       const rr = regionTrack(e.offsetX, e.offsetY);
@@ -1279,7 +1305,7 @@ export function init(rollCanvas) {
     if (noteMenu && !noteMenu.contains(e.target)) closeNoteMenu();
   });
 
-  for (const topic of ['state', 'view', 'selection', 'diff', 'playing', 'tool', 'peaks']) {
+  for (const topic of ['state', 'view', 'selection', 'partselection', 'diff', 'comparison', 'playing', 'tool', 'peaks']) {
     bus.on(topic, () => sched.invalidate('roll', draw, canvas));
   }
   /* 修正轮2 / v0.2 C2：总谱 ↔ 单轨切换重绘 + 副区出现/消失时主区重适配 */

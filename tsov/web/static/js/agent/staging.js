@@ -14,7 +14,7 @@ import { t } from '../i18n.js';
 
 import { bus } from '../events.js';
 import { api } from '../api.js';
-import { askDialog, confirmDialog } from '../dialog.js';
+import { askDialog } from '../dialog.js';
 import { store, setError, setStagingState, setTuneState } from '../state.js';
 import { renderArrangeBlock, refreshArrange, enterArrange, initArrange,
          doArrangeApply, doArrangeDiscard, doArrangePreview } from './arrange.js';
@@ -381,7 +381,7 @@ export function renderAgentsBlock() {
   wrap.appendChild(btn);
   const kind = el('select', 'stg-btn');
   kind.setAttribute('aria-label', t('记录类型'));
-  for (const [id, label] of [['intent', '本曲意图'], ['decision', '共同决定'], ['preference', '跨曲偏好候选']]) {
+  for (const [id, label] of [['intent', '本曲意图'], ['decision', '共同决定'], ['candidate', '跨曲偏好候选']]) {
     const option = el('option', '', t(label));
     option.value = id;
     kind.appendChild(option);
@@ -407,13 +407,11 @@ export function renderAgentsBlock() {
         if (project !== store.project) return;
         const candidates = Object.entries(result.candidates);
         if (!candidates.length) bus.dispatch('toast', t('没有待确认的跨曲偏好'));
-        for (const [candidate, text] of candidates) {
-          const approved = await confirmDialog({ title: t('将这条偏好用于其他工程？'), message: text });
-          if (project !== store.project) return;
-          if (!approved) continue;
-          await api.agentsContext(project, { action: 'confirm', candidate, confirmed: true, version });
+        else {
+          const approved = await askDialog({ title: t('选择要用于其他工程的偏好'), choices: candidates });
+          if (project !== store.project || !approved?.length) return;
+          await api.agentsContext(project, { action: 'confirm', candidates: approved, confirmed: true, version });
           bus.dispatch('toast', t('已保存跨曲偏好'));
-          break; // 写入后其余候选需按新版全局文件重新生成。
         }
       } else {
         const text = await askDialog({ title: t('追加记录'), label: t('记录本曲的想法和理由') });

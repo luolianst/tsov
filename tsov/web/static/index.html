@@ -38,6 +38,7 @@
       <div class="mi-sep"></div>
       <button class="mi" id="mi-export" data-i18n>导出…<span class="mi-sub" data-i18n>master · 分轨 stems · MIDI</span></button>
       <button class="mi" id="mi-rebuild-snapshot" data-i18n>生成/刷新预览快照<span class="mi-sub" data-i18n>开工程秒听上次进度</span></button>
+      <button class="mi" id="mi-audition-history" data-i18n>试听历史…<span class="mi-sub" data-i18n>按工程查找并回放</span></button>
       <div class="mi-sep"></div>
       <button class="mi" id="mi-fav" data-i18n>收藏当前版本 ★<span class="mi-sub" data-i18n>强留存</span></button>
       <button class="mi" id="mi-fav-restore" data-i18n>恢复收藏版本…</button>
@@ -433,11 +434,35 @@
   </div>
 </div>
 
+<div id="dlg-audition-history" class="dlg-wrap" hidden>
+  <div class="dlg audition-history-dlg">
+    <div class="dlg-hd" data-i18n>试听历史</div>
+    <div class="dlg-body">
+      <div class="dlg-row audition-history-filters">
+        <input id="audition-history-query" type="search" placeholder="搜索工程内试听" data-i18n-placeholder>
+        <select id="audition-history-source" title="试听来源" data-i18n-title>
+          <option value="" data-i18n>全部来源</option>
+          <option value="user" data-i18n>用户</option>
+          <option value="agent">Agent</option>
+        </select>
+        <button id="audition-history-refresh" type="button" data-i18n>查找</button>
+      </div>
+      <div id="audition-history-list" class="audition-history-list" aria-live="polite"></div>
+      <div id="audition-history-status" class="dlg-hint" role="status"></div>
+    </div>
+    <div class="dlg-ft">
+      <button id="audition-history-close" data-i18n>关闭</button>
+    </div>
+  </div>
+</div>
+
 <div id="warn-card" class="warn-card" hidden></div>
 
 <footer id="statusbar">
   <span id="status-summary" class="muted" data-i18n>未打开工程</span>
   <span id="status-diff"></span>
+  <button id="compare-summary" aria-label="改动对比" data-i18n-aria hidden></button>
+  <div id="compare-panel" hidden></div>
   <span id="status-error" class="error"></span>
   <span id="meter" class="meter" title="实时立体声电平（sidecar）：L/R 峰值 + 峰值保持 + CLIP" data-i18n-title>
     <span class="mt"><i id="mt-l"></i><b id="mt-lh"></b></span>

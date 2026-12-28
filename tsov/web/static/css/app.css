@@ -188,6 +188,13 @@ select:hover, input:hover, textarea:hover { border-color: var(--border-strong); 
 .dlg-ft .danger:hover { filter: brightness(1.08); }
 .dlg-ft .primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .dlg-keys .dlg-body { min-width: 430px; max-height: 70vh; }
+.audition-history-dlg { width: min(760px, calc(100vw - 28px)); }
+.audition-history-filters input { flex: 1; min-width: 120px; }
+.audition-history-list { display: flex; flex-direction: column; gap: 6px; max-height: min(58vh, 560px); overflow-y: auto; }
+.audition-history-item { display: grid; grid-template-columns: minmax(160px, 1fr) auto; gap: 3px 10px; border: 1px solid var(--border); border-radius: var(--r-card); padding: 8px; }
+.audition-history-item .ahi-meta { color: var(--muted); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.audition-history-item .ahi-files { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 5px; }
+.audition-history-item .ahi-files button { font-size: var(--fs-xs); }
 .k-group { margin: 10px 0 4px; font-size: var(--fs-xs); letter-spacing: .08em; color: var(--muted); border-bottom: 1px solid var(--border); padding-bottom: 3px; }
 .k-group:first-child { margin-top: 0; }
 .k-row { display: flex; align-items: baseline; gap: 12px; padding: 3px 0; }
@@ -905,6 +912,20 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .meter .mt b { position: absolute; top: 0; bottom: 0; width: 2px; left: 0; background: var(--text); opacity: .65; }
 .meter .mclip { color: var(--err); font-size: var(--fs-xs); font-weight: 700; }
 #status-diff { color: var(--warn); }
+#compare-summary { max-width: 32vw; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+#compare-panel:not([hidden]) {
+  position: fixed; bottom: 40px; left: 12px; z-index: 80; max-height: 45vh;
+  max-width: calc(100vw - 24px); overflow: auto; background: var(--bg-elev);
+  padding: 10px; border: 1px solid var(--border); border-radius: var(--r-card);
+  display: grid; gap: 6px; box-shadow: 0 5px 22px rgba(0,0,0,.18);
+}
+#compare-panel > div { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+#compare-panel strong { flex: 1; }
+.track-sub .compare-bars {
+  float: right; max-width: 55%; padding: 0 3px; margin-left: 4px;
+  border: 0; background: var(--bg-sunken); color: var(--warn);
+  font: inherit; line-height: inherit; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 .badge-add { color: var(--ok); }
 .badge-del { color: var(--err); }
 .badge-mod { color: var(--warn); }
@@ -1399,6 +1420,7 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .track-eye.is-hidden { opacity: 0.45; }
 
 .dlg-lbl { font-size: var(--fs-sm); color: var(--muted); }
+.dlg-lbl:has(input[type="checkbox"]) { display: flex; gap: 8px; padding: 6px 0; overflow-wrap: anywhere; }
 .dlg-input { width: 100%; font-size: var(--fs-md); padding: 6px 8px; }
 .dlg-msg { font-size: var(--fs-md); line-height: 1.5; }
 .dlg-ft .primary.mi-danger { background: var(--err); border-color: var(--err); color: var(--on-accent); }

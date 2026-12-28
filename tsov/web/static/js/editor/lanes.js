@@ -6,6 +6,7 @@
 import { t } from '../i18n.js';
 
 import { bus } from '../events.js';
+import { beginPartCreate, partSelectionOf, openPartMenu, wasPartCreateGesture } from './parts_edit.js';
 import { store, tempo, beatsPerBar, setSelection, setSelectedTracks, toggleSelectedTrack, selectTrackRange, setView, bookmarks, setSelBookmark, setError, audioClipsOf, pauseFollow, lowerBoundStart } from '../state.js';
 import { pal, trackColorFor } from '../theme.js';
 import { seekTo } from '../playback.js';
@@ -248,6 +249,7 @@ export function draw() {
         list: partList, col: trackColorFor(trk, ti), yTop: pb.yTop, h: partStripH(),
         bodyY: pb.yTop, bodyH: pb.hh,
         selId: (partSelOf() && partSelOf().ti === ti) ? partSelOf().id : null,
+        selIds: (partSelectionOf() && partSelectionOf().track === ti) ? partSelectionOf().ids : [],
         inDrag: !!partPrev, p, v, xLo: CLIP_L, xHi: W,
       });
     }
@@ -473,9 +475,6 @@ export function init(el, opts) {
     if (fl) { setSelBookmark(fl.i); seekTo(fl.b.start); return; }
     const ti = laneAt(e.offsetY);
     if (ti < 0) return;
-    /* D6=A：总谱 Ctrl+单击 = 切换多选，Shift+单击 = 范围多选（参照层改走轨头右键与三态按钮） */
-    if (e.ctrlKey || e.metaKey) { toggleSelectedTrack(ti); return; }
-    if (e.shiftKey) { selectTrackRange(ti); return; }
     const trk = store.score && store.score.tracks[ti];
     /* S3.3：Part 整块命中（总谱内不可编辑音符，整块都可拖） */
     if (trk && trk.kind !== 'audio' && !isPartDragging()) {
@@ -487,6 +486,9 @@ export function init(el, opts) {
         return;
       }
     }
+    /* D6=A：Ctrl/Shift+空白单击管理轨道；片段上的修饰键管理 Part 选区。 */
+    if (e.ctrlKey || e.metaKey) { toggleSelectedTrack(ti); return; }
+    if (e.shiftKey) { selectTrackRange(ti); return; }
     if (trk && trk.kind === 'audio') {   /* M-V8 E2/E6：音频轨手势（移动/修剪/淡化/伸缩/切分） */
       const bd = audioBandOf(ti);
       const hit = clipHitBand(ti, e.offsetX, e.offsetY, bd.yTop, bd.hh);
@@ -504,6 +506,13 @@ export function init(el, opts) {
       clearSel();
       setSelectedTracks([ti]);
       setSelection(ti, []);
+      return;
+    }
+    if (trk && trk.kind !== 'audio') {
+      setSelectedTracks([ti]);
+      setSelection(ti, []);
+      clearPartSel();
+      beginPartCreate(ti, e, draw, (offY) => laneAt(offY));
       return;
     }
     setSelectedTracks([ti]);
@@ -562,8 +571,24 @@ export function init(el, opts) {
   canvas.addEventListener('dblclick', (e) => {
     const ti = laneAt(e.offsetY);
     if (ti < 0) return;
-    /* E3 段1：音频轨同样进单轨 → 主轨波形视图（设计记录 #183①）；试听移至单轨波形区双击 */
-    if (onEnter) onEnter(ti);
+    const trk = store.score && store.score.tracks[ti];
+    if (trk && trk.kind === 'audio') { if (onEnter) onEnter(ti); return; }
+    if (wasPartCreateGesture(ti, e)) return;
+    const band = partBandOf(ti);
+    const hit = partHitBand(ti, e.offsetX, e.offsetY, band.yTop, band.hh);
+    if (hit) { if (onEnter) onEnter(ti, hit.part.id); return; }
+  });
+
+  canvas.addEventListener('contextmenu', (e) => {
+    const ti = laneAt(e.offsetY);
+    if (ti < 0) return;
+    const trk = store.score && store.score.tracks[ti];
+    if (!trk || trk.kind === 'audio') return;
+    const band = partBandOf(ti);
+    const hit = partHitBand(ti, e.offsetX, e.offsetY, band.yTop, band.hh);
+    if (!hit) return;
+    e.preventDefault();
+    openPartMenu(ti, hit.part.id, e.clientX, e.clientY, tOf(e.offsetX));
   });
 
   /* M-V8 E2/E6：音频手势（松手提交） + 文件拖入导入 */
@@ -579,7 +604,7 @@ export function init(el, opts) {
     }
   });
 
-  for (const topic of ['state', 'view', 'selection', 'viewmode', 'playing', 'agenttracks', 'markers', 'peaks']) {
+  for (const topic of ['state', 'view', 'selection', 'partselection', 'viewmode', 'playing', 'agenttracks', 'markers', 'peaks']) {
     bus.on(topic, () => sched.invalidate('lanes', draw, canvas));
   }
 }

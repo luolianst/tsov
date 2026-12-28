@@ -13,9 +13,11 @@ import * as dock from './dock.js';
 import * as lanes from './editor/lanes.js';
 import { initTheme, setTheme, themeName, initUiScale, setUiScale, uiScale, trackColorFor } from './theme.js';
 import { initDiffBadge } from './editor/diff.js';
+import { initComparison } from './editor/compare.js';
 import * as chat from './agent/chat.js';
 import * as playback from './playback.js';
 import * as previewSnapshot from './preview-snapshot.js';
+import * as auditionHistory from './audition-history.js';
 import * as tools from './editor/tools.js';
 import * as autoroll from './editor/autoroll.js';
 import { initStepsPanel } from './agent/steps.js';
@@ -23,7 +25,7 @@ import { initWarnings, showWarnings } from './warnings.js';
 import { notify, notifyOk, notifyWarn } from './ui/notify.js';
 import { askDialog, confirmDialog, isDialogOpen, closeActiveDialog } from './dialog.js';
 import { initKeymap, registerAction, renderKeysDialog } from './ui/keymap.js';
-import { deleteSelectedPart } from './editor/parts_edit.js';
+import { deleteSelectedPart, duplicateSelectedParts, selectPart } from './editor/parts_edit.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -228,8 +230,8 @@ async function openProject(name) {
   try {
     const s = await api.getState(name);
     if (id !== projectOpenId || s.project !== name) return;
-    setState(s, { preserveSelection: false });
     clearDiff();   // 审计修 M-V2.3：清掉上一个工程的 diff 徽章（切工程残留实测）
+    setState(s, { preserveSelection: false });
     store.project = name;
     /* P86c：记住上次打开的工程，刷新/重开页面时恢复（而不是谁 mtime 新就开谁） */
     try { localStorage.setItem('tsov.lastProject', name); } catch (e) { /* 隐私模式忽略 */ }
@@ -536,6 +538,7 @@ function boot() {
   dock.init($('dock'));
   initLocationShortcuts();
   initDiffBadge($('status-diff'));
+  initComparison();
   chat.init({
     logEl: $('chat-log'),
     inputEl: $('chat-input'),
@@ -574,6 +577,7 @@ function boot() {
     rebuildBtn: $('mi-rebuild-snapshot'),
     warmupPill: $('live-warmup-pill'),
   });
+  auditionHistory.init({ open: $('mi-audition-history'), closeMenus });
   const btnReleaseAudio = $('btn-release-audio');
   if (btnReleaseAudio) {
     btnReleaseAudio.addEventListener('click', async () => {
@@ -875,9 +879,10 @@ function boot() {
       btn.classList.toggle('on', !store.splitSameAxis);
     }
   }
-  function enterSingle(ti) {
+  function enterSingle(ti, partId = null) {
     setViewMode('single', ti);
     setSingleTrack(ti);
+    if (partId != null) selectPart(ti, partId);
     $('stage-head').hidden = false;
     $('tools-bar').hidden = false;
     $('lanes').hidden = true;
@@ -1031,6 +1036,7 @@ function boot() {
   const reg = registerAction;
   reg({ id: 'cancel', keys: 'Escape', allowInInput: true, group: t('全局 / 对话'), label: t('关闭弹窗/菜单 · 回智能指针 · 清选区 · 退单轨'), ctx: 'global', run: () => {
     if (isDialogOpen()) { closeActiveDialog(); return true; }
+    if (auditionHistory.closeDialog()) return true;
     closeMenus(null);
     timeline.closeBmMenu();
     if (!$('dlg-export').hidden) { $('dlg-export').hidden = true; return true; }
@@ -1110,14 +1116,22 @@ function boot() {
   reg({ id: 'velocity_up', keys: 'Alt+ArrowUp', group: t('单轨工具与选区'), label: t('选中音力度 +0.1'), ctx: 'selection', when: (c) => c.selCount > 0, run: () => applySelectionOp('vel+') });
   reg({ id: 'velocity_down', keys: 'Alt+ArrowDown', group: t('单轨工具与选区'), label: t('选中音力度 -0.1'), ctx: 'selection', when: (c) => c.selCount > 0, run: () => applySelectionOp('vel-') });
   reg({ id: 'delete', keys: ['Delete', 'Backspace'], displayKeys: 'Delete / Backspace', group: t('单轨工具与选区'), label: t('删除选中音符或选中片段'), ctx: 'selection', run: async () => {
-    if (store.selection && store.selection.indices && store.selection.indices.length) return applySelectionOp('delete');
-    if (store.partSel) return deleteSelectedPart();
+    const hasNotes = !!(store.selection && store.selection.indices && store.selection.indices.length);
+    const hasParts = !!(store.partSelection && store.partSelection.ids.length);
+    if (store.viewMode === 'single' && hasNotes) return applySelectionOp('delete');
+    if (hasParts) return deleteSelectedPart();
+    if (hasNotes) return applySelectionOp('delete');
     return false;
   }});
   reg({ id: 'copy', keys: 'Ctrl+C', group: t('单轨工具与选区'), label: t('复制选区音符'), ctx: 'single', run: () => tools.copySel() });
   reg({ id: 'cut', keys: 'Ctrl+X', group: t('单轨工具与选区'), label: t('剪切选区音符'), ctx: 'single', run: () => tools.cutSel() });
   reg({ id: 'paste', keys: 'Ctrl+V', group: t('单轨工具与选区'), label: t('粘贴到播放头'), ctx: 'single', run: () => tools.pasteTo(store.playhead) });
-  reg({ id: 'duplicate', keys: 'Ctrl+D', group: t('单轨工具与选区'), label: t('紧跟选区再制'), ctx: 'single', run: () => tools.duplicateSel() });
+  reg({ id: 'duplicate', keys: 'Ctrl+D', group: t('单轨工具与选区'), label: t('紧跟选区再制'), ctx: 'project', run: () => {
+    if (store.viewMode === 'single' && store.selection && store.selection.indices.length) return tools.duplicateSel();
+    if (store.partSelection && store.partSelection.ids.length) return duplicateSelectedParts(false);
+    if (store.viewMode === 'single') return tools.duplicateSel();
+    return false;
+  } });
 
   initKeymap({
     getContext: () => ({
@@ -1125,9 +1139,9 @@ function boot() {
       viewMode: store.viewMode,
       selCount: (store.selection && store.selection.indices) ? store.selection.indices.length : 0,
       hasPartSel: !!store.partSel,
-      modalOpen: isDialogOpen() || !dlgKeys.hidden || !$('dlg-export').hidden || !$('dlg-fav').hidden || !$('dlg-del').hidden,
+      modalOpen: isDialogOpen() || !dlgKeys.hidden || !$('dlg-export').hidden || !$('dlg-fav').hidden || !$('dlg-del').hidden || !$('dlg-audition-history').hidden,
     }),
-    isDialogOpen: () => isDialogOpen() || !dlgKeys.hidden || !$('dlg-export').hidden || !$('dlg-fav').hidden || !$('dlg-del').hidden,
+    isDialogOpen: () => isDialogOpen() || !dlgKeys.hidden || !$('dlg-export').hidden || !$('dlg-fav').hidden || !$('dlg-del').hidden || !$('dlg-audition-history').hidden,
     onAltDown: () => tools.setAltTempScissors(),
     onToggleKeys: toggleKeys,
   });

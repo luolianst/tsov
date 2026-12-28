@@ -722,6 +722,16 @@ function renderTracks(el) {
     const inst = tr.instrument || {};
     const busTail = (tr.bus && tr.bus !== 'master' ? ' · ' + tr.bus : '');
     sub.textContent = formatProgramShort(inst.program) + ' · ' + tr.notes.length + t(' 音') + busTail;
+    const changed = store.comparison?.tracks.find(row => row.track === ti);
+    if (changed) {
+      const badge = document.createElement('button');
+      badge.className = 'compare-bars';
+      badge.textContent = t('小节') + ' ' + changed.bars.map(([a, b]) => a === b ? a : a + '–' + b).join(', ');
+      badge.title = t('改动对比') + ' · ' + name.textContent + ' · ' + badge.textContent;
+      badge.setAttribute('aria-label', badge.title);
+      badge.onclick = e => { e.stopPropagation(); bus.dispatch('compare_track', ti); };
+      sub.prepend(badge);
+    }
     const fullProgText = (inst.program || 'default') + ' · ' + tr.notes.length + t(' 音') + busTail;
     /* 窄档小字行会隐藏（CSS）→ 信息并进 tooltip */
     item.title = (tr.name || ('track ' + ti)) + ' · ' + fullProgText +
@@ -761,6 +771,14 @@ function renderTracks(el) {
       const selectedTargets = selectedFreezeTargets(ti);
       const allTargets = (store.score && store.score.tracks || []).map((_track, index) => index);
       openBmMenu(e.clientX, e.clientY, [
+        { label: t('复制整轨'), disabled: tr.kind === 'audio', fn: async () => {
+          try {
+            const r = await api.postBatch(store.project, t('复制整轨'),
+              [{ op: 'duplicate_track', track: ti, value: {} }], null);
+            if (!r.applied) setError(t('被拒：') + (r.errors || []).join('；'));
+            else bus.dispatch('toast', t('已复制轨道「') + tname + '」');
+          } catch (err) { setError(err.message); }
+        } },
         /* E3 段2：音频轨 → 转乐谱（挂「哼唱快车道」链并切到处理链面板） */
         ...(tr.kind === 'audio' ? [{
           label: t('转乐谱…（实验性）'),
@@ -1458,6 +1476,7 @@ export function init(rulerCanvas, trackListEl, segmentsInfoEl, metaInfoEl, opts)
   bus.on('markers', () => renderTracks(trackListEl));       // M-V8 E1：文件夹折叠 / 作用域选中
 
 
+  bus.on('comparison', () => renderTracks(trackListEl));
   bus.on('state', () => {
     renderTracks(trackListEl);
     lastSelTrack = store.selection.track;

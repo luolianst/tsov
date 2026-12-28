@@ -47,7 +47,20 @@ export function askDialog(opts = {}) {
     inp.className = 'dlg-input';
     inp.value = opts.value != null ? String(opts.value) : '';
     if (opts.placeholder) inp.placeholder = String(opts.placeholder);
-    body.appendChild(inp);
+    const choices = opts.choices?.map(([id, text]) => {
+      const row = document.createElement('label');
+      row.className = 'dlg-lbl';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      row.append(box, document.createTextNode(' ' + text));
+      body.appendChild(row);
+      return { id, box };
+    });
+    if (!choices) body.appendChild(inp);
+    else {
+      body.style.maxHeight = '55vh';
+      body.style.overflowY = 'auto';
+    }
 
     if (opts.hint) {
       const h = document.createElement('div');
@@ -89,14 +102,21 @@ export function askDialog(opts = {}) {
     activeWrap = wrap;
 
     cancel.addEventListener('click', () => finish(null));
-    ok.addEventListener('click', () => finish(inp.value));
+    ok.addEventListener('click', () => finish(choices
+      ? choices.filter(c => c.box.checked).map(c => c.id) : inp.value));
     wrap.addEventListener('click', (e) => { if (e.target === wrap) finish(null); });
     inp.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); finish(inp.value); }
       else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(null); }
     });
 
-    requestAnimationFrame(() => { inp.focus(); inp.select(); });
+    dlg.addEventListener('keydown', (e) => {
+      if (choices && e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(null); }
+    });
+    requestAnimationFrame(() => {
+      if (choices) (choices[0]?.box || cancel).focus();
+      else { inp.focus(); inp.select(); }
+    });
   });
 }
 

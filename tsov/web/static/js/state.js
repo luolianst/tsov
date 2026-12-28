@@ -29,6 +29,8 @@ function _savedStr(k, def) {
 export const store = {
   /* 工程 */
   project: null,
+  projectRevision: 0,
+  projectVersion: null,
   projects: [],
   score: null,                 // Score JSON（ADR-0005 schema）
   derived: null,               // U3-2：派生索引缓存 {lo,hi,tEnd,totalNotes,perTrack:[{lo,hi,maxDur,byStart}]}
@@ -51,6 +53,7 @@ export const store = {
   /* 交互态 */
   selection: { track: 0, indices: [] },
   partSel: null,               /* S3.3：选中 Part {ti,id}（CDP 观察用） */
+  partSelection: null,         /* P161：Agent 选区 {project,track,ids,primary_id,content_version,project_revision,project_version} */
   diff: null,                  // docs/05 §五 diff schema；null = 无叠层
   playhead: 0,
   playing: null,               // null | 'host'
@@ -73,6 +76,10 @@ export const store = {
     duration: 0,
     updatedAt: null,
     url: null,
+  },
+  auditionHistory: {
+    open: false, loading: false, total: 0, query: '', source: '', project: null,
+    records: [], playingId: null,
   },
   renderLoad: 0,
   peakRenderLoad: 0,
@@ -247,17 +254,31 @@ export function setState(s, opts) {
     return false;
   }
   const switched = store.project !== s.project;
-  const keep = (opts && opts.preserveSelection) ? store.selection : null;
+  const previousVersion = store.projectVersion;
+  const incomingRevision = Number.isInteger(s.project_rev) ? s.project_rev : 0;
+  const incomingVersion = typeof s.project_version === 'string' ? s.project_version : null;
+  const keep = (opts && opts.preserveSelection && !switched
+    && previousVersion === incomingVersion) ? store.selection : null;
   projectListRevision += 1;
   if (store.project && s.project !== store.project) { store.pendingAnnotations = []; bus.dispatch('annotations'); store.pendingRefs = []; bus.dispatch('refs'); }
   store.project = s.project;
+  store.projectRevision = incomingRevision;
+  store.projectVersion = incomingVersion;
   if (switched) {
+    store.partSel = null;
+    store.partSelection = null;
     store.audition = null;
     store.locations = null;
     store.staging.agents = null;
     setLiveOperation({ project: store.project, state: 'idle' });
   }
   store.score = s.score;
+  if (!switched && previousVersion !== incomingVersion) {
+    // A saved edit, undo, or external reload invalidates object indices and part hashes.
+    store.partSel = null;
+    store.partSelection = null;
+  }
+  store.comparisonSeq = s.comparison_seq ?? null;
   if (s.score && Array.isArray(s.score.tracks)) {
     const projectIndex = store.projects.findIndex((project) => project && project.name === s.project);
     if (projectIndex >= 0) {
@@ -307,24 +328,83 @@ export function setSourceLibraryState(partial) {
   bus.dispatch('source_library');
 }
 
-// Send a bounded snapshot to the local Agent. No polling or note contents.
+// Send a bounded active-workbench snapshot. Detailed notes and plugin state stay on demand.
 let selectionTimer;
+const workbenchClientId = (() => {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  } catch (e) { /* fall through */ }
+  return 'wb-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+})();
+
+function visibleRange() {
+  if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return null;
+  const canvas = document.getElementById('roll');
+  const width = canvas ? canvas.getBoundingClientRect().width : 0;
+  const pxPerSec = Number(store.view && store.view.pxPerSec) || 0;
+  const start = Math.max(0, Number(store.view && store.view.scrollSec) || 0);
+  if (width <= KEYS_W || pxPerSec <= 0) return null;
+  return { start, end: start + (width - KEYS_W) / pxPerSec };
+}
+
 function reportSelection() {
   clearTimeout(selectionTimer);
   selectionTimer = setTimeout(() => {
-    if (!store.project || document.hidden) return;
+    if (typeof window === 'undefined' || !store.project
+        || (typeof document !== 'undefined' && document.hidden)) return;
     const { track, indices } = store.selection;
     fetch('/api/projects/' + encodeURIComponent(store.project) + '/workbench/selection', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ track, indices: indices.slice(0, 256) }),
+      body: JSON.stringify({
+        client_id: workbenchClientId,
+        project_revision: store.projectRevision,
+        project_version: store.projectVersion,
+        selected_track: track,
+        selected_tracks: Array.from(store.selectedTracks || []),
+        selection: { track, indices: indices.length <= 256 ? indices.slice() : [] },
+        part_selection: store.partSelection ? { ...store.partSelection, ids: (store.partSelection.ids || []).slice() } : null,
+        playhead: Number(store.playhead) || 0,
+        playing: !!store.playing,
+        loop: store.loop ? { start: store.loop.start, end: store.loop.end } : null,
+        loop_on: !!store.loopOn,
+        visible_range: visibleRange(),
+        view: store.view ? { ...store.view } : {},
+        view_mode: store.viewMode,
+        single_track: store.singleTrack,
+        tool: store.tool,
+      }),
     }).catch(() => {});
   }, 100);
 }
+
+function deactivateWorkbench() {
+  if (!store.project || typeof fetch !== 'function') return;
+  fetch('/api/projects/' + encodeURIComponent(store.project) + '/workbench/selection', {
+    method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_id: workbenchClientId, active: false }),
+  }).catch(() => {});
+}
+
 bus.on('selection', reportSelection);
 bus.on('state', reportSelection);
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => document.hidden ? deactivateWorkbench() : reportSelection());
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', deactivateWorkbench);
+  }
+  // Browser heartbeats keep current workspace identity fresh; Node harnesses only
+  // expose a minimal document and should never create an interval that holds them open.
+  if (typeof window !== 'undefined' && typeof window.setInterval === 'function') {
+    window.setInterval(reportSelection, 5000);
+  }
+}
 export function clearDiff() { store.diff = null; bus.dispatch('diff'); }   // 批B2：徽章/叠层统一由 store.diff 驱动（diff_applied → setDiff）；清除 = 置空
 
 export function setSelection(track, indices, opts) {
+  if (store.partSelection && (store.partSelection.track !== track || (indices.length && !opts?.keepPart))) {
+    store.partSelection = null;
+    store.partSel = null;
+  }
   store.selection = { track, indices: indices.slice() };
   if (!(opts && opts.keepSelectedTracks)) {
     store.selectedTracks = new Set([track]);
@@ -332,10 +412,26 @@ export function setSelection(track, indices, opts) {
   bus.dispatch('selection');
 }
 
+// P161: explicit Agent highlight requests may reveal a current selection, but
+// only when the originating project version still matches the displayed score.
+bus.on('highlight_notes', (payload) => {
+  if (!payload || payload.project !== store.project || payload.project_version !== store.projectVersion
+      || !Number.isInteger(payload.track) || !store.score || !Array.isArray(store.score.tracks)
+      || !store.score.tracks[payload.track] || !Array.isArray(payload.indices)
+      || !payload.indices.length || payload.indices.length > 256
+      || payload.indices.some((i) => !Number.isInteger(i) || i < 0
+        || i >= store.score.tracks[payload.track].notes.length)) return;
+  setSelection(payload.track, Array.from(new Set(payload.indices)), { keepPart: true });
+});
+
 export function setSelectedTracks(tracks) {
   const arr = Array.from(tracks || []).filter((x) => Number.isInteger(x) && x >= 0);
   store.selectedTracks = new Set(arr.length ? arr : [0]);
   const primary = arr.length ? arr[arr.length - 1] : 0;
+  if (store.partSelection && store.partSelection.track !== primary) {
+    store.partSelection = null;
+    store.partSel = null;
+  }
   store.selection = { track: primary, indices: store.selection.track === primary ? store.selection.indices.slice() : [] };
   bus.dispatch('selection');
 }
@@ -1087,6 +1183,8 @@ export function snapshot() {
   const projectSummary = store.projects.find((project) => project && project.name === store.project);
   return {
     project: store.project,
+    projectRevision: store.projectRevision,
+    projectVersion: store.projectVersion,
     projectSummary: projectSummary ? { ...projectSummary } : null,
     score: store.score,               // ADR-0005 schema（大对象，按需取字段）
     summary: store.summary,
@@ -1112,6 +1210,8 @@ export function snapshot() {
     history: store.history,
     selection: { track: store.selection.track, indices: store.selection.indices.slice() },
     partSel: store.partSel ? Object.assign({}, store.partSel) : null,
+    partSelection: store.partSelection
+      ? Object.assign({}, store.partSelection, { ids: (store.partSelection.ids || []).slice() }) : null,
     viewMode: store.viewMode,
     singleTrack: store.singleTrack,
     partner: store.partner ? Object.assign({}, store.partner) : null,
@@ -1152,6 +1252,25 @@ export function snapshot() {
       sourceMode: (store.previewSnapshot && store.previewSnapshot.sourceMode) || 'live',
       rev: store.previewSnapshot && store.previewSnapshot.rev != null ? store.previewSnapshot.rev : null,
       duration: (store.previewSnapshot && store.previewSnapshot.duration) || 0,
+    },
+    auditionHistory: {
+      open: !!(store.auditionHistory && store.auditionHistory.open),
+      loading: !!(store.auditionHistory && store.auditionHistory.loading),
+      total: Number((store.auditionHistory && store.auditionHistory.total) || 0),
+      query: String((store.auditionHistory && store.auditionHistory.query) || ''),
+      source: String((store.auditionHistory && store.auditionHistory.source) || ''),
+      project: (store.auditionHistory && store.auditionHistory.project) || null,
+      playingId: (store.auditionHistory && store.auditionHistory.playingId) || null,
+      records: ((store.auditionHistory && store.auditionHistory.records) || []).map((record) => ({
+        id: record.id, source: record.source, created_at: record.created_at,
+        comparison: record.comparison, tracks: (record.tracks || []).slice(),
+        bars: (record.bars || []).map((range) => range.slice()),
+        ranges: (record.ranges || []).map((range) => range.slice()),
+        available: !!record.available,
+        files: (record.files || []).map((file) => ({
+          file: file.file, url: file.url, exists: !!file.exists, duration: file.duration,
+        })),
+      })),
     },
     /* M-V8 E1：定位工具包快照（CDP 断言用） */
     loop: store.loop ? Object.assign({}, store.loop) : null,
@@ -1236,6 +1355,10 @@ export function snapshot() {
       source: ((store.arrange.batch && store.arrange.batch.stats) || {}).source || null,
     },
     hasDiff: !!store.diff,
+    comparison: store.comparison ? {
+      seq: store.comparison.seq, detail: store.comparisonDetail,
+      tracks: store.comparison.tracks.map(({track, bars}) => ({ track, bars: bars.map(b => [...b]) })),
+    } : null,
     /* 对话产物流 B 件：步骤流快照（对话内嵌轮聚合；CDP 断言用） */
     steps: store.steps
       ? { count: store.steps.count || 0,

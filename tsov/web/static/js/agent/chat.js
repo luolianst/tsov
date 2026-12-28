@@ -580,7 +580,31 @@ async function send(message) {
   const baseRev = (cmpSel && cmpSel.value) || 'HEAD';   // 议题 ④：编辑目标版本标识（默认 HEAD）
   const anns = store.pendingAnnotations.map((q) => q.ann);   // M-V3：人工标注（确定性优先，随消息发送）
   const refs = (store.pendingRefs || []).slice();            // v0.2 批D（P6）：对象引用（拖入对话栏）
-  const sel = (store.selection && store.selection.indices.length) ? store.selection : null;
+  const sel = {
+    project: store.project,
+    project_revision: store.projectRevision,
+    project_version: store.projectVersion,
+    track: store.selection.track,
+    indices: store.selection.indices.length <= 256 ? store.selection.indices.slice() : [],
+  };
+  const workbench = {
+    project: store.project,
+    project_revision: store.projectRevision,
+    project_version: store.projectVersion,
+    selected_track: store.selection.track,
+    selected_tracks: Array.from(store.selectedTracks || []),
+    selection: { track: store.selection.track, indices: sel.indices },
+    part_selection: store.partSelection
+      ? { ...store.partSelection, ids: (store.partSelection.ids || []).slice() } : null,
+    playhead: Number(store.playhead) || 0,
+    playing: !!store.playing,
+    loop: store.loop ? { start: store.loop.start, end: store.loop.end } : null,
+    loop_on: !!store.loopOn,
+    view: store.view ? { ...store.view } : {},
+    view_mode: store.viewMode,
+    single_track: store.singleTrack,
+    tool: store.tool,
+  };
   const ua = peekUserActions();   // 批B B1-4：用户手动操作（回流 agent 上下文）
   clearAgentTracks();             // 批B B1-3：新一轮清上一轮改动标记
   appendCard(text('msg user', message), { kind: 'user', text: message, ts: Date.now() });
@@ -594,7 +618,7 @@ async function send(message) {
     + (ua.length ? t('含 ') + ua.length + t(' 条手动操作摘要；') : '')
     + t('SSE 事件流；目标版本 ') + baseRev + '）…');
   try {
-    const res = await api.chat(store.project, message, baseRev, anns.length ? anns : null, sel, ua.length ? ua : null, refs.length ? refs : null, store.playhead);
+    const res = await api.chat(store.project, message, baseRev, anns.length ? anns : null, sel, ua.length ? ua : null, refs.length ? refs : null, store.playhead, workbench);
     sysMsg('session：' + res.session_id);
     refreshChatBar();
     if (anns.length) clearAnnotations();   // 已随消息送达（后端确定性应用；失败会出 agent_error）

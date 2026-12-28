@@ -7,9 +7,10 @@ const TOL = 0.03;   // 与后端 diff_notes tol_s 同量级（前端仅用于把
 
 function keyOf(n) { return Math.round(n.start * 1000) + '|' + n.pitch_midi; }
 
-/* 返回当前谱 track0 各音符的分类：'add' | 'mod' | null + 旧位置残影清单 */
-export function diffLayers() {
-  const d = store.diff;
+export function diffLayers(track = 0) {
+  const d = store.comparisonSeq
+    ? (store.comparisonDetail === track && store.comparison?.tracks.find(r => r.track === track)?.diff)
+    : (track === 0 && store.diff);
   if (!d || !store.score || !store.score.tracks.length) return null;
 
   const addedKeys = new Set((d.added || []).map(keyOf));
@@ -26,6 +27,7 @@ export function diffLayers() {
   for (const k of changedNewKeys) classify.set(k, 'mod');
 
   return {
+    track,
     classify,
     removed: (d.removed || []).slice(),             // 红残影（不在当前谱里）
     ghostOf(n) {

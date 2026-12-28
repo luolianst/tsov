@@ -6,7 +6,7 @@ import { t } from '../i18n.js';
 import { bus } from '../events.js';
 import { store, tempo, setError, setSelection } from '../state.js';
 import { api } from '../api.js';
-import { xOf } from '../geom.js';
+import { xOf, tOf } from '../geom.js';
 
 const EDGE = 7;        // 左右缘热区（px）
 const STRIP = 13;      // Part 顶条高度（px；与 drawPartBands 同口径）
@@ -14,7 +14,9 @@ const MIN_LEN = 0.05;  // 最短 Part 长度（秒）
 
 let drag = null;
 let sel = null;        // {ti, id}
+let selectedIds = [];
 let lastDraw = () => {};
+let lastCreateGesture = null;
 
 function r6(x) { return Math.round(Number(x) * 1e6) / 1e6; }
 
@@ -26,23 +28,87 @@ function noteLoopEnabled() {
 export function partsOf(trk) {
   return (trk && Array.isArray(trk.parts)) ? trk.parts : [];
 }
-export function partSelOf() { return sel; }
-export function clearPartSel() { sel = null; store.partSel = null; }
+export function partSelOf() { return store.partSelection ? sel : null; }
+export function partSelectionOf() { return store.partSelection || null; }
+export function clearPartSel() {
+  sel = null;
+  selectedIds = [];
+  store.partSel = null;
+  store.partSelection = null;
+  bus.dispatch('selection');
+  bus.dispatch('partselection');
+}
 export function isPartDragging() { return !!drag; }
 export function partPreviewOf(ti) { return (drag && drag.ti === ti) ? drag.preview : null; }
 export function partPreviewFor(ti) {
   if (!drag) return null;
-  if (drag.targetTi != null && ti === drag.targetTi) return [drag.targetPreview];
+  if (drag.targetTi != null && ti === drag.targetTi) return drag.targetPreview;
   return (drag.ti === ti) ? drag.preview : null;
 }
 export function partStripH() { return STRIP; }
 
-/* 网格吸附（与音频 clip 手势同口径；Alt=自由） */
-export function snapPartTime(v, free) {
+function partHash(parts) {
+  const rows = parts.map((p) => ({
+    id: String(p.id), start: Number(p.start) || 0, length: Number(p.length) || 0,
+    notes: (p.notes || []).map((n) => [n.start, n.end, n.pitch_midi, n.velocity, n.confidence,
+      n.deviation_cents, !!n.is_ornament]),
+  }));
+  const text = JSON.stringify(rows);
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619);
+  return 'pv1-' + (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function publishPartSelection(ti, ids, primaryId) {
+  const parts = partsOf(store.score && store.score.tracks[ti]);
+  const chosen = new Set((ids || []).map(String));
+  const ordered = parts.filter((p) => chosen.has(String(p.id))).map((p) => String(p.id));
+  const primary = ordered.includes(String(primaryId)) ? String(primaryId)
+    : (ordered.length ? ordered[ordered.length - 1] : null);
+  if (!ordered.length || !primary) { clearPartSel(); return null; }
+  sel = { ti, id: primary };
+  selectedIds = ordered;
+  store.partSel = { ...sel };
+  store.partSelection = {
+    project: store.project,
+    track: ti,
+    ids: ordered.slice(),
+    primary_id: primary,
+    content_version: partHash(parts.filter((p) => ordered.includes(String(p.id)))),
+    project_revision: store.projectRevision == null ? null : Number(store.projectRevision),
+    project_version: store.projectVersion == null ? null : String(store.projectVersion),
+  };
+  bus.dispatch('selection');
+  bus.dispatch('partselection');
+  return store.partSelection;
+}
+
+export function selectPart(ti, id) { return publishPartSelection(ti, [id], id); }
+
+function togglePartSelection(ti, id) {
+  const current = (store.partSelection && store.partSelection.track === ti) ? store.partSelection.ids.slice() : [];
+  const at = current.indexOf(String(id));
+  if (at >= 0) current.splice(at, 1); else current.push(String(id));
+  if (!current.length) { clearPartSel(); return; }
+  publishPartSelection(ti, current, id);
+}
+
+function rangePartSelection(ti, id) {
+  const parts = partsOf(store.score && store.score.tracks[ti]);
+  const anchorId = store.partSelection && store.partSelection.track === ti
+    ? store.partSelection.primary_id : (sel && sel.ti === ti ? sel.id : id);
+  const a = parts.findIndex((p) => String(p.id) === String(anchorId));
+  const b = parts.findIndex((p) => String(p.id) === String(id));
+  if (a < 0 || b < 0) { selectPart(ti, id); return; }
+  publishPartSelection(ti, parts.slice(Math.min(a, b), Math.max(a, b) + 1).map((p) => p.id), id);
+}
+
+/* 网格吸附（Alt 只表示复制；网格开关和分度沿用当前设置） */
+export function snapPartTime(v) {
   v = Math.max(0, Number(v) || 0);
-  if (free) return r6(v);
+  if (!(store.snapFrac && store.snapFrac > 0)) return r6(v);
   const beat = 60 / tempo();
-  const grid = (store.snapFrac && store.snapFrac > 0) ? beat * store.snapFrac : beat;
+  const grid = beat * store.snapFrac;
   return r6(Math.max(0, Math.round(v / grid) * grid));
 }
 
@@ -75,53 +141,107 @@ export function beginPartDrag(ti, hit, e, drawFn, laneResolver = null) {
   const trk = store.score && store.score.tracks[ti];
   if (!trk) return;
   const base = partsOf(trk).map((p) => ({ ...p, notes: (p.notes || []).map((n) => ({ ...n })) }));
-  const orig = base[hit.idx];
+  const orig = base.find((p) => String(p.id) === String(hit.part.id));
   if (!orig) return;
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) { togglePartSelection(ti, orig.id); return; }
+  if (e.shiftKey) { rangePartSelection(ti, orig.id); return; }
+  if (store.tool === 'scissors' && hit.zone === 'move' && !e.altKey) {
+    splitPartAt(ti, orig.id, tOf(e.offsetX));
+    return;
+  }
+  if (!store.partSelection || store.partSelection.track !== ti
+      || !store.partSelection.ids.includes(String(orig.id))) {
+    publishPartSelection(ti, [orig.id], orig.id);
+  }
+  const selected = hit.zone === 'move' ? selectedIds.slice() : [String(orig.id)];
+  const origins = base.filter((p) => selected.includes(String(p.id)));
+  if (!origins.length) origins.push(orig);
   drag = {
-    ti, mode: hit.zone, idx: hit.idx, orig, base, preview: base,
-    startX: e.clientX, startY: e.clientY, alt: !!e.altKey, moved: false,
+    ti, mode: hit.zone, idx: hit.idx, orig, origins, base, preview: base,
+    project: store.project, version: store.projectVersion,
+    startX: e.clientX, startY: e.clientY, startT: orig.start,
+    copy: !!e.altKey && hit.zone === 'move', linked: !!e.altKey && !!(e.ctrlKey || e.metaKey),
+    moved: false, delta: 0,
     laneResolver, targetTi: null, targetPreview: null,
   };
-  sel = { ti, id: orig.id };
-  store.partSel = sel;
   setSelection(ti, []);
   if (typeof drawFn === 'function') lastDraw = drawFn;
+}
+
+export function beginPartCreate(ti, e, drawFn, laneResolver = null) {
+  const trk = store.score && store.score.tracks[ti];
+  if (!trk || trk.kind === 'audio' || !store.project) return;
+  const start = snapPartTime(tOf(e.offsetX));
+  const defaultLength = Math.max(MIN_LEN, 60 / tempo());
+  const base = partsOf(trk).map((p) => ({ ...p, notes: (p.notes || []).map((n) => ({ ...n })) }));
+  drag = {
+    ti, mode: 'create', idx: -1, orig: { id: '__part_create__', start, length: defaultLength, notes: [] },
+    project: store.project, version: store.projectVersion,
+    origins: [], base, preview: base,
+    startX: e.clientX, startY: e.clientY, startT: start,
+    lastX: e.clientX, lastY: e.clientY,
+    clickCreates: Number(e.detail) >= 2,
+    copy: false, linked: false, moved: false, delta: 0,
+    laneResolver, targetTi: null, targetPreview: null,
+  };
+  if (typeof drawFn === 'function') lastDraw = drawFn;
+  updatePartDrag(e);
 }
 
 export function updatePartDrag(e) {
   const d = drag;
   if (!d) return;
+  d.lastX = e.clientX;
+  d.lastY = e.clientY;
   const dt = (e.clientX - d.startX) / store.view.pxPerSec;
   const dy = e.clientY - d.startY;
   if (Math.abs(dt) > 0.002 || Math.abs(dy) > 2) d.moved = true;
   const o = d.orig;
+  if (d.mode === 'create') {
+    const end = Math.max(d.startT + MIN_LEN, snapPartTime(tOf(e.offsetX)));
+    d.preview = d.base.concat([{ id: '__part_create__', start: d.startT,
+      length: r6(end - d.startT), notes: [] }]);
+    lastDraw();
+    return;
+  }
   const end = o.start + o.length;
   let part = { ...o };
   if (d.mode === 'move') {
-    part.start = snapPartTime(o.start + dt, d.alt);
+    part.start = snapPartTime(o.start + dt);
+    d.delta = part.start - o.start;
   } else if (d.mode === 'trim-in') {
-    part.start = Math.min(snapPartTime(o.start + dt, false), end - MIN_LEN);
+    part.start = Math.min(snapPartTime(o.start + dt), end - MIN_LEN);
     part.length = Math.max(MIN_LEN, end - part.start);
   } else if (d.mode === 'trim-out') {
-    const e2 = Math.max(part.start + MIN_LEN, snapPartTime(end + dt, false));
+    const e2 = Math.max(part.start + MIN_LEN, snapPartTime(end + dt));
     part.length = Math.max(MIN_LEN, e2 - part.start);
   }
-  if (d.mode === 'move' && d.alt) {
-    // 原 Part 保留，落点显示一份复制预览
-    d.preview = d.base.concat([{ ...part, id: '__part_copy__' }]);
+  if (d.mode === 'move' && d.copy) {
+    // Alt 复制时保留原片段；每个选中片段沿同一位移预览。
+    d.preview = d.base.concat(d.origins.map((source, i) => ({
+      ...source, id: `__part_copy_${i}__`, start: r6(source.start + d.delta),
+    })));
   } else {
-    d.preview = d.base.map((p, i) => (i === d.idx ? part : p));
+    const movingIds = new Set(d.origins.map((x) => String(x.id)));
+    d.preview = d.base.map((item) => {
+      if (d.mode === 'move' && movingIds.has(String(item.id))) {
+        return { ...item, start: r6(item.start + d.delta) };
+      }
+      return String(item.id) === String(o.id) ? part : item;
+    });
   }
-  /* 跨轨移动：鼠标纵向进入另一条 MIDI 轨 */
+  /* 跨轨拖移/复制：鼠标纵向进入另一条 MIDI 轨 */
   d.targetTi = null;
   d.targetPreview = null;
-  if (d.mode === 'move' && !d.alt && typeof d.laneResolver === 'function') {
+  if (d.mode === 'move' && typeof d.laneResolver === 'function') {
     const target = d.laneResolver(e.offsetY);
     if (target >= 0 && target !== d.ti) {
       const tr = store.score.tracks[target];
       if (tr && tr.kind !== 'audio') {
         d.targetTi = target;
-        d.targetPreview = { ...part, id: '__part_target__' };
+        d.targetPreview = d.origins.map((source, i) => ({
+          ...source, id: `__part_target_${i}__`, start: r6(source.start + d.delta),
+        }));
       }
     }
   }
@@ -132,36 +252,78 @@ export async function finishPartDrag() {
   const d = drag;
   drag = null;
   const fn = lastDraw;
-  if (!d || !d.moved || !store.project) { if (fn) fn(); return; }
+  if (!d || !store.project) { if (fn) fn(); return; }
+  if (d.project !== store.project || d.version !== store.projectVersion) {
+    clearPartSel();
+    if (fn) fn();
+    setError(t('工程已变化，请重新选择片段'));
+    return;
+  }
+  if (d.mode === 'create') {
+    if (!d.moved && !d.clickCreates) { if (fn) fn(); return; }
+    const ghost = d.preview.find((p) => p.id === '__part_create__') || d.orig;
+    const length = Math.max(MIN_LEN, r6(d.moved ? ghost.length : 60 / tempo()));
+    const cmd = { op: 'add_part', track: d.ti,
+      value: { part: { start: r6(d.startT), length, notes: [] } } };
+    try {
+      const r = await api.postBatch(store.project, t('新建片段'), [cmd], null);
+      if (!r.applied) setError(t('被拒：') + (r.errors || []).join('；'));
+      else {
+        lastCreateGesture = { ti: d.ti, x: d.lastX, y: d.lastY, at: Date.now() };
+        bus.dispatch('toast', t('已新建空片段'));
+      }
+    } catch (e) { setError(e.message); }
+    if (fn) fn();
+    return;
+  }
+  if (!d.moved) { if (fn) fn(); return; }
   const o = d.orig;
-  const p = d.preview.find((x) => x.id === (d.alt && d.mode === 'move' ? '__part_copy__' : o.id));
-  if (!p) { if (fn) fn(); return; }
-  const label = d.alt && d.mode === 'move' ? t('复制片段')
-    : (d.targetTi != null ? t('跨轨移动片段')
-      : (d.mode === 'move' ? t('移动片段') : (d.mode === 'trim-in' ? t('裁剪片段') : t('延伸片段'))));
-  const cmd = d.targetTi != null
-    ? { op: 'move_part_to_track', track: d.ti,
-        value: { part: o.id, target_track: d.targetTi, start: r6(p.start) } }
-    : d.alt && d.mode === 'move'
-    ? { op: 'copy_part', track: d.ti, value: { part: o.id, start: r6(p.start), length: r6(o.length) } }
-    : d.mode === 'move'
-      ? { op: 'move_part', track: d.ti, value: { part: o.id, start: r6(p.start) } }
-      : d.mode === 'trim-in'
-        ? { op: 'resize_part', track: d.ti, value: { part: o.id, start: r6(p.start), length: r6(p.length), mode: 'crop' } }
-        : { op: 'resize_part', track: d.ti, value: { part: o.id, length: r6(p.length),
-          mode: p.length > o.length ? (noteLoopEnabled() ? 'loop' : 'crop') : 'crop' } };
+  let label = '';
+  let commands = [];
+  if (d.mode === 'move') {
+    if (d.copy) {
+      label = t('复制片段');
+      commands = d.origins.map((source) => ({ op: 'copy_part', track: d.ti, value: {
+        part: source.id, target_track: d.targetTi == null ? d.ti : d.targetTi,
+        start: r6(source.start + d.delta), length: r6(source.length), linked: d.linked,
+      } }));
+    } else if (d.targetTi != null) {
+      label = t('跨轨移动片段');
+      commands = d.origins.map((source) => ({ op: 'move_part_to_track', track: d.ti,
+        value: { part: source.id, target_track: d.targetTi, start: r6(source.start + d.delta) } }));
+    } else {
+      label = t('移动片段');
+      commands = d.origins.map((source) => ({ op: 'move_part', track: d.ti,
+        value: { part: source.id, start: r6(source.start + d.delta) } }));
+    }
+  } else {
+    const p = d.preview.find((x) => String(x.id) === String(o.id));
+    if (!p) { if (fn) fn(); return; }
+    label = d.mode === 'trim-in' ? t('裁剪片段') : t('延伸片段');
+    commands = [d.mode === 'trim-in'
+      ? { op: 'resize_part', track: d.ti,
+          value: { part: o.id, start: r6(p.start), length: r6(p.length), mode: 'crop' } }
+      : { op: 'resize_part', track: d.ti,
+          value: { part: o.id, length: r6(p.length),
+            mode: p.length > o.length ? (noteLoopEnabled() ? 'loop' : 'crop') : 'crop' } }];
+  }
   try {
-    const r = await api.postBatch(store.project, label, [cmd], null);
+    const r = await api.postBatch(store.project, label, commands, null);
     if (!r.applied) setError(t('被拒：') + (r.errors || []).join('；'));
     else {
-      if (d.targetTi != null) sel = { ti: d.targetTi, id: o.id };
-      if (sel) store.partSel = sel;
-      bus.dispatch('toast', label + ' @ ' + r6(p.start ?? o.start).toFixed(2) + 's');
+      if (d.targetTi != null && !d.copy) clearPartSel();
+      bus.dispatch('toast', label + (d.mode === 'move' ? ' @ ' + r6(o.start + d.delta).toFixed(2) + 's' : ''));
     }
   } catch (e) {
     setError(e.message);
   }
   if (fn) fn();
+}
+
+export function wasPartCreateGesture(ti, e) {
+  const g = lastCreateGesture;
+  return !!(g && Date.now() - g.at < 550 && g.ti === ti
+    && Math.abs(g.x - e.clientX) < 12 && Math.abs(g.y - e.clientY) < 12);
 }
 
 /* Part 背景绘制（Cubase 心智）：
@@ -179,7 +341,7 @@ export function drawPartBands(ctx, o) {
     const g = geom(part);
     if (g.x1 < o.xLo || g.x0 > o.xHi) return;
     const isPreview = String(part.id || '').startsWith('__');
-    const isSel = o.selId && part.id === o.selId;
+    const isSel = part.id === o.selId || (Array.isArray(o.selIds) && o.selIds.includes(String(part.id)));
 
     /* 单层极浅 Part 背景（在音符下面，让位给音符前景） */
     ctx.fillStyle = o.col;
@@ -224,19 +386,137 @@ export function drawPartBands(ctx, o) {
   });
 }
 
+function selectedPartRows() {
+  if (!store.partSelection || !store.score) return [];
+  const ti = store.partSelection.track;
+  const track = store.score.tracks[ti];
+  if (!track || !Array.isArray(track.parts)) return [];
+  const ids = new Set(store.partSelection.ids.map(String));
+  return track.parts.filter((p) => ids.has(String(p.id))).map((part) => ({ ti, part }));
+}
+
 export async function deleteSelectedPart() {
-  if (!sel || !store.project) return false;
-  const s = sel;
+  const rows = selectedPartRows();
+  if (!rows.length || !store.project) return false;
   try {
-    const r = await api.postBatch(store.project, t('删除片段'),
-      [{ op: 'delete_part', track: s.ti, value: { part: s.id } }], null);
+    const r = await api.postBatch(store.project, t('删除片段'), rows.map(({ ti, part }) =>
+      ({ op: 'delete_part', track: ti, value: { part: part.id } })), null);
     if (!r.applied) { setError(t('被拒：') + (r.errors || []).join('；')); return false; }
-    sel = null; store.partSel = null; lastDraw();
+    clearPartSel();
+    lastDraw();
     return true;
   } catch (err) { setError(err.message); return false; }
+}
+
+export async function duplicateSelectedParts(linked = false) {
+  const rows = selectedPartRows();
+  if (!rows.length || !store.project) return false;
+  const lo = Math.min(...rows.map(({ part }) => Number(part.start) || 0));
+  const hi = Math.max(...rows.map(({ part }) => (Number(part.start) || 0) + (Number(part.length) || 0)));
+  const offset = Math.max(MIN_LEN, hi - lo);
+  try {
+    const r = await api.postBatch(store.project, linked ? t('关联复制片段') : t('复制片段'),
+      rows.map(({ ti, part }) => ({ op: 'copy_part', track: ti, value: {
+        part: part.id, start: r6(Number(part.start) + offset), length: r6(part.length), linked: !!linked,
+      } })), null);
+    if (!r.applied) { setError(t('被拒：') + (r.errors || []).join('；')); return false; }
+    bus.dispatch('toast', linked ? t('已关联复制片段') : t('已复制片段'));
+    lastDraw();
+    return true;
+  } catch (err) { setError(err.message); return false; }
+}
+
+export async function mergeSelectedParts() {
+  const rows = selectedPartRows();
+  if (rows.length < 2 || !store.project) return false;
+  const ti = rows[0].ti;
+  const keep = store.partSelection.primary_id;
+  try {
+    const r = await api.postBatch(store.project, t('合并片段'), [{
+      op: 'merge_parts', track: ti,
+      value: { parts: rows.map(({ part }) => part.id), keep_part: keep },
+    }], null);
+    if (!r.applied) { setError(t('被拒：') + (r.errors || []).join('；')); return false; }
+    selectPart(ti, keep);
+    bus.dispatch('toast', t('已合并片段'));
+    lastDraw();
+    return true;
+  } catch (err) { setError(err.message); return false; }
+}
+
+export async function splitPartAt(ti, id, at) {
+  if (!store.project) return false;
+  const part = partsOf(store.score && store.score.tracks[ti]).find((p) => String(p.id) === String(id));
+  if (!part) return false;
+  try {
+    const r = await api.postBatch(store.project, t('切分片段'), [{ op: 'split_part', track: ti,
+      value: { part: id, at: r6(snapPartTime(at)) } }], null);
+    if (!r.applied) { setError(t('被拒：') + (r.errors || []).join('；')); return false; }
+    selectPart(ti, id);
+    bus.dispatch('toast', t('已切分片段'));
+    lastDraw();
+    return true;
+  } catch (err) { setError(err.message); return false; }
+}
+
+let partMenu = null;
+export function openPartMenu(ti, id, x, y, splitTime = null) {
+  if (!store.project) return;
+  if (!store.partSelection || store.partSelection.track !== ti
+      || !store.partSelection.ids.includes(String(id))) selectPart(ti, id);
+  if (partMenu) partMenu.remove();
+  partMenu = document.createElement('div');
+  partMenu.className = 'note-menu';
+  const project = store.project, version = store.projectVersion;
+  const add = (label, run) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.addEventListener('click', async () => {
+      if (partMenu) partMenu.remove();
+      partMenu = null;
+      document.removeEventListener('mousedown', close, true);
+      if (project !== store.project || version !== store.projectVersion) return;
+      await run();
+    });
+    partMenu.appendChild(button);
+  };
+  const rows = selectedPartRows();
+  if (rows.length === 1 && Number.isFinite(splitTime)) {
+    const p = rows[0].part;
+    const cut = snapPartTime(splitTime);
+    if (cut > p.start && cut < p.start + p.length) {
+      add(t('在此切分片段'), () => splitPartAt(ti, id, cut));
+    }
+  }
+  add(t('向后复制片段'), () => duplicateSelectedParts(false));
+  add(t('关联复制到后方'), () => duplicateSelectedParts(true));
+  if (rows.length > 1) add(t('合并所选片段'), () => mergeSelectedParts());
+  add(t('删除所选片段'), () => deleteSelectedPart());
+  partMenu.style.left = Math.min(x, window.innerWidth - 190) + 'px';
+  partMenu.style.top = Math.min(y, window.innerHeight - 180) + 'px';
+  document.body.appendChild(partMenu);
+  const close = (event) => {
+    if (partMenu && !partMenu.contains(event.target)) {
+      partMenu.remove(); partMenu = null;
+      document.removeEventListener('mousedown', close, true);
+    }
+  };
+  document.addEventListener('mousedown', close, true);
 }
 
 /* 模块级 mouseup：视图只需在 mousedown 启动；松手统一提交（Delete/Backspace 统一走 keymap.js） */
 if (typeof window !== 'undefined') {
   window.addEventListener('mouseup', () => { if (drag) finishPartDrag(); });
 }
+
+bus.on('state', () => {
+  const current = store.partSelection;
+  if (!current || !Array.isArray(current.ids) || !current.ids.length) {
+    sel = null;
+    selectedIds = [];
+  } else {
+    sel = { ti: current.track, id: current.primary_id };
+    selectedIds = current.ids.slice();
+  }
+});
