@@ -3,8 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
-import re
-import time
+import math
 from collections import Counter
 from pathlib import Path
 from urllib.parse import quote
@@ -12,8 +11,10 @@ from uuid import uuid4
 
 from ..host.cache import StemStore
 from ..host.device import write_wav
+from .audition_history import (HISTORY_DIR, cleanup_temporary_auditions, register_audition,
+                               register_temporary_audition)
 
-CACHE = Path(".preview-cache") / "auditions"
+CACHE = HISTORY_DIR / "tmp"
 
 
 def _edits(before, after, selected):
@@ -46,6 +47,7 @@ def audition(project, engine, data):
     directory = project.root / CACHE
     if directory.resolve() != project.root.resolve() / CACHE:
         raise ValueError("回听缓存不能指向其他目录")
+    cleanup_temporary_auditions(project)
     tracks = sorted(set(data.get("tracks", [])))
     with project._lock:
         score = copy.deepcopy(project.score)
@@ -79,30 +81,93 @@ def audition(project, engine, data):
         session.close()
     sr = engine.samplerate
     duration = len(audio) / sr
-    if auto and duration > 0:
+    exact = data.get("_exact") is True
+    if exact:
+        raw_ranges = data.get("ranges")
+        if not isinstance(raw_ranges, list) or not raw_ranges:
+            raise ValueError("精确回听需要 ranges")
+        windows = []
+        for pair in raw_ranges:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError("每处精确回听需给出起止秒")
+            start, end = float(pair[0]), float(pair[1])
+            if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+                raise ValueError("精确回听范围非法")
+            windows.append([start, end])
+        if len(windows) > 16 or sum(end - start for start, end in windows) > 90:
+            raise ValueError("精确回听范围较长，请拆分试听")
+    elif auto and duration > 0:
         # 删除曲尾后，改动可能已经落在新版谱面以外，回听仍保留结尾衔接。
         ranges = [(min(start, duration - 1 / sr), end) for start, end in ranges]
-    windows = [[0, duration]] if full else _windows(ranges, duration, 120 / (score.tempo or 120))
-    # 仅回收本服务创建的旧片段，不清空工程目录或正在使用的文件。
-    cutoff = time.time() - 24 * 3600
-    for cached in directory.glob("*.wav"):
+    if not exact:
+        windows = [[0, duration]] if full else _windows(ranges, duration, 120 / (score.tempo or 120))
+    directory.mkdir(parents=True, exist_ok=True)
+    pending = []
+    try:
+        for start, end in windows:
+            a = round(start * sr)
+            b = round(end * sr)
+            target_frames = b - a
+            if target_frames <= 0:
+                raise ValueError("回听区间为空")
+            filename = uuid4().hex + ".wav"
+            path = directory / filename
+            if a >= len(audio):
+                chunk = audio[:0]
+            else:
+                chunk = audio[a:min(len(audio), b)]
+            if exact and len(chunk) < target_frames:
+                import numpy as np
+
+                padding = np.zeros((target_frames - len(chunk), audio.shape[1]), dtype=audio.dtype)
+                chunk = np.concatenate((chunk, padding), axis=0)
+            pending.append({"start": a / sr, "end": b / sr, "duration": target_frames / sr,
+                            "path": str(path.resolve())})
+            write_wav(chunk, path, samplerate=sr)
+    except Exception:
+        for item in pending:
+            try:
+                Path(item["path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    actual_tracks = tracks or list(range(len(score.tracks)))
+    try:
+        record = register_audition(
+            project,
+            source=data.get("_source", "agent"),
+            rendered_score=score,
+            tracks=actual_tracks,
+            track_names=[score.tracks[i].name for i in actual_tracks if i < len(score.tracks)],
+            ranges=[[c["start"], c["end"]] for c in pending],
+            revision=revision,
+            seq=seq,
+            comparison=data.get("_comparison"),
+            files=pending,
+        )
+    except Exception:
+        for item in pending:
+            try:
+                Path(item["path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    for item in pending:
         try:
-            if (re.fullmatch(r"[0-9a-f]{32}\.wav", cached.name) and not cached.is_symlink()
-                    and cached.stat().st_mtime < cutoff):
-                cached.unlink()
-        except OSError:
-            pass
-    clips = []
-    for start, end in windows:
-        a, b = round(start * sr), round(end * sr)
-        if a >= b:
-            raise ValueError("回听区间为空")
-        filename = uuid4().hex + ".wav"
-        path = project.root / CACHE / filename
-        write_wav(audio[a:b], path, samplerate=sr)
-        clips.append({"start": a / sr, "end": b / sr, "duration": (b - a) / sr,
-                      "file": str(path.resolve()),
-                      "url": f"/api/projects/{quote(project.name, safe='')}/workbench/audition/{filename}"})
+            register_temporary_audition(project, item["path"])
+            item["temporary_registered"] = True
+        except (OSError, RuntimeError, ValueError):
+            # Keep the user-facing clip, but do not delete it later without a valid registry entry.
+            item["temporary_registered"] = False
+    clips = [{
+        "start": item["start"],
+        "end": item["end"],
+        "duration": item["duration"],
+        "file": item["path"],
+        "url": f"/api/projects/{quote(project.name, safe='')}/workbench/audition/{Path(item['path']).name}",
+        "media_type": "audio/wav",
+        "temporary_registered": item["temporary_registered"],
+    } for item in pending]
     return {"ok": True, "tracks": tracks or list(range(len(score.tracks))), "full": full,
-            "project_rev": revision, "seq": seq, "clips": clips,
-            "duration": sum(c["duration"] for c in clips)}
+            "project_rev": revision, "seq": seq, "history_id": record["id"], "history": record,
+            "clips": clips, "duration": sum(c["duration"] for c in clips)}

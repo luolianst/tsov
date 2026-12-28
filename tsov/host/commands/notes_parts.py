@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import uuid
 from dataclasses import replace
 from typing import Any
@@ -74,13 +75,74 @@ def _sync_notes_into_part(part, abs_notes: list[Note]) -> None:
 
 def _apply_note_op(score: Score, track: Track, c: EditCommand) -> str | None:
     """单音符与轨级批量音符编辑命令（add/remove/set_*/split/merge/transpose/quantize/snap/shift）。"""
+    if c.op == "add" and isinstance(c.value, dict) and c.value.get("part") is not None:
+        ensure_parts(score)
+        part, _, part_err = _part_ref(track, c.value.get("part"))
+        if part_err:
+            return part_err
+        _, linked_error = _linked_part_targets(score, c.track, part)
+        if linked_error:
+            return linked_error
+        try:
+            absolute_start = float(c.value.get("start", 0.0))
+            absolute_end = float(c.value.get("end", absolute_start + 0.3))
+        except (TypeError, ValueError):
+            return "add start/end 非法"
+        if absolute_start < float(part.start) - 1e-9:
+            return f"add 指定 Part 起点之前：{absolute_start} < {part.start}"
+        local_value = dict(c.value)
+        local_value.pop("part", None)
+        local_value["start"] = round(max(0.0, absolute_start - float(part.start)), 6)
+        local_value["end"] = round(absolute_end - float(part.start), 6)
+        local_track = copy.copy(track)
+        local_track.parts = None
+        local_track.notes = part.notes
+        local_command = copy.copy(c)
+        local_command.value = local_value
+        err = _apply_note_op_impl(score, local_track, local_command)
+        if err:
+            return err
+        part.notes = local_track.notes
+        part.length = max(float(part.length), max((float(n.end) for n in part.notes), default=0.0))
+        _sync_parts(track)
+        return _sync_linked_part_notes(score, c.track, part)
+
     if track.parts is None:
         return _apply_note_op_impl(score, track, c)
+
+    candidates: list[Any] = []
+    if len(track.parts) == 1:
+        candidates = [track.parts[0]]
+    elif track.parts:
+        offsets: list[Any] = []
+        for part in track.parts:
+            offsets.extend([part] * len(part.notes))
+        if c.op in ("transpose", "quantize_time", "snap_scale", "shift_notes"):
+            raw = c.value.get("indices") if isinstance(c.value, dict) else None
+            if raw is None:
+                candidates = list(track.parts)
+            elif isinstance(raw, (list, tuple)):
+                candidates = [offsets[i] for i in raw
+                              if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(offsets)]
+        elif c.op == "add":
+            try:
+                start = float((c.value or {}).get("start", 0.0)) if isinstance(c.value, dict) else 0.0
+                candidates = [_pick_part_for_new_note(track.parts, start)]
+            except (TypeError, ValueError):
+                candidates = []
+        elif c.index is not None and isinstance(c.index, int) and not isinstance(c.index, bool) \
+                and 0 <= c.index < len(offsets):
+            candidates = [offsets[c.index]]
+    for owner in candidates:
+        _, linked_error = _linked_part_targets(score, c.track, owner)
+        if linked_error:
+            return linked_error
 
     if len(track.parts) == 1 and float(track.parts[0].start) == 0.0:
         err = _apply_note_op_impl(score, track, c)
         if err is None:
             track.sync_default_part_length()
+            return _sync_linked_part_notes(score, c.track, track.parts[0])
         return err
 
     if len(track.parts) == 0:
@@ -95,6 +157,7 @@ def _apply_note_op(score: Score, track: Track, c: EditCommand) -> str | None:
                 notes=track.notes,
             )
             track.parts = [part]
+            return _sync_linked_part_notes(score, c.track, part)
         return err
 
     # 非零起点单 Part 或多 Part：维护每个展开音符的归属 Part，并在命令后回写 local 音符
@@ -114,6 +177,7 @@ def _apply_note_op(score: Score, track: Track, c: EditCommand) -> str | None:
             pre_owner_list.append(part)
 
     track.notes = flat_notes
+    pre_note_ids = {id(n) for n in flat_notes}
     split_owner = (
         pre_owner_list[c.index]
         if c.op == "split_note" and c.index is not None and 0 <= c.index < len(pre_owner_list)
@@ -141,6 +205,26 @@ def _apply_note_op(score: Score, track: Track, c: EditCommand) -> str | None:
                 else:
                     note_owners[id(n)] = _pick_part_for_new_note(track.parts, float(n.start))
 
+    changed_owners: list[Any] = []
+    if c.op == "add":
+        # 新音符由命令分配给所属 Part；在 track.notes 被重新展开前保存该 owner。
+        added_ids = {id(n) for n in track.notes if id(n) not in pre_note_ids}
+        changed_owners = [note_owners[nid] for nid in added_ids if nid in note_owners]
+    elif c.op in ("transpose", "quantize_time", "snap_scale", "shift_notes"):
+        raw = c.value.get("indices") if isinstance(c.value, dict) else None
+        if raw is None:
+            changed_owners = list(track.parts)
+        else:
+            for raw_i in raw if isinstance(raw, (list, tuple)) else []:
+                try:
+                    idx = int(raw_i)
+                except (TypeError, ValueError):
+                    continue
+                if 0 <= idx < len(pre_owner_list):
+                    changed_owners.append(pre_owner_list[idx])
+    elif c.index is not None and 0 <= c.index < len(pre_owner_list):
+        changed_owners = [pre_owner_list[c.index]]
+
     grouped: dict[int, list[Note]] = {id(p): [] for p in track.parts}
     for n in track.notes:
         owner = note_owners.get(id(n))
@@ -151,6 +235,13 @@ def _apply_note_op(score: Score, track: Track, c: EditCommand) -> str | None:
     for part in track.parts:
         _sync_notes_into_part(part, grouped[id(part)])
     _sync_parts(track)
+    seen: set[int] = set()
+    for owner in changed_owners:
+        if id(owner) not in seen:
+            seen.add(id(owner))
+            linked_error = _sync_linked_part_notes(score, c.track, owner)
+            if linked_error:
+                return linked_error
     return None
 
 
@@ -272,14 +363,24 @@ def _apply_note_op_impl(score: Score, track: Track, c: EditCommand) -> str | Non
         notes.pop(best[0])
         return None
     if c.op == "transpose":
+        targets = notes
+        amount = c.value
+        if isinstance(c.value, dict):
+            indices, err = _parse_note_indices(c.value.get("indices"), len(notes))
+            if err or not indices:
+                return err or "transpose 选区为空"
+            targets = [notes[j] for j in indices]
+            amount = c.value.get("semitones")
+            if type(amount) is not int:
+                return "transpose 选区移调需要整数半音"
         try:
-            st = int(c.value)
+            st = int(amount)
         except (TypeError, ValueError):
             return f"transpose 非法：{c.value!r}"
-        for n in notes:
+        for n in targets:
             if not (0 <= n.pitch_midi + st <= 127):
                 return f"transpose 越界：{n.pitch_midi}+{st}"
-        for n in notes:
+        for n in targets:
             n.pitch_midi += st
             n.pitch_hz = midi_to_hz(n.pitch_midi)
         return None
@@ -450,6 +551,135 @@ def _new_part_id(track) -> str:
             return pid
 
 
+_PART_LINK_META_KEY = "part_link_groups"
+
+
+def _part_link_groups(score: Score) -> dict[str, list[dict[str, Any]]]:
+    """读取 Score.meta 中的 Part 关联组；未知/旧值一律按空映射处理。"""
+    raw = (getattr(score, "meta", None) or {}).get(_PART_LINK_META_KEY)
+    if not isinstance(raw, dict):
+        return {}
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for group_id, members in raw.items():
+        if not isinstance(members, list):
+            continue
+        clean: list[dict[str, Any]] = []
+        for member in members:
+            if not isinstance(member, dict):
+                continue
+            track_i, part_id = member.get("track"), member.get("part_id")
+            if isinstance(track_i, bool) or not isinstance(track_i, int) or track_i < 0 or not part_id:
+                continue
+            ref = {"track": track_i, "part_id": str(part_id)}
+            if ref not in clean:
+                clean.append(ref)
+        if len(clean) >= 2:
+            groups[str(group_id)] = clean
+    return groups
+
+
+def _save_part_link_groups(score: Score, groups: dict[str, list[dict[str, Any]]]) -> None:
+    meta = dict(getattr(score, "meta", None) or {})
+    clean = {gid: members for gid, members in groups.items() if len(members) >= 2}
+    if clean:
+        meta[_PART_LINK_META_KEY] = clean
+    else:
+        meta.pop(_PART_LINK_META_KEY, None)
+    score.meta = meta
+
+
+def _add_part_link_pair(score: Score, left: tuple[int, str], right: tuple[int, str]) -> None:
+    groups = _part_link_groups(score)
+    left_ref = {"track": int(left[0]), "part_id": str(left[1])}
+    right_ref = {"track": int(right[0]), "part_id": str(right[1])}
+    group = next((members for members in groups.values() if left_ref in members), None)
+    if group is not None:
+        if right_ref not in group:
+            group.append(right_ref)
+    else:
+        gid = "g" + uuid.uuid4().hex[:12]
+        while gid in groups:
+            gid = "g" + uuid.uuid4().hex[:12]
+        groups[gid] = [left_ref, right_ref]
+    _save_part_link_groups(score, groups)
+
+
+def _remove_part_link_member(score: Score, track_i: int, part_id: str) -> None:
+    groups = _part_link_groups(score)
+    needle = {"track": int(track_i), "part_id": str(part_id)}
+    for gid in list(groups):
+        members = [m for m in groups[gid] if m != needle]
+        if len(members) < 2:
+            groups.pop(gid, None)
+        else:
+            groups[gid] = members
+    _save_part_link_groups(score, groups)
+
+
+def _move_part_link_member(score: Score, old: tuple[int, str], new: tuple[int, str]) -> None:
+    groups = _part_link_groups(score)
+    old_ref = {"track": int(old[0]), "part_id": str(old[1])}
+    new_ref = {"track": int(new[0]), "part_id": str(new[1])}
+    for members in groups.values():
+        for i, member in enumerate(members):
+            if member == old_ref:
+                members[i] = dict(new_ref)
+    _save_part_link_groups(score, groups)
+
+
+def _remap_part_link_tracks(score: Score, mapper) -> None:
+    """对轨道数组变更同步改写 track index；mapper 返回新索引或 None（该轨已删）。"""
+    groups = _part_link_groups(score)
+    for gid in list(groups):
+        remapped: list[dict[str, Any]] = []
+        for member in groups[gid]:
+            new_i = mapper(int(member["track"]))
+            if new_i is None:
+                continue
+            ref = {"track": int(new_i), "part_id": member["part_id"]}
+            if ref not in remapped:
+                remapped.append(ref)
+        if len(remapped) < 2:
+            groups.pop(gid, None)
+        else:
+            groups[gid] = remapped
+    _save_part_link_groups(score, groups)
+
+
+def _linked_part_targets(score: Score, track_i: int, part) -> tuple[list[tuple[Any, Any]], str | None]:
+    """将一次音符编辑传播到同组成员；Part 位置和容器长度仍可独立调整。"""
+    groups = _part_link_groups(score)
+    source = {"track": int(track_i), "part_id": str(part.id)}
+    targets: list[dict[str, Any]] = []
+    for members in groups.values():
+        if source in members:
+            targets = [m for m in members if m != source]
+            break
+    resolved: list[tuple[Any, Any]] = []
+    for ref in targets:
+        if not (0 <= ref["track"] < len(score.tracks)):
+            return [], f"Part 关联失效：轨道索引 {ref['track']} 不存在"
+        target_track = score.tracks[ref["track"]]
+        target_part, _, err = _part_ref(target_track, ref["part_id"])
+        if err:
+            return [], f"Part 关联失效：track[{ref['track']}] {err}"
+        if getattr(target_track, "freeze", None):
+            return [], f"Part 关联目标轨「{target_track.name}」已冻结，先解冻后再编辑关联片段"
+        resolved.append((target_track, target_part))
+    return resolved, None
+
+
+def _sync_linked_part_notes(score: Score, track_i: int, part) -> str | None:
+    resolved, err = _linked_part_targets(score, track_i, part)
+    if err:
+        return err
+    for target_track, target_part in resolved:
+        target_part.notes = copy.deepcopy(part.notes)
+        target_part.length = max(float(target_part.length), max((float(n.end) for n in target_part.notes), default=0.0))
+        _sync_parts(target_track)
+    return None
+
+
 def _sync_parts(track) -> None:
     """Part 变更后维护顺序 + 旧读侧绝对 notes。
 
@@ -551,6 +781,7 @@ def _apply_part_op(score: Score, track, c: EditCommand) -> str | None:
             return f"move_part_to_track start 非法：{v.get('start')!r}"
         if start < 0:
             return "move_part_to_track start 不能为负"
+        old_id = str(part.id)
         track.parts.remove(part)
         if any(p.id == part.id for p in target.parts):
             part.id = _new_part_id(target)
@@ -558,11 +789,14 @@ def _apply_part_op(score: Score, track, c: EditCommand) -> str | None:
         target.parts.append(part)
         _sync_parts(track)
         _sync_parts(target)
+        _move_part_link_member(score, (c.track, old_id), (target_i, part.id))
         return None
 
-    part, _, err = _part_ref(track, v.get("part", v.get("part_id")))
-    if err:
-        return err
+    part = None
+    if op != "merge_parts":
+        part, _, err = _part_ref(track, v.get("part", v.get("part_id")))
+        if err:
+            return err
 
     if op == "move_part":
         try:
@@ -583,14 +817,108 @@ def _apply_part_op(score: Score, track, c: EditCommand) -> str | None:
             return f"copy_part start/length 非法：{v.get('start')!r}/{v.get('length')!r}"
         if start < 0 or length < 0:
             return "copy_part start/length 不能为负"
+        target_i = c.track
+        if v.get("target_track") is not None:
+            try:
+                target_i = int(v["target_track"])
+            except (TypeError, ValueError):
+                return f"copy_part target_track 非法：{v.get('target_track')!r}"
+        if not (0 <= target_i < len(score.tracks)):
+            return f"copy_part target_track 越界：{target_i}"
+        target = score.tracks[target_i]
+        if str(getattr(target, "kind", "midi") or "midi") != "midi":
+            return "copy_part 目标必须是 MIDI 轨"
+        if getattr(target, "freeze", None):
+            return f"copy_part 目标轨「{target.name}」已冻结，需先解冻"
+        requested_id = str(v.get("id") or "")
+        if requested_id and any(p.id == requested_id for p in target.parts):
+            return f"copy_part id 重复：{requested_id!r}"
+        linked = v.get("linked", False)
+        if not isinstance(linked, bool):
+            return f"copy_part linked 必须为布尔值：{linked!r}"
+        if linked:
+            _, link_err = _linked_part_targets(score, c.track, part)
+            if link_err:
+                return link_err
         from ...core.score import Part
-        copied = Part(id=_new_part_id(track), start=round(start, 6), length=round(length, 6),
+        copied = Part(id=requested_id or _new_part_id(target), start=round(start, 6), length=round(length, 6),
                       notes=copy.deepcopy(part.notes))
-        track.parts.append(copied)
+        target.parts.append(copied)
+        _sync_parts(target)
+        if linked:
+            _add_part_link_pair(score, (c.track, part.id), (target_i, copied.id))
+        return None
+
+    if op == "split_part":
+        try:
+            at = float(v.get("at"))
+        except (TypeError, ValueError):
+            return f"split_part at 非法：{v.get('at')!r}"
+        if not math.isfinite(at):
+            return f"split_part at 非法：{at!r}"
+        cut = at - float(part.start)
+        if cut < 0.001 or cut > float(part.length) - 0.001:
+            return f"split_part 切点越界：{at}（Part {part.start}~{part.start + part.length}，须两侧各留 ≥1ms）"
+        from ...core.score import Part
+        left_notes: list[Note] = []
+        right_notes: list[Note] = []
+        for note in part.notes:
+            if float(note.end) <= cut + 1e-9:
+                left_notes.append(copy.deepcopy(note))
+            elif float(note.start) >= cut - 1e-9:
+                right_notes.append(replace(copy.deepcopy(note),
+                                           start=round(float(note.start) - cut, 6),
+                                           end=round(float(note.end) - cut, 6)))
+            else:
+                # 保留一条跨界长音；拆成边界前后两条会在右侧重新触发 note-on。
+                left_notes.append(copy.deepcopy(note))
+        old_end = float(part.start) + float(part.length)
+        right = Part(id=_new_part_id(track), start=round(at, 6),
+                     length=round(old_end - at, 6), notes=right_notes)
+        part.notes = left_notes
+        part.length = round(cut, 6)
+        _remove_part_link_member(score, c.track, part.id)
+        track.parts.append(right)
+        _sync_parts(track)
+        return None
+
+    if op == "merge_parts":
+        raw_parts = v.get("parts", v.get("part_ids"))
+        if not isinstance(raw_parts, (list, tuple)) or len(raw_parts) < 2:
+            return "merge_parts 需要至少两个 part id"
+        refs: list[Any] = []
+        for raw in raw_parts:
+            item, _, ref_err = _part_ref(track, raw)
+            if ref_err:
+                return ref_err
+            if item not in refs:
+                refs.append(item)
+        if len(refs) < 2:
+            return "merge_parts 需要至少两个不同 Part"
+        keep = next((p for p in refs if str(p.id) == str(v.get("keep_part"))), refs[0])
+        start = min(float(p.start) for p in refs)
+        end = max(float(p.start) + float(p.length) for p in refs)
+        merged_notes: list[Note] = []
+        for item in refs:
+            shift = float(item.start) - start
+            merged_notes.extend(replace(copy.deepcopy(n),
+                                        start=round(float(n.start) + shift, 6),
+                                        end=round(float(n.end) + shift, 6))
+                                for n in item.notes)
+        merged_notes.sort(key=lambda n: (float(n.start), float(n.end), int(n.pitch_midi)))
+        for item in refs:
+            _remove_part_link_member(score, c.track, item.id)
+        keep.start = round(start, 6)
+        keep.length = round(end - start, 6)
+        keep.notes = merged_notes
+        for item in refs:
+            if item is not keep:
+                track.parts.remove(item)
         _sync_parts(track)
         return None
 
     if op == "delete_part":
+        _remove_part_link_member(score, c.track, part.id)
         track.parts.remove(part)
         _sync_parts(track)
         return None
@@ -650,19 +978,28 @@ def _apply_set_notes(score: Score, track, c: EditCommand) -> str | None:
         part, _, err = _part_ref(track, v.get("part", v.get("part_id")))
         if err:
             return err
+        _, linked_error = _linked_part_targets(score, c.track, part)
+        if linked_error:
+            return linked_error
         notes, err = _parse_notes(notes_raw, "set_notes")
         if err:
             return err
         part.notes = notes
         part.length = max(float(part.length), max((float(n.end) for n in notes), default=0.0))
         _sync_parts(track)
-        return None
+        return _sync_linked_part_notes(score, c.track, part)
     if track.parts is not None and (len(track.parts) > 1 or
                                     (track.parts and float(track.parts[0].start) != 0.0)):
         return "set_notes 多 Part/偏移 Part 必须显式指定 part（id 或索引）"
     notes, err = _parse_notes(notes_raw, "set_notes")
     if err:
         return err
+    if track.parts:
+        _, linked_error = _linked_part_targets(score, c.track, track.parts[0])
+        if linked_error:
+            return linked_error
     track.assign_notes(notes)
+    if track.parts:
+        return _sync_linked_part_notes(score, c.track, track.parts[0])
     return None
 

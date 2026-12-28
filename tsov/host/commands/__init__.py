@@ -66,6 +66,7 @@ from .tracks import (
     _apply_add_bus,
     _apply_add_lane,
     _apply_add_track,
+    _apply_duplicate_track,
     _apply_move_folder,
     _apply_move_track,
     _apply_remove_bookmark,

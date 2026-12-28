@@ -19,7 +19,11 @@ from .host.diff import diff_notes
 
 TOOL_LABELS: dict[str, str] = {
     "workbench_status": "查询工作台",
+    "workbench_history": "查试听历史",
     "workbench_control": "控制工作台",
+    "compare_tracks": "多轨改动对比",
+    "note_selection": "选区快捷编辑",
+    "creative_context": "创作偏好与方向留档",
     "load_score": "读取工程",
     "edit_score": "改谱",
     "set_tempo": "设速度/拍号",
@@ -60,6 +64,7 @@ TOOL_LABELS: dict[str, str] = {
 
 READ_TOOLS: frozenset[str] = frozenset({
     "workbench_status",
+    "workbench_history",
     "load_score", "list_dir", "detect_key", "read_text", "use_skill", "understand",
     "list_instrument_params", "list_sources", "inspect_fx",
 })

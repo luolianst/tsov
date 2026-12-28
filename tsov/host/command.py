@@ -75,6 +75,7 @@ from .commands import (
     _apply_add_effect,
     _apply_add_lane,
     _apply_add_track,
+    _apply_duplicate_track,
     _apply_freeze_track,
     _apply_load_instrument_preset,
     _apply_mount_source,
@@ -153,10 +154,15 @@ class EditBatch:
         out = copy.deepcopy(score)
         errors: list[str] = []
         applied = 0
+        # A multi-part gesture is one musical edit. Do not strand half of a
+        # selection when a later destination is frozen or outside the song.
+        grouped_parts = len(self.commands) > 1 and all(c.op in _PART_OPS for c in self.commands)
         for c in self.commands:
             err = _apply_one(out, c)
             if err:
                 errors.append(err)
+                if grouped_parts:
+                    return copy.deepcopy(score), BatchResult(ok=False, applied=0, errors=errors)
             else:
                 applied += 1
         return out, BatchResult(ok=not errors, applied=applied, errors=errors)
@@ -211,6 +217,7 @@ _TRACK_ONLY_OPS = {
 
 _SCORE_AFTER_GUARD_OPS = {
     "remove_track": _apply_remove_track,
+    "duplicate_track": _apply_duplicate_track,
     "move_track": _apply_move_track,
     "move_folder": _apply_move_folder,
     "open_instrument_editor": _apply_open_instrument_editor,
@@ -218,7 +225,7 @@ _SCORE_AFTER_GUARD_OPS = {
 
 _PART_OPS = {
     "add_part", "move_part", "copy_part", "resize_part",
-    "delete_part", "move_part_to_track",
+    "delete_part", "move_part_to_track", "split_part", "merge_parts",
 }
 
 

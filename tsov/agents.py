@@ -220,7 +220,8 @@ def update_user_stats(*, delta: dict | None = None, path=None, ts: float | None 
 
 # 仅允许向具名工程写结构化历史。读版本绑定目录，空白工程之间也不可复用。
 KINDS = {"intent": "创作者原话", "proposal": "Agent 提案", "decision": "共同确认",
-         "applied": "已落地", "preference": "已确认偏好"}
+         "applied": "已落地", "preference": "已确认偏好",
+         "inferred": "本曲偏好推断", "candidate": "跨曲偏好候选"}
 
 
 def _version(path, text):
@@ -238,6 +239,19 @@ def context_read(root):
     path = Path(root) / FILE
     text = _document(path)
     return {"project": path.parent.name, "project_md": text or None, "version": _version(path, text)}
+
+
+def preference_lines(user_path=None):
+    """Only the preference section is shared. Exclude statistics and project drafts."""
+    path = Path(user_path) if user_path is not None else user_agents_path()
+    rows = []
+    inside = False
+    for line in _document(path).splitlines():
+        if line.startswith("## "):
+            inside = line.strip() == "## 偏好"
+        elif inside and line.startswith("- ") and line[2:].strip():
+            rows.append(line[2:].strip())
+    return rows
 
 
 class ContextConflict(ValueError):
@@ -271,7 +285,8 @@ def context_action(proj, data, *, user_path=None):
     path = Path(proj.root) / FILE
     op = data.get("action")
     fields = {"sync": set(), "append": {"kind", "text", "source"},
-              "closeout": set(), "confirm": {"candidate", "confirmed"}}
+              "direction": {"text"}, "closeout": set(),
+              "confirm": {"candidate", "candidates", "confirmed"}}
     if not isinstance(op, str) or op not in fields or set(data) - (fields[op] | {"version", "action"}):
         raise ValueError("未知上下文动作或多余参数")
     with _exclusive(path):
@@ -280,7 +295,7 @@ def context_action(proj, data, *, user_path=None):
         if op == "append":
             kind = data.get("kind")
             if not isinstance(kind, str) or kind not in KINDS:
-                raise ValueError("请选择意图、提案、决定、落地或已确认偏好")
+                raise ValueError("未知工程记录类型")
             source = _field(data.get("source"), 60)
             value = _field(data.get("text"), 500)
             suffix = f" · {source} · {KINDS[kind]} · {value}"
@@ -288,6 +303,15 @@ def context_action(proj, data, *, user_path=None):
                 return {**current, "appended": False}
         if data.get("version") != current["version"]:
             raise ContextConflict("工程上下文已变更或工程不匹配，请重读后重试")
+        if op == "direction":
+            label = _field(data.get("text"), 32)
+            with proj._lock:
+                result = proj.favorite(label)
+                if result.get("ok"):
+                    saved = proj.score_at(result["tag"])
+                    if saved is None or saved.to_dict() != proj.score.to_dict():
+                        return {"ok": False, "error": "无法验证当前谱面留档，请先保留现有方案"}
+                return result
         if op == "sync":
             result = sync_project_agents(proj.root, proj.score, name=proj.name)
             return {**context_read(proj.root), "summary": result}
@@ -297,13 +321,13 @@ def context_action(proj, data, *, user_path=None):
             append_history(proj.root, _fmt_time() + suffix)
             return {**context_read(proj.root), "appended": True}
 
-        # 只提取显式标为跨曲偏好的已确认条目。普通决定、试案、试听均不外溢。
+        # 仅列显式的跨曲候选，工程推断与试案留在本曲。
         user = Path(user_path) if user_path is not None else user_agents_path()
         old = _document(user)
         options = {}
         for line in text.splitlines():
             parts = line.split(" · ")
-            if (len(parts) == 4 and parts[2] == KINDS["preference"]
+            if (len(parts) == 4 and parts[2] in (KINDS["preference"], KINDS["candidate"])
                     and re.fullmatch(r"- \d{4}-\d\d-\d\d \d\d:\d\d", parts[0])):
                 preference = _field(parts[-1], 500)
                 if f"- {preference}" not in old.splitlines():
@@ -313,17 +337,21 @@ def context_action(proj, data, *, user_path=None):
             return {"project": proj.name, "version": current["version"], "candidates": options}
         if data.get("confirmed") is not True:
             raise ValueError("需逐项取得创作者确认")
-        candidate = options.get(str(data.get("candidate")))
-        if candidate is None:
+        ids = data.get("candidates", [data.get("candidate")])
+        if ("candidate" in data and "candidates" in data or not isinstance(ids, list)
+                or not ids or not all(isinstance(i, str) for i in ids) or len(ids) != len(set(ids))):
+            raise ValueError("请提交不重复的已确认候选")
+        if not all(i in options for i in ids):
             raise ContextConflict("候选不存在、已写入或偏好有变更，请重新收尾")
+        lines = "".join(f"- {options[i]}\n" for i in ids)
         with _exclusive(user):
             if _document(user) != old:
                 raise ContextConflict("全局偏好已变更，请重新收尾")
             updated = old or _user_skeleton()
             heading = "## 偏好\n"
             if heading in updated:
-                updated = updated.replace(heading, heading + f"- {candidate}\n", 1)
+                updated = updated.replace(heading, heading + lines, 1)
             else:
-                updated = updated.rstrip() + f"\n\n## 偏好\n- {candidate}\n"
+                updated = updated.rstrip() + "\n\n## 偏好\n" + lines
             write_text_atomic(user, updated)
         return {"project": proj.name, "saved": True}

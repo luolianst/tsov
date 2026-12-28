@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import threading
 import time
 from pathlib import Path
@@ -531,9 +532,84 @@ def _apply_annotation_groups(score, annotations):
     return work, summaries, ""
 
 
+def _creative_context_tool(proj):
+    """内置助手仅可在当前工程追加偏好和收藏，跨工程审批保留在收尾 UI。"""
+    from .. import agents
+    from ..agent.registry import ToolSpec
+
+    def run(args):
+        if set(args) - {"action", "text", "version"}:
+            raise ValueError("多余参数")
+        op = args.get("action")
+        if op == "read":
+            return json.dumps({**agents.context_read(proj.root),
+                               "host_preferences": agents.preference_lines()}, ensure_ascii=False)
+        if op not in ("direction", "inferred", "candidate"):
+            raise ValueError("未知创作记录操作")
+        data = dict(args)
+        if op != "direction":
+            data.update(action="append", kind=op, source="Agent")
+        return json.dumps(agents.context_action(proj, data), ensure_ascii=False)
+
+    return ToolSpec("creative_context",
+        "先 read 本曲记录取得 version。inferred 自动记本曲推断，candidate 仅作跨曲候选，"
+        "留待用户收尾统一确认。切换编曲方向前 direction 收藏当前方案，text 为当前方向名，"
+        "失败需告知。普通微调不收藏。",
+        {"type": "object", "additionalProperties": False, "required": ["action"],
+         "properties": {"action": {"type": "string", "enum": ["read", "direction", "inferred", "candidate"]},
+                        "text": {"type": "string"}, "version": {"type": "string"}}}, run)
+
+
+def _validated_workbench_context(proj, project_name: str, workbench: dict | None) -> dict | None:
+    """Accept a browser context only for the exact project content it observed."""
+    if not isinstance(workbench, dict) or workbench.get("project") != project_name:
+        return None
+    revision = int(getattr(proj, "_rev", 0) or 0)
+    version = f"{int(getattr(proj, '_disk_mtime', 0) or 0)}:{revision}"
+    if workbench.get("project_revision") != revision or workbench.get("project_version") != version:
+        return None
+    tracks = proj.score.tracks
+    ti = workbench.get("selected_track")
+    selected_tracks = workbench.get("selected_tracks")
+    if (type(ti) is not int or not 0 <= ti < len(tracks) or not isinstance(selected_tracks, list)
+            or any(type(i) is not int or not 0 <= i < len(tracks) for i in selected_tracks)):
+        return None
+    raw = workbench.get("selection")
+    if not isinstance(raw, dict):
+        return None
+    track, indices = raw.get("track"), raw.get("indices", [])
+    if (track != ti or not isinstance(indices, list) or len(indices) > 256
+            or any(type(i) is not int or not 0 <= i < len(tracks[track].notes) for i in indices)):
+        return None
+    part = workbench.get("part_selection")
+    if part is not None:
+        if (not isinstance(part, dict) or part.get("project", project_name) != project_name
+                or type(part.get("track")) is not int or part.get("track") != ti
+                or not 0 <= part["track"] < len(tracks)
+                or part.get("project_revision") != revision or part.get("project_version") != version
+                or not isinstance(part.get("ids"), list) or not part["ids"]
+                or not isinstance(part.get("content_version"), str)):
+            return None
+        known = {p.id for p in (tracks[part["track"]].parts or [])}
+        if any(part_id not in known for part_id in part["ids"]):
+            return None
+    playhead = workbench.get("playhead", 0)
+    if type(playhead) not in (int, float) or not math.isfinite(playhead) or playhead < 0:
+        return None
+    return {
+        "project": project_name, "project_revision": revision, "project_version": version,
+        "selected_track": ti, "selected_track_name": tracks[ti].name,
+        "selected_tracks": list(dict.fromkeys(selected_tracks)),
+        "selection": {"track": track, "indices": list(dict.fromkeys(indices))},
+        "part_selection": part, "playhead": float(playhead),
+        "playing": bool(workbench.get("playing", False)),
+    }
+
+
 def _run_agent_session_inner(state: WebState, project_name: str, task: str, session_id: str, base_rev: str = "HEAD",
                              annotations: list[dict] | None = None, selection: dict | None = None,
-                             user_actions: list[str] | None = None, refs: list[dict] | None = None) -> None:
+                             user_actions: list[str] | None = None, refs: list[dict] | None = None,
+                             workbench: dict | None = None) -> None:
     """一次对话框 agent 会话（后台线程跑；agent_lock 由外层 _run_agent_session 统一释放）。
 
     base_rev（议题 ④）：编辑目标版本标识，注入 brief；A 路下始终 = 用户当前工作版本（HEAD），
@@ -599,10 +675,46 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
 
     score_path = root / "score.json"
     render_path = root / config.RENDER_WAV_NAME
-    sel_note = ""
-    if selection and selection.get("indices"):
-        idxs = "、".join(str(i) for i in list(selection["indices"])[:24])
-        sel_note = f"- 用户当前选区：track {selection.get('track', 0)} 音符 [{idxs}]（用户说「这里/这段」时指的就是它）\n"
+    current_workbench = _validated_workbench_context(proj, project_name, workbench)
+    if current_workbench is None:
+        # Old web clients sent the selection only in this chat request. Keep the
+        # contextual hint for compatibility; new edit tools still require a
+        # project_version token before they can act on those indices.
+        legacy = selection if workbench is None and isinstance(selection, dict) else None
+        legacy_track = legacy.get("track") if legacy else None
+        legacy_indices = legacy.get("indices") if legacy else None
+        if (type(legacy_track) is int and 0 <= legacy_track < len(proj.score.tracks)
+                and isinstance(legacy_indices, list) and len(legacy_indices) <= 256
+                and all(type(i) is int and 0 <= i < len(proj.score.tracks[legacy_track].notes)
+                        for i in legacy_indices)):
+            selection = {"track": legacy_track, "indices": list(dict.fromkeys(legacy_indices))}
+            idxs = "、".join(str(i) for i in selection["indices"][:24])
+            workbench_note = (f"- 当前工程：{project_name}；选中轨道：{legacy_track}（旧版同请求上下文）\n"
+                              f"- 用户当前选区：track {legacy_track} 音符 [{idxs}]；旧版索引未绑定工程版本，"
+                              "需在任何编辑动作前重新核对当前内容。\n")
+        else:
+            selection = None
+            workbench_note = ("- 工作台状态不可用或对应工程内容已变化；不要沿用旧音符/片段索引，"
+                              "需要定位时先调用 workbench_status 或请用户重新选择。\n")
+    else:
+        selection = current_workbench["selection"]
+        selected_tracks = "、".join(
+            f"{i}（{proj.score.tracks[i].name}）" for i in current_workbench["selected_tracks"][:16]
+        ) or "无"
+        workbench_note = (
+            f"- 当前工作台工程：{project_name}；内容版本：{current_workbench['project_version']}\n"
+            f"- 选中轨道：{selected_tracks}；播放头：{current_workbench['playhead']:.3f} 秒；"
+            f"{'播放中' if current_workbench['playing'] else '已停止'}\n"
+        )
+        if selection["indices"]:
+            idxs = "、".join(str(i) for i in selection["indices"][:24])
+            workbench_note += (f"- 用户当前选区：track {selection['track']} 音符 [{idxs}]；"
+                               "Agent 内部选择需保持独立。\n")
+        part = current_workbench.get("part_selection")
+        if part:
+            part_ids = "、".join(part["ids"][:16])
+            workbench_note += (f"- 用户当前片段选区：track {part['track']}，片段 [{part_ids}]，"
+                               f"内容标识 {part['content_version']}。\n")
     ua_note = ""
     if user_actions:
         ua_note = ("- 用户手动操作（自上次对话以来，命令层已落盘；用户说\"我刚改了什么\"时以这些为准）："
@@ -613,13 +725,16 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
         f"【工程上下文】\n"
         f"- 当前工程名：{proj.name}；工程 score 路径：{score_path}\n"
         f"- 编辑目标版本：{base_rev}（工程 git 版本标识；请勿自行 git 回滚/切分支，版本切换由宿主负责）\n"
-        f"{ann_note}{sel_note}{refs_note}{ua_note}"
+        f"{ann_note}{workbench_note}{refs_note}{ua_note}"
         f"- 工作副本（{config.EDITED_SCORE_NAME}）每轮开头由宿主重置为本轮起点（当前谱副本）；"
         f"若发现「被回收/重置」，属正常机制，直接继续改谱\n"
         f"- 改谱：用 edit_score 工具（score_path 用上面的工程 score 路径，feedback 写用户的修改要求），"
         f"工具会把新谱自动落盘为同目录的 {config.EDITED_SCORE_NAME}\n"
         f"- 改完谱自查：用 load_score 读 {config.EDITED_SCORE_NAME}，检查全部音高是否属于目标调式音阶"
         f"（如 D 多利亚 = D E F G A B C）；不纯（含调外音）就再用 edit_score 修一轮，直到纯净\n"
+        "- 选中音符或片段的精确修改用 note_selection，先 select_notes 取得 handle。失效后重读，避免整轨重写。\n"
+        "- 使用 creative_context 读取本曲偏好，推断单独记录，不在创作时询问跨曲偏好。"
+        "明显改变编曲方向前先收藏当前方案，普通微调直接编辑。\n"
         "- 局部回听用 workbench_control 的 audition，默认最近改动与两侧衔接。"
         "多处用 ranges，音色诊断用 tracks 独听。用户明确要求全曲才用 full=true。\n"
         f"- 正式全曲渲染用 render_wav（score_path={edited_path}，out_wav={render_path}）\n"
@@ -636,7 +751,7 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
 
     # 首轮带工程上下文；后续轮只发用户消息（上下文已在会话历史里）
     if any(m.get("role") == "user" for m in session.messages):
-        user_msg = task + ("\n" + sel_note if sel_note else "")
+        user_msg = task + "\n" + workbench_note
     else:
         user_msg = brief
     session.add("user", user_msg)
@@ -650,6 +765,12 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
     try:
         registry = build_default_registry(skills=skills_lib)
         if hasattr(state, "workbench"):
+            registry.register(_creative_context_tool(proj))
+            from ..agent.selection import selection_spec
+            registry.register(selection_spec(lambda _, args: state.workbench(project_name, args)))
+            from ..agent.workbench import comparison_spec, history_spec
+            registry.register(comparison_spec(lambda _, args: state.workbench(project_name, args)))
+            registry.register(history_spec(lambda _, args: state.workbench(project_name, args)))
             from ..agent.workbench import specs
             for spec in specs(lambda _, data: state.workbench(project_name, data)):
                 registry.register(spec)
@@ -686,8 +807,24 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
                 targs = tc["arguments"] if isinstance(tc["arguments"], dict) else {}
                 # 批B（ADR-0017）：动作前快照——scratch 不存在 = 轮首，取工程当前谱
                 pre_snap = _read_json_safe(edited_path) or proj.score.to_dict()
+                direct_receipt = {}
                 try:
+                    if (tool_name in ("note_selection", "compare_tracks") and merge_base is not None
+                            and pre_snap != merge_base):
+                        raise ValueError("工作副本含未采用改动，请先处理冲突")
                     observation = registry.get(tool_name).handler(tc["arguments"])
+                    if tool_name in ("note_selection", "compare_tracks"):
+                        direct = json.loads(observation)
+                        if direct.get("ok") and direct.get("changed") and direct.get("seq"):
+                            # Workbench edits already committed through Project. Refresh the
+                            # scratch baseline so later tools cannot silently undo this edit.
+                            from ..core.atomic import write_text_atomic
+                            direct_receipt["seq"] = direct["seq"]
+                            adopted_any = True
+                            with proj._lock:
+                                snapshot = proj.score.to_dict()
+                                write_text_atomic(edited_path, json.dumps(snapshot, ensure_ascii=False))
+                                merge_base = snapshot
                 except Exception as e:  # noqa: BLE001 工具出错也作为观测回喂（与 AgentLoop 同策略）
                     observation = f"工具 {tool_name} 错误: {type(e).__name__}: {e}"
                 tool_count += 1
@@ -695,7 +832,9 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
                 post_snap = _read_json_safe(edited_path)
                 impact = impact_of(pre_snap, post_snap) if (post_snap and tool_name in SCORE_WRITING_TOOLS) else None
                 tstats = tool_stats(tool_name, targs, impact) if tool_name in SCORE_WRITING_TOOLS else {}
-                receipt = {}
+                receipt = direct_receipt
+                if direct_receipt and post_snap:
+                    impact = impact_of(pre_snap, post_snap)
                 if impact is not None and impact.get("text") and tool_name in SCORE_WRITING_TOOLS:
                     action = dict(session_id=session_id, turn=turn, round=round_key, tool=tool_name,
                                   args=summarize_args(tool_name, targs), impact=impact, stats=tstats)
@@ -823,11 +962,12 @@ def _run_agent_session_inner(state: WebState, project_name: str, task: str, sess
 
 def _run_agent_session(state: WebState, project_name: str, task: str, session_id: str, base_rev: str = "HEAD",
                        annotations: list[dict] | None = None, selection: dict | None = None,
-                       user_actions: list[str] | None = None, refs: list[dict] | None = None) -> None:
+                       user_actions: list[str] | None = None, refs: list[dict] | None = None,
+                       workbench: dict | None = None) -> None:
     """agent 会话入口：锁只在这里释放——准备段异常/早退/正常结束都不会漏锁。"""
     try:
         _run_agent_session_inner(state, project_name, task, session_id, base_rev,
-                                 annotations, selection, user_actions, refs)
+                                 annotations, selection, user_actions, refs, workbench)
     finally:
         try:
             state.agent_lock.release()

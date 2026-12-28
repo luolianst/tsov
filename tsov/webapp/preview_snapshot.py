@@ -18,6 +18,7 @@ import wave
 
 from ..host.cache import StemStore
 from ..host.host_client import HostError
+from .audition_history import register_audition
 from .live_transport import LiveSyncError, LiveUnsupported
 
 PREVIEW_DIR_NAME = ".preview-cache"
@@ -230,6 +231,18 @@ def rebuild_preview_snapshot(state: Any, project: Any) -> dict[str, Any]:
                 raise RuntimeError("生成预览快照失败：未产出混音音频")
 
         status = save_preview_snapshot_from_wav(project, tmp_mix, source=render_source)
+        duration = float(status.get("duration") or _wav_duration_seconds(tmp_mix))
+        tracks = list(range(len(project.score.tracks)))
+        history = register_audition(
+            project,
+            source="user",
+            tracks=tracks,
+            track_names=[track.name for track in project.score.tracks],
+            ranges=[[0.0, duration]],
+            revision=int(getattr(project, "_rev", 0) or 0),
+            files=[{"path": str(tmp_mix), "start": 0.0, "end": duration, "duration": duration}],
+        )
+        status["history_id"] = history["id"]
         publish_preview_snapshot_event(state, project, status)
         return status
     finally:

@@ -57,7 +57,7 @@ def register(app: FastAPI) -> None:
             threading.Thread(
                 target=_run_agent_session,
                 args=(state, body.project, message, session_id, body.base_rev,
-                      body.annotations, body.selection, body.user_actions, body.refs),
+                      body.annotations, body.selection, body.user_actions, body.refs, body.workbench),
                 daemon=True,
                 name=f"tsov-agent-{session_id[-8:]}",
             ).start()

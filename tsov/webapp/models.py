@@ -148,6 +148,7 @@ class ChatIn(BaseModel):
     # M-V3（交互闭环）：人工标注确定性先行（最高优先级、不走 LLM）+ 选区上下文（「这里/这段」指代）
     annotations: list[dict] | None = None
     selection: dict | None = None
+    workbench: dict | None = None
     # 批B B1-4：用户手动操作摘要（自上次对话以来；回流进 agent 上下文）
     user_actions: list[str] | None = None
     # v0.2 批D（P6）：对象引用（拖入对话栏的寻址载荷；发送时后端现场解析，additive）

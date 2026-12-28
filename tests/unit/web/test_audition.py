@@ -43,12 +43,14 @@ def test_audition_end_to_end(tmp_path):
     with TestClient(app) as client:
         result = client.post(url + "/audition", json={}).json()
         print("auto", result)
+        assert result["history"]["source"] == "user"
         assert [(c["start"], c["end"]) for c in result["clips"]] == [(1, 3.5), (11, 13.5)]
         assert result["duration"] == 5
         for clip in result["clips"]:
             assert client.get(clip["url"]).content[:4] == b"RIFF"
         _, control = specs(lambda _, data: state.workbench("demo", data))
         solo = json.loads(control.handler({"action": "audition", "tracks": [0], "ranges": [[2, 2.5]]}))
+        assert solo["history"]["source"] == "agent"
         audio, sr = sf.read(solo["clips"][0]["file"])
         print("solo", solo, np.max(abs(audio), axis=0))
         assert len(audio) == 2.5 * sr and np.max(abs(audio[:, 0])) > .001
@@ -58,6 +60,14 @@ def test_audition_end_to_end(tmp_path):
         print("full", full)
         assert full["duration"] == 16.5
         assert client.post(url + "/audition", json={"tracks": [2]}).status_code == 400
+        assert client.post(url + "/audition", json={"_source": "agent"}).status_code == 400
+        assert client.post(url + "/audition", json={"_exact": True, "ranges": [[1, 2]]}).status_code == 400
         assert client.get(url + "/audition/score.json").status_code == 404
         assert project.score.to_dict() == before and project.journal.cursor == 1
         assert not (project.root / "exports").exists()
+
+    # Reopen the service on the same project root: both sources remain searchable.
+    with TestClient(create_app(tmp_path)) as reopened:
+        history = reopened.get("/api/projects/demo/audition-history").json()
+        assert history["total"] == 3
+        assert {row["source"] for row in history["records"]} == {"user", "agent"}

@@ -27,15 +27,16 @@ def _score(volume: float = 0.8, notes: list[Note] | None = None, tempo: float = 
 
 
 def test_labels_cover_all_registered_tools():
-    """35 个基础工具及 2 个工作台会话工具均有标签和正确的读写分类。"""
-    from tsov.agent.workbench import specs
+    """基础工具、工作台控制及只读试听历史均有标签和正确的读写分类。"""
+    from tsov.agent.workbench import history_spec, specs
     reg = build_default_registry()
     assert len(reg.specs()) == 35
     for spec in specs(lambda _, data: data):
         reg.register(spec)
+    reg.register(history_spec(lambda _, data: data))
     names = {s.name for s in reg.specs()}
-    assert len(names) == 37
-    assert "workbench_status" in READ_TOOLS and "workbench_control" not in READ_TOOLS
+    assert len(names) == 38
+    assert {"workbench_status", "workbench_history"} <= READ_TOOLS and "workbench_control" not in READ_TOOLS
     assert {"set_automation", "manage_routing", "import_midi"} <= names
     assert names - set(TOOL_LABELS) == set(), f"缺标签：{sorted(names - set(TOOL_LABELS))}"
     assert READ_TOOLS <= names and SCORE_WRITING_TOOLS <= names

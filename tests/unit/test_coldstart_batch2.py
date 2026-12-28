@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
 import struct
 import time
 import wave
@@ -393,6 +394,17 @@ def test_b2_preview_snapshot_lifecycle_gc_and_export_hook(tmp_path, monkeypatch)
         assert d1["duration"] > 0.4
         snap_wav = proj.root / ".preview-cache" / "last-preview.wav"
         assert snap_wav.is_file()
+        history = client.get(f"/api/projects/{proj.name}/audition-history").json()
+        assert history["total"] == 1
+        user_preview = history["records"][0]
+        assert user_preview["source"] == "user" and user_preview["available"] is True
+        history_audio = client.get(user_preview["files"][0]["url"])
+        assert history_audio.status_code == 200
+        if shutil.which("ffmpeg"):
+            assert history_audio.headers["content-type"].startswith("audio/mp4")
+            assert user_preview["files"][0]["file"].endswith(".m4a")
+        else:
+            assert history_audio.headers["content-type"].startswith("audio/wav")
 
         audio_resp = client.get(f"/api/projects/{proj.name}/preview-snapshot/audio")
         assert audio_resp.status_code == 200
@@ -427,6 +439,8 @@ def test_b2_preview_snapshot_lifecycle_gc_and_export_hook(tmp_path, monkeypatch)
         assert exp.status_code == 200
         st_fresh_again = client.get(f"/api/projects/{proj.name}/preview-snapshot/status").json()
         assert st_fresh_again["state"] == "fresh"
+        # Formal high-precision export may refresh the replaceable snapshot, but does not enter audition history.
+        assert client.get(f"/api/projects/{proj.name}/audition-history").json()["total"] == 1
 
 
 # ---------------- 前端契约检验 ----------------
@@ -440,12 +454,15 @@ def test_frontend_b1_warmup_and_b2_preview_snapshot_contract():
     state_js = (_WEB_ROOT / "js" / "state.js").read_text(encoding="utf-8")
     snap_js = (_WEB_ROOT / "js" / "preview-snapshot.js").read_text(encoding="utf-8")
     main_js = (_WEB_ROOT / "js" / "main.js").read_text(encoding="utf-8")
+    history_js = (_WEB_ROOT / "js" / "audition-history.js").read_text(encoding="utf-8")
 
     for dom_id in (
         'id="live-warmup-pill"',
         'id="btn-preview-snapshot"',
         'id="btn-switch-live"',
         'id="mi-rebuild-snapshot"',
+        'id="mi-audition-history"',
+        'id="dlg-audition-history"',
     ):
         assert dom_id in html
 
@@ -455,6 +472,8 @@ def test_frontend_b1_warmup_and_b2_preview_snapshot_contract():
     assert "previewSnapshotStatus" in api_js
     assert "rebuildPreviewSnapshot" in api_js
     assert "previewSnapshotAudioUrl" in api_js
+    assert "auditionHistory" in api_js and "audition-history" in history_js
+    assert "auditionHistory.init(" in main_js
 
     for key in ("liveWarmup", "setLiveWarmup", "previewSnapshot", "setPreviewSnapshot", "playingSnapshot"):
         assert key in state_js

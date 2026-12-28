@@ -6,6 +6,7 @@ import copy
 import uuid
 
 from ...core.score import Bookmark, Bus, Score, Track, ensure_parts
+from .notes_parts import _new_part_id, _remap_part_link_tracks, _sync_parts
 from ..params import curve_specs
 from ._types import EditCommand
 
@@ -176,7 +177,17 @@ def _apply_move_track(score: Score, c: EditCommand) -> str | None:
         return f"move_track to 越界：{to}（0..{n - 1}）"
     if to == c.track:
         return None
+    from_i = c.track
     _dispatch_move(score, [c.track], to)
+    def remap(old_i: int):
+        if old_i == from_i:
+            return to
+        if from_i < to and from_i < old_i <= to:
+            return old_i - 1
+        if to <= old_i < from_i:
+            return old_i + 1
+        return old_i
+    _remap_part_link_tracks(score, remap)
     return None
 
 
@@ -199,7 +210,11 @@ def _apply_move_folder(score: Score, c: EditCommand) -> str | None:
         return f"move_folder to 非法：{v.get('to')!r}"
     if not (0 <= to <= rest_n):
         return f"move_folder to 越界：{to}（0..{rest_n}）"
+    old_tracks = list(score.tracks)
     _dispatch_move(score, idxs, to)
+    index_after = {id(track): i for i, track in enumerate(score.tracks)}
+    _remap_part_link_tracks(score, lambda old_i: index_after.get(id(old_tracks[old_i]))
+                            if 0 <= old_i < len(old_tracks) else None)
     return None
 
 
@@ -336,6 +351,9 @@ def _apply_remove_track(score: Score, c: EditCommand) -> str | None:
     name = track.name
     folder = getattr(track, "folder", "") or ""
     score.tracks.pop(c.track)
+    removed_i = c.track
+    _remap_part_link_tracks(score, lambda old_i: None if old_i == removed_i
+                            else (old_i if old_i < removed_i else old_i - 1))
     if score.bookmarks:
         folders_after = {t.folder for t in score.tracks if getattr(t, "folder", "")}
         score.bookmarks = [
@@ -503,6 +521,34 @@ def _apply_add_track(score: Score, c: EditCommand) -> str | None:
     if folder:
         tr.folder = folder[:64]
     score.tracks.insert(at, tr)
+    _remap_part_link_tracks(score, lambda old_i: old_i if old_i < at else old_i + 1)
     ensure_parts(score)  # S3.1：新轨也带默认 Part
+    return None
+
+
+def _apply_duplicate_track(score: Score, c: EditCommand) -> str | None:
+    """复制整轨（含 Part/音源/效果/道/混音）；副轨不继承冻结缓存或关联组。"""
+    source = score.tracks[c.track]
+    if str(getattr(source, "kind", "midi") or "midi") != "midi":
+        return "duplicate_track 目前只支持 MIDI 轨"
+    ensure_parts(score)
+    cloned = copy.deepcopy(source)
+    base = source.name or f"轨道 {c.track + 1}"
+    existing = {str(t.name) for t in score.tracks}
+    suffix = " copy"
+    name = base[:64 - len(suffix)] + suffix
+    number = 2
+    while name in existing:
+        suffix = f" copy {number}"
+        name = base[:64 - len(suffix)] + suffix
+        number += 1
+    cloned.name = name
+    cloned.freeze = None  # 冻结缓存归原轨所有；副本从音符和音源配置独立渲染。
+    for part in cloned.parts or []:
+        part.id = _new_part_id(cloned)
+    _sync_parts(cloned)
+    at = c.track + 1
+    score.tracks.insert(at, cloned)
+    _remap_part_link_tracks(score, lambda old_i: old_i if old_i < at else old_i + 1)
     return None
 

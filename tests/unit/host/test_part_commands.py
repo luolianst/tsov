@@ -25,8 +25,8 @@ def _score(track=None):
     return Score(title="t", tempo=120.0, tracks=[track or _track(parts=[])])
 
 
-def _batch(score, op, *, track=0, value):
-    batch = EditBatch(label=op).add(op, track=track, value=value)
+def _batch(score, op, *, track=0, index=None, value):
+    batch = EditBatch(label=op).add(op, track=track, index=index, value=value)
     return batch.apply(score)
 
 
@@ -145,6 +145,181 @@ def test_move_part_to_another_track():
     assert len(new.tracks[1].parts) == 1
     assert new.tracks[1].parts[0].start == 2.0
     assert new.tracks[1].notes[0].start == 2.0
+
+
+def test_copy_part_to_target_and_linked_note_edits_roundtrip():
+    source = _track(parts=[Part(id="pA", start=1.0, length=1.0,
+                                notes=[_note(0.1, 0.5, 60)])], name="src")
+    target = _track(parts=[], name="dst")
+    score = Score(title="t", tracks=[source, target])
+    copied, result = _batch(score, "copy_part", value={
+        "part": "pA", "target_track": 1, "start": 3.0, "linked": True,
+    })
+    assert result.ok, result.errors
+    assert copied.tracks[0].parts[0].start == 1.0
+    assert copied.tracks[1].parts[0].start == 3.0
+    assert copied.meta["part_link_groups"]
+
+    reopened = Score.from_dict(copied.to_dict())
+    edited, edit_result = _batch(reopened, "set_pitch", track=0, value=72, index=0)
+    assert edit_result.ok, edit_result.errors
+    assert edited.tracks[0].parts[0].notes[0].pitch_midi == 72
+    assert edited.tracks[1].parts[0].notes[0].pitch_midi == 72
+    assert edited.tracks[1].notes[0].pitch_midi == 72
+
+
+def test_linked_note_edit_rejects_frozen_or_missing_member_atomically():
+    source = _track(parts=[Part(id="pA", start=1.0, length=1.0,
+                                notes=[_note(0.1, 0.5, 60)])], name="src")
+    target = _track(parts=[Part(id="pB", start=2.0, length=1.0,
+                                notes=[_note(0.1, 0.5, 60)])], name="dst")
+    target.freeze = {"asset_id": "frozen"}
+    score = Score(title="t", tracks=[source, target], meta={
+        "part_link_groups": {"g-test": [{"track": 0, "part_id": "pA"},
+                                         {"track": 1, "part_id": "pB"}]},
+    })
+    rejected, result = _batch(score, "set_pitch", track=0, value=72, index=0)
+    assert not result.ok and any("已冻结" in error for error in result.errors)
+    assert rejected.tracks[0].parts[0].notes[0].pitch_midi == 60
+
+    target.freeze = None
+    broken = Score.from_dict(score.to_dict())
+    broken.tracks[1].parts.clear()
+    rejected2, result2 = _batch(broken, "set_pitch", track=0, value=72, index=0)
+    assert not result2.ok and any("关联失效" in error for error in result2.errors)
+    assert rejected2.tracks[0].parts[0].notes[0].pitch_midi == 60
+
+
+def test_part_link_indices_follow_track_insert_move_and_remove():
+    source = _track(parts=[Part(id="pA", start=0.0, length=1.0,
+                                notes=[_note(0.1, 0.5, 60)])], name="src")
+    middle = _track(parts=[], name="middle")
+    target = _track(parts=[Part(id="pB", start=2.0, length=1.0,
+                                notes=[_note(0.1, 0.5, 60)])], name="dst")
+    score = Score(title="t", tracks=[source, middle, target], meta={
+        "part_link_groups": {"g-test": [{"track": 0, "part_id": "pA"},
+                                         {"track": 2, "part_id": "pB"}]},
+    })
+    inserted, add_result = _batch(score, "add_track", value={"name": "new", "at": 0})
+    assert add_result.ok, add_result.errors
+    assert inserted.meta["part_link_groups"]["g-test"] == [
+        {"track": 1, "part_id": "pA"}, {"track": 3, "part_id": "pB"}]
+    moved, move_result = _batch(inserted, "move_track", track=3, value={"to": 0})
+    assert move_result.ok, move_result.errors
+    assert moved.meta["part_link_groups"]["g-test"] == [
+        {"track": 2, "part_id": "pA"}, {"track": 0, "part_id": "pB"}]
+    removed, remove_result = _batch(moved, "remove_track", track=0, value={})
+    assert remove_result.ok, remove_result.errors
+    assert "part_link_groups" not in removed.meta
+
+
+def test_duplicate_track_keeps_existing_link_group_on_original_parts_only():
+    source = _track(parts=[Part(id="pA", start=0.0, length=1.0,
+                                notes=[_note(0.1, 0.5, 60)])], name="src")
+    target = _track(parts=[Part(id="pB", start=2.0, length=1.0,
+                                notes=[_note(0.1, 0.5, 60)])], name="dst")
+    score = Score(title="t", tracks=[source, target], meta={
+        "part_link_groups": {"g-test": [{"track": 0, "part_id": "pA"},
+                                         {"track": 1, "part_id": "pB"}]},
+    })
+    copied, copy_result = _batch(score, "duplicate_track", track=0, value={})
+    assert copy_result.ok, copy_result.errors
+    group = copied.meta["part_link_groups"]["g-test"]
+    assert group == [{"track": 0, "part_id": "pA"}, {"track": 2, "part_id": "pB"}]
+    clone_id = copied.tracks[1].parts[0].id
+    assert clone_id not in {member["part_id"] for member in group}
+
+    changed_clone, edit_result = _batch(copied, "set_pitch", track=1, index=0, value=72)
+    assert edit_result.ok, edit_result.errors
+    assert changed_clone.tracks[0].parts[0].notes[0].pitch_midi == 60
+    assert changed_clone.tracks[1].parts[0].notes[0].pitch_midi == 72
+    assert changed_clone.tracks[2].parts[0].notes[0].pitch_midi == 60
+
+
+def test_part_scoped_add_note_uses_selected_overlapping_empty_part():
+    score = _score(_track(parts=[
+        Part(id="pA", start=0.0, length=3.0, notes=[]),
+        Part(id="pB", start=1.0, length=2.0, notes=[]),
+    ]))
+    new, result = _batch(score, "add", value={
+        "part": "pA", "pitch_midi": 64, "start": 1.25, "end": 1.5,
+    })
+    assert result.ok, result.errors
+    assert [(n.start, n.end, n.pitch_midi) for n in new.tracks[0].parts[0].notes] == [(1.25, 1.5, 64)]
+    assert new.tracks[0].parts[1].notes == []
+    assert len(new.tracks[0].notes) == 1
+
+
+def test_split_and_merge_parts_preserve_crossing_notes():
+    score = _score(_track(parts=[Part(id="pA", start=1.0, length=2.0, notes=[
+        _note(0.2, 0.8, 60), _note(0.8, 1.5, 62), _note(1.4, 1.8, 64),
+    ])]))
+    split, split_result = _batch(score, "split_part", value={"part": "pA", "at": 2.0})
+    assert split_result.ok, split_result.errors
+    assert len(split.tracks[0].parts) == 2
+    left, right = split.tracks[0].parts
+    assert (left.start, left.length) == (1.0, 1.0)
+    assert (right.start, right.length) == (2.0, 1.0)
+    assert [(n.start, n.end, n.pitch_midi) for n in left.notes] == [
+        (0.2, 0.8, 60), (0.8, 1.5, 62)]
+    assert [(n.start, n.end, n.pitch_midi) for n in right.notes] == [
+        (0.4, 0.8, 64)]
+
+    merged, merge_result = _batch(split, "merge_parts", value={
+        "parts": [left.id, right.id], "keep_part": left.id,
+    })
+    assert merge_result.ok, merge_result.errors
+    assert len(merged.tracks[0].parts) == 1
+    part = merged.tracks[0].parts[0]
+    assert (part.start, part.length) == (1.0, 2.0)
+    assert [(n.start, n.end, n.pitch_midi) for n in part.notes] == [
+        (0.2, 0.8, 60), (0.8, 1.5, 62), (1.4, 1.8, 64)]
+
+
+def test_merge_parts_keeps_independent_adjacent_same_pitch_notes():
+    score = _score(_track(parts=[
+        Part(id="pA", start=0.0, length=1.0, notes=[_note(0.0, 0.5, 60)]),
+        Part(id="pB", start=1.0, length=1.0, notes=[_note(0.0, 0.5, 60)]),
+    ]))
+    merged, result = _batch(score, "merge_parts", value={"parts": ["pA", "pB"]})
+    assert result.ok, result.errors
+    notes = merged.tracks[0].parts[0].notes
+    assert [(n.start, n.end, n.pitch_midi) for n in notes] == [
+        (0.0, 0.5, 60), (1.0, 1.5, 60)]
+
+
+def test_duplicate_track_clones_parts_and_instrument_without_shared_mutation():
+    source = _track(parts=[Part(id="pA", start=1.0, length=1.0,
+                                notes=[_note(0.1, 0.5, 60)])], name="src")
+    source.instrument.program = "vst3:plugin"
+    source.instrument.preset = {"kind": "state", "path": "state/source.state"}
+    source.instrument.params = {"cutoff": 0.4}
+    score = Score(title="t", tracks=[source])
+    cloned, result = _batch(score, "duplicate_track", value={})
+    assert result.ok, result.errors
+    assert len(cloned.tracks) == 2
+    duplicate = cloned.tracks[1]
+    assert duplicate.parts[0].id != source.parts[0].id
+    assert duplicate.parts[0].start == source.parts[0].start
+    assert duplicate.instrument.program == source.instrument.program
+    assert duplicate.instrument.preset == source.instrument.preset
+    assert duplicate.instrument.params == source.instrument.params
+    duplicate.instrument.params["cutoff"] = 0.9
+    duplicate.parts[0].notes[0].pitch_midi = 70
+    assert cloned.tracks[0].instrument.params["cutoff"] == 0.4
+    assert cloned.tracks[0].parts[0].notes[0].pitch_midi == 60
+
+
+def test_grouped_part_move_rejects_all_on_invalid_destination():
+    score = _score(_track(parts=[Part(id="a", start=1, length=1, notes=[]),
+                                 Part(id="b", start=3, length=1, notes=[])]))
+    original = score.to_dict()
+    result, receipt = (EditBatch("move group")
+                       .add("move_part", track=0, value={"part": "a", "start": 2})
+                       .add("move_part", track=0, value={"part": "b", "start": -1})
+                       .apply(score))
+    assert not receipt.ok and receipt.applied == 0
+    assert result.to_dict() == score.to_dict() == original
 
 
 def test_part_ops_undo_redo_roundtrip(tmp_path):

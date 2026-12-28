@@ -602,9 +602,14 @@ def test_workbench_readonly_and_control(tmp_path, monkeypatch):
         async with _client(ProjectStore(tmp_path, allow_write=write)) as c:
             names = {t.name for t in (await c.list_tools()).tools}
             assert ("workbench_control" in names) == write
+            assert ("note_selection" in names) == write
+            assert ("compare_tracks" in names) == write
             assert "workbench_status" in names
+            assert "workbench_history" in names
             status = await c.call_tool("workbench_status", {"project": "demo"})
             assert not status.is_error
+            history = await c.call_tool("workbench_history", {"project": "demo", "source": "agent"})
+            assert not history.is_error
             spoof = await c.call_tool("workbench_status", {"project": "demo", "action": "play"})
             assert spoof.is_error
             result = await c.call_tool("workbench_control", {"project": "demo", "action": "play_range",
@@ -613,7 +618,46 @@ def test_workbench_readonly_and_control(tmp_path, monkeypatch):
 
     asyncio.run(case(False))
     asyncio.run(case(True))
-    assert [c["action"] for c in calls] == ["status", "status", "play_range"]
+    assert [c["action"] for c in calls] == ["status", "audition_history", "status", "audition_history", "play_range"]
+
+
+def test_selection_and_track_compare_via_workbench(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from tsov.agent import tools_compose
+    from tsov.host import Project
+    from tsov.web import create_app
+
+    output = tmp_path / "output"
+    Project.create("demo", Score(tempo=120, tracks=[
+        Track(name="piano", notes=[Note(.5, 1, 60, 261.63)]),
+        Track(name="strings", notes=[Note(.5, 1, 64, 329.63)])]), parent=output)
+    app = create_app(output)
+    monkeypatch.setenv("TSOV_WEB_URL", "http://127.0.0.1:8790")
+    monkeypatch.delenv("TSOV_MCP_DISABLE_LIVE_PROXY", raising=False)
+    with TestClient(app) as web:
+        def local(url, **kw):
+            assert url.endswith("/api/projects/demo/workbench")
+            r = web.post("/api/projects/demo/workbench", json=kw["payload"])
+            if not r.is_success:
+                raise ValueError(r.text)
+            return r.json()
+        monkeypatch.setattr(tools_compose, "_live_json_request", local)
+        async def case():
+            async with _client(ProjectStore(tmp_path, allow_write=True, web_guard="off")) as client:
+                async def invoke(tool, **kw):
+                    r = await client.call_tool(tool, {"project":"demo", **kw})
+                    assert not r.is_error, r.content
+                    return json.loads(r.content[0].text)
+                sel = await invoke("note_selection", operation="select_notes", tracks=[0,1], bars=[1,1])
+                edit = await invoke("note_selection", operation="edit_notes", handle=sel["handle"],
+                                    beats=-.5, velocity=.3)
+                diff = await invoke("compare_tracks", action="compare", seq=edit["seq"])
+                assert [r["track"] for r in diff["tracks"]] == [0,1]
+                await invoke("compare_tracks", action="restore_track", track=1,
+                             seq=diff["seq"], token=diff["token"])
+                p = app.state.tsov.get_project("demo")
+                assert [t.notes[0].start for t in p.score.tracks] == [.25,.5]
+        asyncio.run(case())
 
 
 def test_context_handoff_and_explicit_closeout(tmp_path, monkeypatch):
@@ -677,6 +721,10 @@ def test_context_handoff_and_explicit_closeout(tmp_path, monkeypatch):
                 await change(two, {**confirm, "confirmed": False}, fail=True)
                 assert not global_md.exists()
                 assert (await change(two, {**confirm, "confirmed": True}))["saved"]
+                other = await two.call_tool("project_context", {"project": "b", "include_preferences": True})
+                shared = json.loads(other.content[0].text)
+                assert shared["host_preferences"] == ["导出前核对峰值"]
+                assert not shared["project_md"]
                 old = global_md.read_bytes()
                 await change(two, {**confirm, "confirmed": True}, fail=True)
                 assert not (await change(two, {**base, "action": "closeout"}))["candidates"]

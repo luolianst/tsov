@@ -21,11 +21,20 @@ def project_state(proj: Project) -> dict:
 
 
 def _score_state(proj: Project) -> dict:
+    # A revision alone can repeat after an external reload replaces the Project
+    # object. Pair it with the on-disk mtime so stale browser targets never
+    # become current by coincidence.
+    project_rev = int(getattr(proj, "_rev", 0) or 0)
+    disk_mtime = int(getattr(proj, "_disk_mtime", 0) or 0)
     return {
         "project": proj.name,
+        "project_rev": project_rev,
+        "project_version": f"{disk_mtime}:{project_rev}",
         "score": proj.score.to_dict(),
         "selection": {"track": 0, "indices": []},  # 选择集是前端所有，后端只回默认值
         "history": {"can_undo": proj.can_undo, "can_redo": proj.can_redo},
+        "comparison_seq": next((e["seq"] for e in reversed(proj.journal.entries[:proj.journal.cursor])
+                                if not e.get("stale")), None),
         "summary": proj.summary(),
         # M-V8 E6：总时长（含音频 clip 尾 +1s 释放；前端 fit/时长显示用——音频轨一等公民）
         "duration": score_duration(proj.score, proj.root),

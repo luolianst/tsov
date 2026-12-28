@@ -31,18 +31,23 @@ _PROJECT_PROP = {"type": "string", "description": "工程名（output/ 下的目
 # 会话层（MCP 自有工具）：(名, 级[ R 常开 / B 需 --allow-write], 描述, schema)
 SESSION_TOOL_DEFS = [
     (
-        "project_context", "R", "接手前读取本工程 agents.md 原话、历史和版本。只返回本曲。",
+        "project_context", "R", "接手前读取本工程 agents.md 原话、历史和版本。"
+        "需要跨曲偏好时传 include_preferences=true，冲突时以本曲为准。",
         {"type": "object", "additionalProperties": False,
-         "properties": {"project": _PROJECT_PROP}, "required": ["project"]},
+         "properties": {"project": _PROJECT_PROP, "include_preferences": {"type": "boolean"}},
+         "required": ["project"]},
     ),
     (
         "update_project_context", "B",
         "先读 project_context。append 追加单行历史，source 写来源，保留旧决定及变更理由。"
-        "sync 刷新本曲摘要。仅显式收尾时 closeout 列已确认偏好候选，创作者逐项同意后 confirm 写全局。",
+        "本曲偏好推断用 inferred，跨曲候选用 candidate，创作中不打断。sync 刷新摘要。"
+        "仅收尾时 closeout 集中展示，逐条取得同意后 confirm 传 candidates 和 confirmed=true。"
+        "明显切换编曲方向前先 direction，text 为当前方向简称。留档失败需告知，小改无需留档。",
         {"type": "object", "additionalProperties": False, "required": ["project", "version", "action"],
          "properties": {"project": _PROJECT_PROP, "version": {"type": "string"},
-                        "action": {"type": "string", "enum": ["append", "sync", "closeout", "confirm"]},
-                        "kind": {"type": "string", "enum": ["intent", "proposal", "decision", "applied", "preference"]},
+                        "action": {"type": "string", "enum": ["append", "sync", "closeout", "confirm", "direction"]},
+                        "kind": {"type": "string", "enum": ["intent", "proposal", "decision", "applied", "preference", "inferred", "candidate"]},
+                        "candidates": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": True},
                         "source": {"type": "string"}, "text": {"type": "string"},
                         "candidate": {"type": "string"}, "confirmed": {"type": "boolean"}}},
     ),
@@ -214,9 +219,18 @@ def build_server(store: ProjectStore) -> Server:
     from ..core.score import Score
 
     registry = build_default_registry()
-    from ..agent.workbench import remote, specs
+    from ..agent.workbench import history_spec, remote, specs
     workbench = {s.name: s for s in specs(lambda p, a: remote(store, p, a), external=True)
-                 if store.allow_write or s.name == "workbench_status"}
+                 if store.allow_write or s.name in ("workbench_status", "workbench_history")}
+    history = history_spec(lambda p, a: remote(store, p, a), external=True)
+    workbench[history.name] = history
+    if store.allow_write:
+        from ..agent.workbench import comparison_spec
+        from ..agent.selection import selection_spec
+        edit = selection_spec(lambda p, a: remote(store, p, a), external=True)
+        workbench[edit.name] = edit
+        spec = comparison_spec(lambda p, a: remote(store, p, a), external=True)
+        workbench[spec.name] = spec
     enabled: list[str] = list(READ_REGISTRY_TOOLS)
     if store.allow_write:
         enabled += list(WRITE_REGISTRY_TOOLS) + list(HEAVY_REGISTRY_TOOLS)
@@ -258,7 +272,10 @@ def build_server(store: ProjectStore) -> Server:
             from .. import agents
             root = store.project_root(nm)
             if name == "project_context":
-                return _dump(agents.context_read(root))
+                context = agents.context_read(root)
+                if args.get("include_preferences") is True:
+                    context["host_preferences"] = agents.preference_lines(store.repo_root / agents.USER_FILE)
+                return _dump(context)
             store.web_guard_note()
             with store.write_lock(nm):
                 return _dump(agents.context_action(store.get_project(nm),
@@ -653,6 +670,8 @@ def build_server(store: ProjectStore) -> Server:
             "工程 = 仓库 output/ 下含 score.json 的目录。接口为 Experimental（契约："
             "docs/tasks/v0.2/MCP接口-契约-2026-10-12.md）。写操作默认关闭（--allow-write 开启）；"
             "写工具以工程名（name）寻址，改动经命令层落定（快照窗口可 undo/redo）。"
+            "先读 project_context。归纳本曲偏好用 update_project_context，跨曲候选仅收尾统一确认。"
+            "切换编曲方向前用 direction 收藏当前方案，微调无需收藏。"
         ),
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,

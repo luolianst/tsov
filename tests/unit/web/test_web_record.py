@@ -44,7 +44,7 @@ def env(monkeypatch):
         rmtree_force(d)
 
 
-def _score_payload():
+def _score_payload(notes=None):
     return {
         "title": "t",
         "tempo": 120.0,
@@ -53,15 +53,15 @@ def _score_payload():
             {
                 "name": "melody",
                 "instrument": {"backend": "fluidsynth", "program": "piano", "volume": 0.8, "effects": []},
-                "notes": [],
+                "notes": list(notes or []),
             }
         ],
         "meta": {},
     }
 
 
-def _make_project(env, name="p1"):
-    r = env["client"].post("/api/projects", json={"name": name, "score": _score_payload()})
+def _make_project(env, name="p1", notes=None, score=None):
+    r = env["client"].post("/api/projects", json={"name": name, "score": score or _score_payload(notes)})
     assert r.status_code == 200 and r.json()["ok"] is True
     return name
 
@@ -176,7 +176,10 @@ def test_workbench_recording_and_selection(env):
     from tsov.agent.workbench import specs
 
     _fake_record(env["monkeypatch"])
-    name = _make_project(env)
+    name = _make_project(env, notes=[
+        {"start": 0.0, "end": 0.5, "pitch_midi": 60, "pitch_hz": 261.63},
+        {"start": 0.5, "end": 1.0, "pitch_midi": 62, "pitch_hz": 293.66},
+    ])
     state = env["app"].state.tsov
     url = f"/api/projects/{name}/workbench"
     client = env["client"]
@@ -195,6 +198,101 @@ def test_workbench_recording_and_selection(env):
     assert result.json()["added"]
     assert len(state.get_project(name).score.tracks) == 2
     assert '"recording": false' in status.handler({})
+
+
+def test_workbench_status_snapshot_details_and_version_guard(env):
+    from tsov.agent.workbench import specs
+
+    note = {"start": 0.25, "end": 0.75, "pitch_midi": 64, "pitch_hz": 329.63, "velocity": 0.7}
+    payload = _score_payload([note])
+    payload["tracks"][0]["name"] = "lead"
+    payload["tracks"][0]["parts"] = [{"id": "part-a", "start": 0.0, "length": 2.0, "notes": [note]}]
+    name = _make_project(env, score=payload)
+    state = env["app"].state.tsov
+    project = state.get_project(name)
+    version = f"{project._disk_mtime}:{project._rev}"
+    report = {
+        "client_id": "window-one", "project_revision": project._rev, "project_version": version,
+        "selected_track": 0, "selected_tracks": [0], "selection": {"track": 0, "indices": [0]},
+        "part_selection": {"project": name, "track": 0, "ids": ["part-a"], "primary_id": "part-a",
+                            "content_version": "p1-test", "project_revision": project._rev,
+                            "project_version": version},
+        "playhead": 1.25, "playing": False, "loop": {"start": 0.0, "end": 4.0}, "loop_on": True,
+        "visible_range": {"start": 0.0, "end": 8.0}, "view": {"pxPerSec": 90},
+        "view_mode": "single", "single_track": 0, "tool": "smart",
+    }
+    assert env["client"].post(f"/api/projects/{name}/workbench/selection", json=report).status_code == 200
+    status, _ = specs(lambda _, data: state.workbench(name, data))
+    actual = __import__("json").loads(status.handler({"include": ["loop", "view", "edit_mode", "notes",
+                                                                     "automation", "instrument"]}))
+    assert actual["available"] and actual["project"] == name
+    assert actual["selected_track"] == {"index": 0, "name": "lead"}
+    assert actual["playhead"]["seconds"] == 1.25
+    assert actual["selection"]["indices"] == [0]
+    assert actual["selection"]["parts"]["ids"] == ["part-a"]
+    assert actual["notes"][0]["pitch_midi"] == 64
+    assert actual["selected_parts"][0]["id"] == "part-a"
+    assert actual["loop"] == {"enabled": True, "range": {"start": 0.0, "end": 4.0}}
+    assert actual["view"]["visible_range"] == {"start": 0.0, "end": 8.0}
+    assert actual["edit_mode"]["view"] == "single"
+    assert actual["instrument"]["program"] == "piano"
+
+    from tsov.host.command import EditBatch
+    project.apply_batch(EditBatch().add("set_tempo", value={"tempo": 130}))
+    stale = __import__("json").loads(status.handler({}))
+    assert stale["available"] is False and stale["reason"] == "stale_workbench_state"
+
+
+def test_workbench_status_rejects_ambiguous_windows(env):
+    from tsov.agent.workbench import specs
+
+    name = _make_project(env)
+    state = env["app"].state.tsov
+    project = state.get_project(name)
+    version = f"{project._disk_mtime}:{project._rev}"
+    base = {"project_revision": project._rev, "project_version": version,
+            "selected_track": 0, "selected_tracks": [0], "selection": {"track": 0, "indices": []}}
+    for client_id in ("window-one", "window-two"):
+        assert env["client"].post(f"/api/projects/{name}/workbench/selection",
+                                  json={"client_id": client_id, **base}).status_code == 200
+    status, _ = specs(lambda _, data: state.workbench(name, data))
+    actual = __import__("json").loads(status.handler({}))
+    assert actual["available"] is False and actual["reason"] == "multiple_workbenches"
+
+
+def test_workbench_status_unavailable_without_active_window(env):
+    from tsov.agent.workbench import specs
+
+    name = _make_project(env)
+    state = env["app"].state.tsov
+    status, _ = specs(lambda _, data: state.workbench(name, data))
+    actual = __import__("json").loads(status.handler({}))
+    assert actual["available"] is False and actual["reason"] == "no_active_workbench"
+
+
+def test_workbench_highlight_notes_requires_current_version_and_only_publishes_ui_event(env):
+    import copy
+    import pytest
+    from fastapi import HTTPException
+
+    name = _make_project(env, notes=[{"start": 0.0, "end": 0.5, "pitch_midi": 60, "pitch_hz": 261.63}])
+    state = env["app"].state.tsov
+    project = state.get_project(name)
+    version = f"{project._disk_mtime}:{project._rev}"
+    before = copy.deepcopy(project.score.to_dict())
+    events = []
+    env["monkeypatch"].setattr(state.bus, "publish", lambda *args: events.append(args))
+
+    result = state.workbench(name, {"action": "highlight_notes", "track": 0, "indices": [0],
+                                    "project_version": version})
+    assert result["ok"] and result["indices"] == [0]
+    assert events == [(name, "highlight_notes", {"project": name, "project_version": version,
+                                                  "track": 0, "indices": [0]})]
+    assert project.score.to_dict() == before
+    with pytest.raises(HTTPException) as error:
+        state.workbench(name, {"action": "highlight_notes", "track": 0, "indices": [0],
+                               "project_version": "stale"})
+    assert error.value.status_code == 409
 
 
 @pytest.mark.parametrize("failure", [PermissionError("denied"), OSError("disconnected")])
