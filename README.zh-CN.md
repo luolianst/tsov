@@ -10,6 +10,8 @@
 
 [`v0.3.1`](https://github.com/luolianst/tsov/releases/tag/v0.3.1)　`Windows x64`　`430 MiB`　[`AGPL-3.0`](LICENSE)
 
+**[v0.3.2 源码](https://github.com/luolianst/tsov/tree/v0.3.2)** 修复了插件状态跨工程覆盖、采样轨静音缓存复用和工程列表更新滞后。Windows 便携包仍为 v0.3.1，计划在 v0.4 更新。
+
 试听示例、编辑音符和导出 MIDI 无需 API 密钥。想一起编曲？[配置内置对话](#和-agent-一起编曲) 或 [接入外部 Agent](#接入外部-agent)。
 
 <!-- workspace-demo -->
