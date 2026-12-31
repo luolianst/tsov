@@ -39,4 +39,12 @@ status = {mode: 'worker', open: false, state_path: 'fx.state'};
 await poll();
 assert.deepEqual(saved[1], ['A', 'effect', 1, 3, 'fx.state']);
 assert.equal(poll, null);
-console.log('PASS owner, reused window id, failed save, offline effect slot');
+// An acknowledged request can fail later. Never sync the intended save path.
+status = {mode: 'worker', open: true};
+await openPluginEditor(0);
+status = {mode: 'worker', open: false, state_path: 'stale.state', editor_error: 'window failed'};
+await poll();
+assert.match(store.toast, /window failed/);
+assert.equal(saved.length, 2);
+assert.equal(poll, null);
+console.log('PASS owner, reused window id, failed save, offline effect slot, post-ack failure');
