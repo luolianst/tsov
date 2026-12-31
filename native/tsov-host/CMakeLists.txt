@@ -59,6 +59,10 @@ include(CTest)
 if(BUILD_TESTING)
     add_test(NAME tsov_host_selftest_null
              COMMAND tsov_host --selftest --device null)
+    # The selftest locates the bundled FluidSynth DLL and SF2 bank relative
+    # to the repository root, as does the normal Python host launcher.
+    set_tests_properties(tsov_host_selftest_null PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../..")
     add_test(NAME tsov_host_null_engine
              COMMAND tsov_host --run --device null --duration 0.2 --tone 440 --sample-rate 48000 --block-size 128)
 endif()

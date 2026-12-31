@@ -14,6 +14,29 @@ tsov/.venv/Scripts/cmake.exe -S native/tsov-host -B native/tsov-host/build \
 tsov/.venv/Scripts/cmake.exe --build native/tsov-host/build --config Release
 ```
 
+在 Windows 上直接链接到正式的 `build/bin/Release`。先确认宿主已退出，避免用临时目录里的 exe 覆盖正式文件。临时副本可能继承低完整性标签，即使 SHA-256 相同，Kontakt 初始化也可能失败。用仓库虚拟环境执行以下检查。
+
+```powershell
+tsov/.venv/Scripts/python.exe -m pytest -q tests/unit/live/test_host_integrity.py
+```
+
+在装有 Kontakt 的机器上，还需用隔离工程验证空实例开关窗和已加载乐器的非零电平。仅凭 `mix=ok` 无法判断是否出声。详见 ADR-0099。
+
+## 混合核心调度
+
+Windows x64 单处理器组且有至少两个可用性能核时，宿主按物理核分配工作线程。重轨超过性能核容量时，自动按上一块耗时启用同核第二线程。设备回调与挂载插件导出共用调度器，离线渲染期间工作线程使用普通优先级。其它拓扑沿用原有线程池。
+
+启动宿主前可设置以下进程环境变量。已加载的实例要等下次启动才会读取。
+
+| 变量 | 用途 |
+|---|---|
+| `TSOV_RENDER_POLICY=auto` | 默认策略，允许按需使用 SMT |
+| `TSOV_RENDER_POLICY=physical` | 只用每个性能核的一个渲染线程 |
+| `TSOV_RENDER_POLICY=legacy` | 使用原来的最多四个辅助线程，交给系统调度 |
+| `TSOV_RENDER_STATS=1` | 通过 `state.scheduler.live` 和 `bounce` 读取累计块数、超时块数、总微秒数及每个逻辑处理器的轨道任务起点数 |
+
+`starts` 统计任务进入轨道处理阶段的位置，包括随后因静音等原因跳过的任务。它不衡量 CPU 时间。回归用例见 `tests/unit/live/test_render_schedule.py`。
+
 ## 冒烟
 
 ```bash

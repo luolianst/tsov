@@ -8,9 +8,71 @@
 #include <limits>
 #include <thread>
 #include <unordered_set>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace
 {
+// Control thread only. One mask per physical core, including allowed SMT siblings.
+std::vector<uint64_t> findPerformanceCores()
+{
+    std::vector<uint64_t> cores;
+#if defined(_WIN64)
+    DWORD_PTR allowed = 0, system = 0;
+    DWORD bytes = 0;
+    if (GetActiveProcessorGroupCount() != 1
+        || ! GetProcessAffinityMask(GetCurrentProcess(), &allowed, &system))
+        return {};
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
+    if (! bytes) return {};
+    std::vector<uint8_t> data(bytes);
+    auto* first = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(data.data());
+    if (! GetLogicalProcessorInformationEx(RelationProcessorCore, first, &bytes)) return {};
+    int highest = -1, lowest = 256;
+    for (DWORD offset = 0; offset < bytes;)
+    {
+        auto* item = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(data.data() + offset);
+        if (! item->Size || item->Size > bytes - offset) return {};
+        offset += item->Size;
+        const auto& p = item->Processor;
+        if (p.GroupCount != 1 || p.GroupMask[0].Group != 0) return {};
+        const int level = p.EfficiencyClass;
+        lowest = std::min(lowest, level);
+        if (level > highest)
+        {
+            highest = level;
+            cores.clear();
+        }
+        const auto mask = p.GroupMask[0].Mask & allowed;
+        if (mask && level == highest && cores.size() < 16) cores.push_back(mask);
+    }
+    if (lowest == highest || cores.size() < 2) return {};
+#endif
+    return cores;
+}
+
+// Audio device and bounce threads belong to the caller. Restore on every exit.
+struct ScopedRenderCore
+{
+#if defined(_WIN64)
+    DWORD_PTR previous = 0;
+    explicit ScopedRenderCore(uint64_t mask)
+    {
+        if (mask) previous = SetThreadAffinityMask(GetCurrentThread(), mask);
+    }
+    ~ScopedRenderCore()
+    {
+        if (previous) SetThreadAffinityMask(GetCurrentThread(), previous);
+    }
+#else
+    explicit ScopedRenderCore(uint64_t) {}
+#endif
+};
+
 double chooseSampleRate(const juce::Array<double>& rates, double requested)
 {
     if (rates.isEmpty() || rates.contains(requested))
@@ -172,6 +234,14 @@ MixEngine::PluginPinGuard::~PluginPinGuard()
 
 MixEngine::MixEngine()
 {
+    const auto policy = juce::SystemStats::getEnvironmentVariable("TSOV_RENDER_POLICY", "");
+    if (policy != "legacy")
+        performanceCores = findPerformanceCores();
+    if (policy != "physical")
+        for (auto mask : performanceCores)
+            if ((mask & (mask - 1)) != 0)
+                helperCores.push_back(mask);
+    measureSchedule = juce::SystemStats::getEnvironmentVariable("TSOV_RENDER_STATS", "") == "1";
     activeSnapshot = std::make_shared<const GraphSnapshot>();
     startRenderWorkerPool();
 }
@@ -189,20 +259,31 @@ void MixEngine::startRenderWorkerPool()
 
     stopRenderWorkers.store(false, std::memory_order_release);
     const auto hardwareThreads = (int) std::thread::hardware_concurrency();
-    const auto workerCount = juce::jlimit(0, 4, hardwareThreads - 1);
+    const auto workerCount = performanceCores.empty()
+        ? juce::jlimit(0, 4, hardwareThreads - 1)
+        : (int) (performanceCores.size() + helperCores.size()) - 1;
     renderWorkers.reserve((size_t) workerCount);
     try
     {
         for (int i = 0; i < workerCount; ++i)
-            renderWorkers.emplace_back([this]
+            renderWorkers.emplace_back([this, i]
             {
-                renderWorkerLoop();
+                const auto index = (size_t) i + 1;
+                const bool helper = ! performanceCores.empty() && index >= performanceCores.size();
+                const auto mask = helper ? helperCores[index - performanceCores.size()]
+                                : performanceCores.empty() ? 0 : performanceCores[index];
+                ScopedRenderCore core(mask);
+                renderWorkerLoop(helper);
             });
     }
     catch (...)
     {
-        stopRenderWorkers.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(renderWorkerMutex);
+            stopRenderWorkers.store(true, std::memory_order_release);
+        }
         renderWorkerCv.notify_all();
+        helperCv.notify_all();
         for (auto& worker : renderWorkers)
             if (worker.joinable())
                 worker.join();
@@ -218,8 +299,12 @@ void MixEngine::stopRenderWorkerPool()
     if (! renderWorkersStarted.exchange(false, std::memory_order_acq_rel))
         return;
 
-    stopRenderWorkers.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(renderWorkerMutex);
+        stopRenderWorkers.store(true, std::memory_order_release);
+    }
     renderWorkerCv.notify_all();
+    helperCv.notify_all();
     for (auto& worker : renderWorkers)
         if (worker.joinable())
             worker.join();
@@ -227,30 +312,43 @@ void MixEngine::stopRenderWorkerPool()
     stopRenderWorkers.store(false, std::memory_order_release);
 }
 
-void MixEngine::renderWorkerLoop()
+void MixEngine::renderWorkerLoop(bool helper)
 {
-    auto observedGeneration =
-        jobGeneration.load(std::memory_order_acquire);
+#if defined(_WIN64)
+    bool elevated = false;
+#endif
+    auto& ready = helper ? helperCv : renderWorkerCv;
+    auto& published = helper ? helperGeneration : jobGeneration;
+    auto observedGeneration = published.load(std::memory_order_acquire);
     for (;;)
     {
         {
             std::unique_lock<std::mutex> lock(renderWorkerMutex);
-            renderWorkerCv.wait(lock, [this, observedGeneration]
+            ready.wait(lock, [this, &published, observedGeneration]
             {
                 return stopRenderWorkers.load(std::memory_order_acquire)
-                    || jobGeneration.load(std::memory_order_acquire) != observedGeneration;
+                    || published.load(std::memory_order_acquire) != observedGeneration;
             });
             if (stopRenderWorkers.load(std::memory_order_acquire))
                 return;
-            observedGeneration = jobGeneration.load(std::memory_order_acquire);
+            observedGeneration = published.load(std::memory_order_acquire);
         }
 
+#if defined(_WIN64)
+        // Only dedicated workers. Never change the device or UI thread's priority.
+        // A late worker may see a newer generation, so use independent atomic state.
+        const bool realtime = workerRealtime.load(std::memory_order_relaxed);
+        if (! performanceCores.empty() && realtime != elevated
+            && SetThreadPriority(GetCurrentThread(),
+                                 realtime ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_NORMAL))
+            elevated = realtime;
+#endif
         juce::ScopedNoDenormals noDenormals;
-        consumeRenderJob(observedGeneration);
+        consumeRenderJob(observedGeneration, helper);
     }
 }
 
-void MixEngine::consumeRenderJob(uint64_t generation)
+void MixEngine::consumeRenderJob(uint64_t generation, bool helper)
 {
     for (;;)
     {
@@ -259,14 +357,14 @@ void MixEngine::consumeRenderJob(uint64_t generation)
         int trackIndex = -1;
         while ((uint32_t) (cursor >> 32) == (uint32_t) generation)
         {
-            const auto totalTracks = (int) ((cursor >> 16) & 0xffffu);
-            trackIndex = (int) (cursor & 0xffffu);
-            if (trackIndex >= totalTracks)
+            const auto end = (int) ((cursor >> 16) & 0xffffu);
+            const auto front = (int) (cursor & 0xffffu);
+            if (front >= end || (helper && end <= (int) performanceCores.size()))
                 break;
-
-            const auto nextCursor = ((uint64_t) (uint32_t) generation << 32)
-                                  | ((uint64_t) (uint16_t) totalTracks << 16)
-                                  | (uint16_t) (trackIndex + 1);
+            // Performance cores own the heavy prefix. Helpers steal cheap work
+            // from the tail without ever competing for the same index.
+            trackIndex = helper ? end - 1 : front;
+            const auto nextCursor = helper ? cursor - (1ull << 16) : cursor + 1;
             if (jobNextTrackIndex.compare_exchange_weak(
                     cursor,
                     nextCursor,
@@ -279,6 +377,8 @@ void MixEngine::consumeRenderJob(uint64_t generation)
         }
         if (! claimed)
             break;
+        if (activeJob.ordered)
+            trackIndex = activeJob.order[(size_t) trackIndex];
 
         auto* track = activeJob.snapshot != nullptr
                     && trackIndex >= 0
@@ -3315,6 +3415,7 @@ bool MixEngine::offlineBounce(const OfflineBounceRequest& req,
     };
 
     juce::AudioBuffer<float> masterChunk(2, blockSizeNow);
+    const ScopedRenderCore bounceCore(performanceCores.empty() ? 0 : performanceCores.front());
     juce::AudioBuffer<float> stemChunk(2, blockSizeNow);
     int64_t renderedSamples = 0;
     while (renderedSamples < totalSamples)
@@ -4414,6 +4515,31 @@ bool MixEngine::hasActiveNotesOrPedal(const Track& track)
     return false;
 }
 
+juce::var MixEngine::schedulerState() const
+{
+    auto* info = new juce::DynamicObject();
+    info->setProperty("performanceCores", (int) performanceCores.size());
+    info->setProperty("helperCores", (int) helperCores.size());
+    if (measureSchedule)
+    {
+        auto read = [](const RenderStats& stats)
+        {
+            auto* result = new juce::DynamicObject();
+            juce::Array<juce::var> starts;
+            for (const auto& count : stats.starts)
+                starts.add((juce::int64) count.load(std::memory_order_relaxed));
+            result->setProperty("starts", starts);
+            result->setProperty("blocks", (juce::int64) stats.blocks.load());
+            result->setProperty("late", (juce::int64) stats.late.load());
+            result->setProperty("totalUs", (juce::int64) stats.totalUs.load());
+            return juce::var(result);
+        };
+        info->setProperty("live", read(liveStats));
+        info->setProperty("bounce", read(bounceStats));
+    }
+    return juce::var(info);
+}
+
 void MixEngine::finishRenderLoad(int64_t startTicks, int numSamples)
 {
     const auto endTicks = juce::Time::getHighResolutionTicks();
@@ -4434,6 +4560,13 @@ void MixEngine::finishRenderLoad(int64_t startTicks, int numSamples)
     }
 
     const auto blockLoad = elapsedUs / budget;
+    if (measureSchedule && activeJob.isPlaying)
+    {
+        auto& stats = activeJob.enabledTracks ? bounceStats : liveStats;
+        stats.blocks.fetch_add(1, std::memory_order_relaxed);
+        stats.totalUs.fetch_add((uint64_t) elapsedUs, std::memory_order_relaxed);
+        if (blockLoad > 1.0) stats.late.fetch_add(1, std::memory_order_relaxed);
+    }
     const auto previous = smoothedRenderLoad.load(std::memory_order_acquire);
     smoothedRenderLoad.store(0.85 * previous + 0.15 * blockLoad,
                              std::memory_order_release);
@@ -4456,6 +4589,15 @@ void MixEngine::processTrackStage(Track& track,
                                   bool isPlaying)
 {
     track.stageActive = false;
+#if defined(_WIN64)
+    if (measureSchedule && activeJob.isPlaying)
+    {
+        const auto cpu = GetCurrentProcessorNumber();
+        auto& stats = activeJob.enabledTracks ? bounceStats : liveStats;
+        if (cpu < stats.starts.size())
+            stats.starts[cpu].fetch_add(1, std::memory_order_relaxed);
+    }
+#endif
     const auto renderStartTicks = juce::Time::getHighResolutionTicks();
     struct TrackRenderTimer
     {
@@ -4827,6 +4969,8 @@ void MixEngine::renderBlockInternal(
     const auto snapshot = currentSnapshot();
     const auto isPlaying = playing.load(std::memory_order_acquire);
     const auto start = isPlaying ? playhead.load(std::memory_order_acquire) : 0;
+    const ScopedRenderCore liveCore(enabledTracks == nullptr && isPlaying && ! performanceCores.empty()
+                                    ? performanceCores.front() : 0);
 
     auto updateMeters = [this, &buffer, numSamples]()
     {
@@ -4867,12 +5011,36 @@ void MixEngine::renderBlockInternal(
     activeJob.numSamples = numSamples;
     activeJob.isPlaying = isPlaying;
     activeJob.totalTracks = (int) snapshot->tracks.size();
+    // Bounded, allocation-free scheduling. Only reorder independent work,
+    // never the track graph or deterministic accumulation below.
+    activeJob.ordered = ! performanceCores.empty() && isPlaying
+        && snapshot->tracks.size() > performanceCores.size()
+        && snapshot->tracks.size() <= activeJob.order.size();
+    bool useHelpers = false;
+    if (activeJob.ordered)
+    {
+        std::array<double, 256> cost;
+        for (int i = 0; i < activeJob.totalTracks; ++i)
+        {
+            const auto& track = snapshot->tracks[(size_t) i];
+            cost[(size_t) i] = track ? track->lastRenderUs.load(std::memory_order_relaxed) : 0.0;
+            activeJob.order[(size_t) i] = i;
+        }
+        std::sort(activeJob.order.begin(), activeJob.order.begin() + activeJob.totalTracks,
+                  [&cost](int a, int b) { return cost[(size_t) a] > cost[(size_t) b]; });
+        // Don't contend for SMT resources just because a project contains
+        // additional silent or inexpensive tracks. Start with physical cores.
+        const auto overflowUs = cost[(size_t) activeJob.order[performanceCores.size()]];
+        useHelpers = ! helperCores.empty() && overflowUs >= 100.0
+            && overflowUs >= 0.2 * cost[(size_t) activeJob.order[0]];
+    }
 
     const auto workerCount = (int) renderWorkers.size();
     if (snapshot->tracks.size() >= 2
         && snapshot->tracks.size() <= 65535
         && workerCount > 0)
     {
+        workerRealtime.store(isPlaying && enabledTracks == nullptr, std::memory_order_relaxed);
         const auto expectedGeneration =
             jobGeneration.load(std::memory_order_relaxed) + 1;
         const auto totalTracks = (int) snapshot->tracks.size();
@@ -4886,6 +5054,11 @@ void MixEngine::renderBlockInternal(
             jobGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
         jassert(generation == expectedGeneration);
         renderWorkerCv.notify_all();
+        if (useHelpers)
+        {
+            helperGeneration.store(generation, std::memory_order_release);
+            helperCv.notify_all();
+        }
 
         consumeRenderJob(generation);
         while (jobRemaining.load(std::memory_order_acquire) != 0)

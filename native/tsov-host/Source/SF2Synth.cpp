@@ -15,6 +15,7 @@ namespace
 using NewSettingsFn = void* (*)();
 using DeleteSettingsFn = void (*)(void*);
 using SetNumFn = int (*)(void*, const char*, double);
+using SetIntFn = int (*)(void*, const char*, int);
 using NewSynthFn = void* (*)(void*);
 using DeleteSynthFn = void (*)(void*);
 using SfLoadFn = int (*)(void*, const char*, int);
@@ -30,6 +31,7 @@ using WriteFloatFn = int (*)(void*, int, float*, int, int, float*, int, int);
 NewSettingsFn pNewSettings = nullptr;
 DeleteSettingsFn pDeleteSettings = nullptr;
 SetNumFn pSetNum = nullptr;
+SetIntFn pSetInt = nullptr;
 NewSynthFn pNewSynth = nullptr;
 DeleteSynthFn pDeleteSynth = nullptr;
 SfLoadFn pSfLoad = nullptr;
@@ -88,6 +90,7 @@ bool ensureLibrary(const juce::String& libraryPath, juce::String& error)
     return bindProc(pNewSettings, "new_fluid_settings", error)
         && bindProc(pDeleteSettings, "delete_fluid_settings", error)
         && bindProc(pSetNum, "fluid_settings_setnum", error)
+        && bindProc(pSetInt, "fluid_settings_setint", error)
         && bindProc(pNewSynth, "new_fluid_synth", error)
         && bindProc(pDeleteSynth, "delete_fluid_synth", error)
         && bindProc(pSfLoad, "fluid_synth_sfload", error)
@@ -154,6 +157,9 @@ bool SF2Synth::load(const juce::String& soundfont,
         return false;
     }
     pSetNum(settings, "synth.sample-rate", sampleRate);
+    // Only the requested preset is needed. Select it during preparation, never
+    // from the audio callback. Older DLLs may ignore this optional setting.
+    pSetInt(settings, "synth.dynamic-sample-loading", 1);
 
     synth = pNewSynth(settings);
     if (synth == nullptr)
@@ -164,7 +170,7 @@ bool SF2Synth::load(const juce::String& soundfont,
     }
     pSetGain(synth, 0.8f);
 
-    const auto sfid = pSfLoad(synth, soundfont.toRawUTF8(), 1);
+    const auto sfid = pSfLoad(synth, soundfont.toRawUTF8(), 0);
     if (sfid < 0)
     {
         error = "SoundFont load failed: " + soundfont;

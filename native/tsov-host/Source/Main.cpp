@@ -3022,6 +3022,7 @@ void syncTrackEditorOpenState(tsov::MixEngine& engine, const juce::var& status)
 
 struct MessageThreadCall
 {
+    std::atomic<double> startedMs { 0.0 };
     std::function<void()> function;
     juce::WaitableEvent done;
     juce::String error;
@@ -3062,6 +3063,7 @@ bool runOnMessageThread(std::function<void()> function,
     }
 
     auto call = std::make_shared<MessageThreadCall>();
+    const auto queuedMs = juce::Time::getMillisecondCounterHiRes();
     call->function = std::move(function);
     if (! juce::MessageManager::callAsync([call, opName]
         {
@@ -3070,6 +3072,7 @@ bool runOnMessageThread(std::function<void()> function,
                 call->done.signal();
                 return;
             }
+            call->startedMs.store(juce::Time::getMillisecondCounterHiRes());
             auto* previousCancellation = activeMessageThreadCancellation;
             activeMessageThreadCancellation = &call->cancelled;
             const char* previousOp = activeMessageThreadOp.exchange(
@@ -3104,8 +3107,13 @@ bool runOnMessageThread(std::function<void()> function,
         error = (busy != nullptr && busy[0] != '\0')
             ? juce::String("message thread timeout (busy: ") + busy + ")"
             : juce::String("message thread timeout");
+        const auto started = call->startedMs.load();
+        const auto now = juce::Time::getMillisecondCounterHiRes();
         std::cerr << "[tsov-host] " << error << " op="
                   << (opName != nullptr ? opName : "unknown")
+                  << " phase=" << (started > 0 ? "executing" : "queued")
+                  << " queue_ms=" << (started > 0 ? started : now) - queuedMs
+                  << " execution_ms=" << (started > 0 ? now - started : 0.0)
                   << " timeout_ms=" << timeoutMs << std::endl;
         return false;
     }
@@ -3919,6 +3927,7 @@ int runIpcServer(const juce::String& manifestPath,
                             manifestBase,
                             sampleRate,
                             blockSize](const juce::var& params,
+                                       std::atomic<int>& activeOp,
                                        juce::String& error,
                                        juce::var& resultValue) -> bool
     {
@@ -4050,6 +4059,7 @@ int runIpcServer(const juce::String& manifestPath,
 
         for (int opIndex = 0; opIndex < ops->size(); ++opIndex)
         {
+            activeOp.store(opIndex);
             if (messageThreadCallCancelled())
             {
                 error = "message thread timeout";
@@ -4087,7 +4097,9 @@ int runIpcServer(const juce::String& manifestPath,
                 if (op->hasProperty("expected_index")
                     && (int) opValue.getProperty("expected_index", {}) != currentIndex)
                 {
-                    error = context + " expected_index does not match track uid";
+                    error = context + " expected_index does not match track uid (expected="
+                          + opValue.getProperty("expected_index", {}).toString()
+                          + ", actual=" + juce::String(currentIndex) + ")";
                     return false;
                 }
 
@@ -4216,7 +4228,9 @@ int runIpcServer(const juce::String& manifestPath,
                 if (op->hasProperty("expected_index")
                     && (int) opValue.getProperty("expected_index", {}) != index)
                 {
-                    error = context + " expected_index does not match track uid";
+                    error = context + " expected_index does not match track uid (expected="
+                          + opValue.getProperty("expected_index", {}).toString()
+                          + ", actual=" + juce::String(index) + ")";
                     return false;
                 }
                 const auto removedUid =
@@ -4684,6 +4698,7 @@ int runIpcServer(const juce::String& manifestPath,
             return false;
         }
 
+        activeOp.store(-2);
         const auto closedWindows = editorManager.closeForGraphPatch(closeTargets);
         uint64_t committedRevision = 0;
         std::vector<std::shared_ptr<tsov::MixEngine::Track>> retiredTracks;
@@ -4728,6 +4743,15 @@ int runIpcServer(const juce::String& manifestPath,
 
     std::thread serverThread([&]
     {
+        // The RPC thread owns the pointer. A timed-out callback can still finish
+        // on the message thread, so publish its result with release/acquire.
+        struct GraphPatchReceipt
+        {
+            juce::String id;
+            std::atomic<int> activeOp { -1 };
+            std::atomic<juce::int64> revision { -1 };
+        };
+        std::shared_ptr<GraphPatchReceipt> lastPatch;
         while (running.load())
         {
             if (listener.waitUntilReady(true, 100) != 1)
@@ -4819,6 +4843,11 @@ int runIpcServer(const juce::String& manifestPath,
                     else if (method == "state")
                     {
                         auto* result = new juce::DynamicObject();
+                        if (lastPatch != nullptr)
+                        {
+                            result->setProperty("last_patch_id", lastPatch->id);
+                            result->setProperty("last_patch_rev", lastPatch->revision.load());
+                        }
                         result->setProperty("playhead", (juce::int64) engine.playheadSamples());
                         result->setProperty("playing", engine.isPlaying());
                         result->setProperty("xruns", engine.xrunCount());
@@ -4844,6 +4873,7 @@ int runIpcServer(const juce::String& manifestPath,
                                             (float) engine.peakRenderLoad());
                         const auto budgetUs = engine.budgetUs();
                         result->setProperty("budgetUs", budgetUs);
+                        result->setProperty("scheduler", engine.schedulerState());
 
                         const auto snapshot = engine.currentSnapshot();
                         juce::Array<juce::var> tracks;
@@ -4992,7 +5022,7 @@ int runIpcServer(const juce::String& manifestPath,
                                     if (state->wasDeviceRunning)
                                         engine.releaseDevice();
                                 },
-                                releaseError);
+                                releaseError, 15000, "offline_bounce.release");
                             if (! released)
                             {
                                 response = makeError(
@@ -5018,7 +5048,7 @@ int runIpcServer(const juce::String& manifestPath,
                                                 engine.openDevice(
                                                     state->deviceError);
                                         },
-                                        restoreThreadError);
+                                        restoreThreadError, 15000, "offline_bounce.restore");
                                     if (! ran)
                                     {
                                         state->deviceRestored = false;
@@ -5245,15 +5275,25 @@ int runIpcServer(const juce::String& manifestPath,
                         state->params = params;
                         auto patchFunction =
                             std::make_shared<decltype(applyGraphPatch)>(applyGraphPatch);
+                        lastPatch = std::make_shared<GraphPatchReceipt>();
+                        lastPatch->id = params.getProperty("transaction_id", {}).toString();
                         juce::String uiError;
-                        const auto ran = runOnMessageThread([state, patchFunction]
+                        const auto ran = runOnMessageThread([state, patchFunction, receipt = lastPatch]
                         {
                             state->ok = (*patchFunction)(state->params,
+                                                         receipt->activeOp,
                                                          state->error,
                                                          state->result);
+                            if (state->ok)
+                                receipt->revision.store((juce::int64) state->result.getProperty("graph_rev", -1));
                         }, uiError, 15000, "graph_patch");
                         if (! ran)
                         {
+                            const auto op = lastPatch->activeOp.load();
+                            std::cerr << "[tsov-host] op=graph_patch phase="
+                                      << (op == -2 ? "commit" : op == -1 ? "dispatch" : "stage")
+                                      << " op_index=" << op
+                                      << " graph_rev=" << engine.graphRevision() << std::endl;
                             response = makeError(id, -32603,
                                                  "message thread: " + uiError);
                         }

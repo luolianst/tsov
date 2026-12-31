@@ -586,6 +586,7 @@ public:
     double peakRenderLoad() const { return peakRenderLoadValue.load(std::memory_order_acquire); }
     double budgetUs() const { return lastBudgetUs.load(std::memory_order_acquire); }
     double trackLastRenderUs(int index) const;
+    juce::var schedulerState() const;
     int xrunCount() const;
     int outputLatencySamples() const;
     float inputPeak() const { return inputPeakValue.load(); }
@@ -619,8 +620,8 @@ private:
                            int64_t start,
                            int numSamples,
                            bool isPlaying);
-    void consumeRenderJob(uint64_t generation);
-    void renderWorkerLoop();
+    void consumeRenderJob(uint64_t generation, bool helper = false);
+    void renderWorkerLoop(bool helper);
     void startRenderWorkerPool();
     void stopRenderWorkerPool();
     void finishRenderLoad(int64_t startTicks, int numSamples);
@@ -730,6 +731,8 @@ private:
 
     struct RenderJob
     {
+        std::array<int, 256> order {};
+        bool ordered = false;
         const GraphSnapshot* snapshot = nullptr;
         const std::vector<uint8_t>* enabledTracks = nullptr;
         int64_t start = 0;
@@ -739,11 +742,21 @@ private:
     };
 
     std::vector<std::thread> renderWorkers;
+    std::vector<uint64_t> performanceCores;
+    std::vector<uint64_t> helperCores;
+    bool measureSchedule = false;
+    struct RenderStats
+    {
+        std::array<std::atomic<uint64_t>, 64> starts {};
+        std::atomic<uint64_t> blocks { 0 }, late { 0 }, totalUs { 0 };
+    };
+    RenderStats liveStats, bounceStats;
     std::mutex renderWorkerMutex;
     std::condition_variable renderWorkerCv;
+    std::condition_variable helperCv;
     RenderJob activeJob;
-    // High 32 bits carry the job generation; the low word carries the track
-    // count and the next track index. Packing the count as well means a late
+    // High 32 bits carry the generation; two 16-bit indices delimit the
+    // unclaimed range [front, end). Packing both bounds means a late
     // worker can decline a completed previous job without reading activeJob
     // while the next job is being prepared.
     // Tagging prevents a worker finishing the previous block from stealing
@@ -751,7 +764,9 @@ private:
     std::atomic<uint64_t> jobNextTrackIndex { 0 };
     std::atomic<int> jobRemaining { 0 };
     std::atomic<uint64_t> jobGeneration { 0 };
+    std::atomic<uint64_t> helperGeneration { 0 };
     std::atomic<bool> stopRenderWorkers { false };
+    std::atomic<bool> workerRealtime { false };
     std::atomic<bool> renderWorkersStarted { false };
 
     std::atomic<double> lastBudgetUs { 0.0 };
