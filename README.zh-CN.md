@@ -10,7 +10,7 @@
 
 [`v0.3.1`](https://github.com/luolianst/tsov/releases/tag/v0.3.1)　`Windows x64`　`430 MiB`　[`AGPL-3.0`](LICENSE)
 
-**[v0.3.3 源码](https://github.com/luolianst/tsov/tree/v0.3.3)** 新增 MIDI 片段关联复制、Agent 选区编辑、工程试听历史与分轨 A/B 对比。Windows 便携包仍为 v0.3.1，计划在 v0.4 更新。
+**[v0.3.5 源码](https://github.com/luolianst/tsov/tree/v0.3.5)** 支持在总谱跨轨选取、切分和合并 MIDI 与音频片段。首播可复用正在加载的音源，热同步修复了插删轨时的轨序错位，超时后会核对宿主提交结果。Windows 便携包仍为 v0.3.1，计划在 v0.4 更新。
 
 试听示例、编辑音符和导出 MIDI 无需 API 密钥。想一起编曲？[配置内置对话](#和-agent-一起编曲) 或 [接入外部 Agent](#接入外部-agent)。
 
