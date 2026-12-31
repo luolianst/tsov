@@ -4466,7 +4466,8 @@ class LiveTransport:
             # P134: 冷启动时须先拉起 sidecar（可能入队 progressive_pending_tracks），
             # 再同步唤醒全部未决休眠轨，否则首轮 offline_bounce 会把未唤醒轨渲成静音。
             client = self._ensure_client(project)
-            self._wake_all_progressive_tracks(project)
+            # A staged recovery can replace the original client during wakeup.
+            client = self._wake_all_progressive_tracks(project) or client
         if duration is None:
             duration = max(0.001, float(score_duration(project.score, project.root)))
         try:
@@ -5201,7 +5202,7 @@ class LiveTransport:
                 fx_index=int(fx_index),
             )
 
-    def _wake_all_progressive_tracks(self, project: Any) -> None:
+    def _wake_all_progressive_tracks(self, project: Any) -> HostClient | None:
         """Promote all remaining progressive dormant tracks synchronously before export/bounce."""
 
         with self._session_lock:
@@ -5216,26 +5217,37 @@ class LiveTransport:
                 prev_tracks,
                 list(getattr(project.score, "tracks", None) or []),
             )
-            for idx in pending:
-                if 0 <= idx < len(aligned):
-                    uid = str((aligned[idx] or {}).get("uid") or "")
-                    if uid:
-                        self._woken_track_uids.add(uid)
-                self._dormant_score_tracks.discard(idx)
-            self._progressive_pending_tracks.clear()
             self._warmup_current_track = ""
-            self._project_structure_signature = None
-        if self._client is not None and self._project_name == project.name:
-            self._sync_project_now(project, int(getattr(project, "_rev", 0) or 0))
-            self._publish_live_sync(
-                project.name,
-                {
-                    "state": "ready",
-                    "pending_rev": 0,
-                    "synced_rev": max(self._synced_rev, int(getattr(project, "_rev", 0) or 0)),
-                    "error": None,
-                },
-            )
+            revision = int(getattr(project, "_rev", 0) or 0)
+        # Keep each synchronous patch within the same loading budget as
+        # progressive playback. Never bounce an intermediate graph.
+        size = self._progressive_batch_size()
+        for offset in range(0, len(pending), size):
+            with self._session_lock:
+                if (self._client is None or self._project_name != project.name
+                        or int(getattr(project, "_rev", 0) or 0) != revision):
+                    raise LiveSyncError("唤醒音源时工程已变化，请重新导出")
+                for idx in pending[offset:offset + size]:
+                    if 0 <= idx < len(aligned):
+                        uid = str((aligned[idx] or {}).get("uid") or "")
+                        if uid:
+                            self._woken_track_uids.add(uid)
+                    if idx in self._progressive_pending_tracks:
+                        self._progressive_pending_tracks.remove(idx)
+                    self._dormant_score_tracks.discard(idx)
+                self._project_structure_signature = None
+            self._sync_project_now(project, revision)
+        with self._session_lock:
+            if (self._progressive_pending_tracks or self._client is None
+                    or self._project_name != project.name
+                    or int(getattr(project, "_rev", 0) or 0) != revision):
+                raise LiveSyncError("导出前音源尚未全部就绪，请重试")
+            client = self._client
+        self._publish_live_sync(project.name, {
+            "state": "ready", "pending_rev": 0,
+            "synced_rev": max(self._synced_rev, revision), "error": None,
+        })
+        return client
 
     def _wake_dormant_track_if_needed(self, project: Any, track_idx: int) -> None:
         """Promote a dormant heavy track before opening an instrument/effect editor."""

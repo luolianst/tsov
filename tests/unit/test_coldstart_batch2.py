@@ -10,6 +10,7 @@ import time
 import wave
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from tsov.core.notes import Note
@@ -207,7 +208,28 @@ def test_b1_progressive_warmup_defers_tail_and_wakes_in_background(tmp_path, mon
     transport._shutdown_client(send_stop=False)
 
 
+def test_export_wakeup_stops_if_project_changes_between_batches(tmp_path, monkeypatch):
+    monkeypatch.setenv("TSOV_LIVE_PROGRESSIVE_BATCH", "1")
+    transport = LiveTransport(EventBus())
+    project = _Project(Score(tracks=[Track(name="a"), Track(name="b")]), tmp_path)
+    transport._client = object()
+    transport._project_name = project.name
+    transport._progressive_pending_tracks = [0, 1]
+    calls = []
+
+    def sync(current, rev):
+        calls.append(rev)
+        current._rev += 1
+
+    monkeypatch.setattr(transport, "_sync_project_now", sync)
+    with pytest.raises(lt.LiveSyncError, match="工程已变化"):
+        transport._wake_all_progressive_tracks(project)
+    assert calls == [1]
+    assert transport._progressive_pending_tracks == [1]
+
+
 def test_b1_bounce_offline_wakes_all_pending_progressive_tracks(tmp_path, monkeypatch):
+    monkeypatch.setenv("TSOV_LIVE_PROGRESSIVE_BATCH", "2")
     plugin = tmp_path / "Heavy.vst3"
     plugin.mkdir()
     monkeypatch.setenv("TSOV_LIVE_LAZY_MUTED", "1")
@@ -268,8 +290,8 @@ def test_b1_bounce_offline_wakes_all_pending_progressive_tracks(tmp_path, monkey
     res = transport.bounce_offline(proj, out_wav=str(out_wav), duration=0.2)
     assert res["ok"] is True
     assert client.bounced is True
-    assert len(client.patches) == 1
-    assert [op["op"] for op in client.patches[0]] == [
+    assert [len(patch) for patch in client.patches] == [2, 1]
+    assert [op["op"] for patch in client.patches for op in patch] == [
         "replace_track_source",
         "replace_track_source",
         "replace_track_source",
@@ -278,6 +300,7 @@ def test_b1_bounce_offline_wakes_all_pending_progressive_tracks(tmp_path, monkey
 
 def test_b1_bounce_offline_cold_start_wakes_all_progressive_tracks(tmp_path, monkeypatch):
     """P134: 冷启动 _client 为空时 bounce_offline 须先启动 sidecar 再同步唤醒全部 progressive 轨。"""
+    monkeypatch.setenv("TSOV_LIVE_PROGRESSIVE_BATCH", "1")
     plugin = tmp_path / "Heavy.vst3"
     plugin.mkdir()
     monkeypatch.setenv("TSOV_LIVE_LAZY_MUTED", "1")
@@ -347,6 +370,7 @@ def test_b1_bounce_offline_cold_start_wakes_all_progressive_tracks(tmp_path, mon
     assert created[0].bounced is True
     assert events[0] == "start_sidecar"
     assert events[-1] == "bounce"
+    assert [len(patch) for patch in created[0].patches] == [1, 1, 1]
     all_ops = [op["op"] for patch in created[0].patches for op in patch]
     assert all_ops == [
         "replace_track_source",
