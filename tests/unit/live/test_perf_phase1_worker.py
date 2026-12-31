@@ -662,3 +662,33 @@ def test_vst3_lazy_init_loads_on_pool_worker_with_abort(monkeypatch):
     src = VST3Source("C:/fake.vst3")
     assert src._worker is worker
     assert worker.load_kwargs == ("C:/fake.vst3", 44100, event, deadline)
+
+
+def test_worker_editor_failure_after_ack_is_readable_and_retry_clears(monkeypatch, tmp_path):
+    import json
+    from types import SimpleNamespace
+    from tsov.host.live_editor import resolve_live_or_worker_editor_status
+
+    worker = vst_worker.VstWorker()
+    monkeypatch.setattr(vst_worker, "_GLOBAL", worker)
+    monkeypatch.setattr(vst_worker, "_EDITOR_CLOSED_CALLBACKS", [])
+    plugin = str(tmp_path / "p.vst3")
+    worker._loaded[plugin] = {}
+    monkeypatch.setattr(worker, "_request", lambda *a, **kw: {})
+    worker.open_editor(plugin, state_path=str(tmp_path / "bad.state"))
+    messages = [dict(event="editor_error", plugin=plugin, error="window failed"),
+                dict(event="editor_closed", plugin=plugin)]
+    proc = SimpleNamespace(stdout=list(map(json.dumps, messages)), poll=lambda: 0)
+    worker._proc = proc
+    worker._reader_loop(proc)
+    status = resolve_live_or_worker_editor_status("test")
+    assert not status["open"] and status["editor_error"] == "window failed"
+    assert not status.get("state_path")
+    worker.open_editor(plugin, state_path=str(tmp_path / "retry.state"))
+    assert "editor_error" not in vst_worker.editor_status()
+    worker._on_editor_closed(plugin, str(tmp_path / "retry.state"))
+    assert vst_worker.editor_status()["state_path"].endswith("retry.state")
+    worker._reset_editor_session()
+    assert worker._editor_epochs[plugin] == 2
+    assert not worker.saved_editor_state(plugin)
+    assert not vst_worker.editor_status().get("plugin")
