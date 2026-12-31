@@ -300,6 +300,10 @@ async function loadSourceLibrary() {
       roots,
       draftRoots,
       dirty: !!prior.dirty && JSON.stringify(draftRoots) !== JSON.stringify(roots),
+      lastScan: srcLib.summary?.last_scan ? {
+        ...srcLib.summary.last_scan,
+        errors: (srcLib.summary.last_scan.errors || []).slice(),
+      } : null,
       error: null,
     });
   } catch (e) {

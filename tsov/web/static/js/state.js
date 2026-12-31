@@ -96,6 +96,9 @@ export const store = {
 
   /* 视图模式（修正轮2）：'lanes' = 总谱预览（每轨 lane）| 'single' = 单轨写谱 */
   viewMode: 'lanes',
+  clipTool: 'smart',
+  clipSelection: [],
+  clipClipboardCount: 0,
   singleTrack: 0,
   /* v0.2 批C2（工作台 v2）：副区对象（单值）——{kind:'track', ti} | {kind:'lane', ti, param} | null。
      手势族：单击=留而不切 ｜ Ctrl+单击=切且留 ｜ 双击=切不留（清副区）。 */
@@ -265,6 +268,7 @@ export function setState(s, opts) {
   store.projectRevision = incomingRevision;
   store.projectVersion = incomingVersion;
   if (switched) {
+    store.clipTool = 'smart';
     store.partSel = null;
     store.partSelection = null;
     store.audition = null;
@@ -273,6 +277,7 @@ export function setState(s, opts) {
     setLiveOperation({ project: store.project, state: 'idle' });
   }
   store.score = s.score;
+  if (switched || previousVersion !== incomingVersion) store.clipSelection = [];
   if (!switched && previousVersion !== incomingVersion) {
     // A saved edit, undo, or external reload invalidates object indices and part hashes.
     store.partSel = null;
@@ -401,6 +406,7 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
 export function clearDiff() { store.diff = null; bus.dispatch('diff'); }   // 批B2：徽章/叠层统一由 store.diff 驱动（diff_applied → setDiff）；清除 = 置空
 
 export function setSelection(track, indices, opts) {
+  if (indices.length || !store.clipSelection.some(r => r.track === track)) store.clipSelection = [];
   if (store.partSelection && (store.partSelection.track !== track || (indices.length && !opts?.keepPart))) {
     store.partSelection = null;
     store.partSel = null;
@@ -424,7 +430,15 @@ bus.on('highlight_notes', (payload) => {
   setSelection(payload.track, Array.from(new Set(payload.indices)), { keepPart: true });
 });
 
+function clearArrangementSelection() {
+  if (store.viewMode !== 'lanes') return;
+  store.clipSelection = [];
+  store.partSelection = null;
+  store.partSel = null;
+}
+
 export function setSelectedTracks(tracks) {
+  clearArrangementSelection();
   const arr = Array.from(tracks || []).filter((x) => Number.isInteger(x) && x >= 0);
   store.selectedTracks = new Set(arr.length ? arr : [0]);
   const primary = arr.length ? arr[arr.length - 1] : 0;
@@ -437,6 +451,7 @@ export function setSelectedTracks(tracks) {
 }
 
 export function toggleSelectedTrack(ti) {
+  clearArrangementSelection();
   const s = new Set(store.selectedTracks);
   if (s.has(ti)) {
     if (s.size > 1) s.delete(ti);
@@ -450,6 +465,7 @@ export function toggleSelectedTrack(ti) {
 }
 
 export function selectTrackRange(toTi) {
+  clearArrangementSelection();
   const anchor = Number.isInteger(store.selection.track) ? store.selection.track : 0;
   const lo = Math.min(anchor, toTi);
   const hi = Math.max(anchor, toTi);
@@ -779,6 +795,7 @@ export function setView(partial) {
 /* ---------------- 视图模式（修正轮2：总谱 lane ↔ 单轨写谱） ---------------- */
 
 export function setViewMode(mode, track) {
+  store.clipSelection = [];
   const m = (mode === 'single') ? 'single' : 'lanes';
   store.viewMode = m;
   if (m === 'lanes') {
@@ -1213,6 +1230,9 @@ export function snapshot() {
     partSelection: store.partSelection
       ? Object.assign({}, store.partSelection, { ids: (store.partSelection.ids || []).slice() }) : null,
     viewMode: store.viewMode,
+    clipTool: store.clipTool,
+    clipSelection: store.clipSelection.map(item => ({ ...item })),
+    clipClipboardCount: store.clipClipboardCount,
     singleTrack: store.singleTrack,
     partner: store.partner ? Object.assign({}, store.partner) : null,
     focus: store.focus,

@@ -59,7 +59,7 @@ function partHash(parts) {
   return 'pv1-' + (h >>> 0).toString(16).padStart(8, '0');
 }
 
-function publishPartSelection(ti, ids, primaryId) {
+export function publishPartSelection(ti, ids, primaryId) {
   const parts = partsOf(store.score && store.score.tracks[ti]);
   const chosen = new Set((ids || []).map(String));
   const ordered = parts.filter((p) => chosen.has(String(p.id))).map((p) => String(p.id));
@@ -145,7 +145,7 @@ export function beginPartDrag(ti, hit, e, drawFn, laneResolver = null) {
   if (!orig) return;
   if ((e.ctrlKey || e.metaKey) && !e.altKey) { togglePartSelection(ti, orig.id); return; }
   if (e.shiftKey) { rangePartSelection(ti, orig.id); return; }
-  if (store.tool === 'scissors' && hit.zone === 'move' && !e.altKey) {
+  if (store.viewMode === 'single' && store.tool === 'scissors' && hit.zone === 'move' && !e.altKey) {
     splitPartAt(ti, orig.id, tOf(e.offsetX));
     return;
   }
@@ -266,7 +266,7 @@ export async function finishPartDrag() {
     const cmd = { op: 'add_part', track: d.ti,
       value: { part: { start: r6(d.startT), length, notes: [] } } };
     try {
-      const r = await api.postBatch(store.project, t('新建片段'), [cmd], null);
+      const r = await api.postBatch(store.project, t('新建片段'), [cmd], null, d.version);
       if (!r.applied) setError(t('被拒：') + (r.errors || []).join('；'));
       else {
         lastCreateGesture = { ti: d.ti, x: d.lastX, y: d.lastY, at: Date.now() };
@@ -308,7 +308,7 @@ export async function finishPartDrag() {
             mode: p.length > o.length ? (noteLoopEnabled() ? 'loop' : 'crop') : 'crop' } }];
   }
   try {
-    const r = await api.postBatch(store.project, label, commands, null);
+    const r = await api.postBatch(store.project, label, commands, null, d.version);
     if (!r.applied) setError(t('被拒：') + (r.errors || []).join('；'));
     else {
       if (d.targetTi != null && !d.copy) clearPartSel();

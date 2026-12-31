@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -125,6 +127,33 @@ def test_project_junction_escape_is_visible_but_never_opened(tmp_path: Path, mon
         with pytest.raises(ValueError, match="工程以外"):
             locations.open_location(category, root)
     assert opened == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="实际目录联接仅在 Windows 可创建")
+def test_real_directory_junction_escape_is_visible_but_never_opened(tmp_path: Path, monkeypatch):
+    root = _project(tmp_path)
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    link = root / "exports"
+    result = subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(outside)],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        pytest.skip(f"当前 Windows 环境不能创建 junction：{result.stderr or result.stdout}")
+    opened: list[Path] = []
+    monkeypatch.setattr(locations, "_open_in_explorer", opened.append)
+    try:
+        row = {item["category"]: item for item in locations.list_locations(root)}["exports"]
+        assert row["openable"] is False
+        assert row["reason"] == "outside_project"
+        with pytest.raises(ValueError, match="工程以外"):
+            locations.open_location("exports", root)
+        assert opened == []
+        assert outside.is_dir()  # 拒绝打开不会删除或改写联接目标
+    finally:
+        if link.exists() or link.is_symlink():
+            link.rmdir()
 
 
 def test_locations_api_lists_paths_and_rejects_extra_open_fields(tmp_path: Path, monkeypatch):

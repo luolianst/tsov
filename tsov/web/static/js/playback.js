@@ -39,19 +39,21 @@ function renderLiveOperation(operation = store.liveOperation) {
   if (state === 'loading') {
     const seconds = Math.max(0, Math.floor((Number(operation.elapsed_ms) || 0) / 1000));
     const phase = String(operation.phase || '');
-    const phaseText = phase === 'graph_patch' || phase === 'loading_plugin_graph'
-      ? t('正在加载插件图')
-      : phase === 'opening_plugin_editor'
-        ? t('正在打开插件窗口')
-        : phase === 'acquiring_audio_device'
-          ? t('正在准备音频设备')
-          : t('正在准备实时宿主');
+    const phaseText = phase === 'waiting_for_prewarm'
+      ? t('音源加载中，完成后自动播放')
+      : phase === 'graph_patch' || phase === 'loading_plugin_graph' || phase === 'starting_host'
+        ? t('正在加载插件图')
+        : phase === 'opening_plugin_editor'
+          ? t('正在打开插件窗口')
+          : phase === 'acquiring_audio_device'
+            ? t('正在准备音频设备')
+            : t('正在准备实时宿主');
     operationPill.textContent = `${phaseText} · ${seconds}s`;
     operationPill.title = String(operation.error || t('实时插件加载状态'));
     operationPill.className = 'live-operation-pill active';
     operationPill.hidden = false;
     const btnLabel = document.querySelector('#btn-play .btn-txt');
-    if (btnLabel && hostPending) btnLabel.textContent = t('加载插件…');
+    if (btnLabel && hostPending) btnLabel.textContent = t('加载');
     return;
   }
   if (state === 'failed') {
@@ -278,7 +280,7 @@ export async function playHost() {
   const btnLabel = btn ? btn.querySelector('.btn-txt') : null;
   const restoreLabel = btnLabel ? btnLabel.textContent : '';
   if (btn) btn.disabled = true;
-  if (btnLabel) btnLabel.textContent = t('启动中…');
+  if (btnLabel) btnLabel.textContent = t('加载');
   const resumeFromPause = isPaused;
   const L = store.loop;
   let from = Math.max(0, store.playhead || 0);
@@ -289,8 +291,10 @@ export async function playHost() {
   pausedAt = body.start;
   try {
     toast(t('正在启动音频引擎…'));
+    let polling = false;
     const refreshOperation = async () => {
-      if (!current()) return;
+      if (!current() || polling) return;
+      polling = true;
       try {
         const status = await api.liveStatus(playProject);
         const operation = status && status.plugin_load;
@@ -298,6 +302,7 @@ export async function playHost() {
           setLiveOperation(operation);
         }
       } catch (e) { /* loading status is advisory; the play request remains authoritative */ }
+      finally { polling = false; }
     };
     pending.timer = window.setInterval(() => { void refreshOperation(); }, 700);
     const r = await api.play(playProject, body);

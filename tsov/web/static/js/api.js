@@ -69,11 +69,11 @@ export const api = {
 
   getState: (name) => req('/api/projects/' + encodeURIComponent(name) + '/state'),
   audition: (name, data) => post('/api/projects/' + encodeURIComponent(name) + '/workbench/audition', data || {}),
-  postBatch: (name, label, commands, commitMessage) => {
+  postBatch: (name, label, commands, commitMessage, expectedVersion) => {
     const desc = label || (t('命令层：') + (commands || []).map((c) => c.op).join(' + '));
     bus.dispatch('save_begin', { name });   /* M-V8 E6 段2：保存徽章「保存中…」 */
     return post('/api/projects/' + encodeURIComponent(name) + '/batch',
-      { label: label || '', commands, commit_message: commitMessage || null }).then((r) => {
+      { label: label || '', commands, commit_message: commitMessage || null, expected_version: expectedVersion }).then((r) => {
         /* 批B B1-4：实质变更才入历史与松手重渲（open_instrument_editor 等副作用 op changed:false 不触发离线渲染） */
         if (r && r.applied > 0 && r.changed !== false) {
           noteUserAction(desc);

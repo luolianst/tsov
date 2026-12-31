@@ -6,14 +6,15 @@
 import { t } from '../i18n.js';
 
 import { bus } from '../events.js';
-import { beginPartCreate, partSelectionOf, openPartMenu, wasPartCreateGesture } from './parts_edit.js';
+import * as clips from './clip_tools.js';
+import { beginPartCreate, wasPartCreateGesture } from './parts_edit.js';
 import { store, tempo, beatsPerBar, setSelection, setSelectedTracks, toggleSelectedTrack, selectTrackRange, setView, bookmarks, setSelBookmark, setError, audioClipsOf, pauseFollow, lowerBoundStart } from '../state.js';
 import { pal, trackColorFor } from '../theme.js';
 import { seekTo } from '../playback.js';
 import { api } from '../api.js';
 import { xOf, tOf } from '../geom.js';   /* v0.2 批C 前段（R2 地基件）：时间↔x 几何共享 */
 import { createScheduler, bumpBaseDraw } from '../render/scheduler.js';
-import { clipHitBand, beginAudioDrag, updateAudioDrag, finishAudioDrag, isDragging, dragPreviewOf, setAudioDragTarget, selOf, clearSel, splitClipAt, drawClipBlocks } from './audio_edit.js';   /* E6 段1 补：音频 clip 手势引擎（总谱/单轨共用） */
+import { clipHitBand, beginAudioDrag, updateAudioDrag, finishAudioDrag, isDragging, dragPreviewOf, setAudioDragTarget, clearSel, drawClipBlocks } from './audio_edit.js';
 import { partsOf, partPreviewFor, partHitBand, beginPartDrag, updatePartDrag, isPartDragging, partSelOf, clearPartSel, drawPartBands, partStripH } from './parts_edit.js';   /* S3.3：Part 顶条手势（与单轨共用） */
 
 const KEYS = 56;   // 左侧时间零点锚槽宽（与卷帘 KEYS_W 对齐）
@@ -225,13 +226,12 @@ export function draw() {
     if (trk.kind === 'audio') {   /* M-V8 E2/E6：音频轨 → 多 clip 波形块（与单轨共用绘制引擎）
          拖块=移动 ｜ 拖缘=修剪 ｜ 顶角句柄=淡化 ｜ Alt+右缘=伸缩 ｜ 剪刀/Alt 单击=切分 */
       const prev = dragPreviewOf(ti);
-      const sel = selOf();
       drawClipBlocks(ctx, {
         list: prev || audioClipsOf(trk),
         col: trackColorFor(trk, ti),
         yTop: y0 + pad,
         hh: inner,
-        selIdx: (sel && sel.ti === ti) ? sel.idx : null,
+        selIds: new Set(clips.selectedIds(ti)),
         inDrag: !!prev,
         label: (trk.name || t('素材')),
         p, v,
@@ -249,7 +249,7 @@ export function draw() {
         list: partList, col: trackColorFor(trk, ti), yTop: pb.yTop, h: partStripH(),
         bodyY: pb.yTop, bodyH: pb.hh,
         selId: (partSelOf() && partSelOf().ti === ti) ? partSelOf().id : null,
-        selIds: (partSelectionOf() && partSelectionOf().track === ti) ? partSelectionOf().ids : [],
+        selIds: clips.selectedIds(ti),
         inDrag: !!partPrev, p, v, xLo: CLIP_L, xHi: W,
       });
     }
@@ -423,6 +423,7 @@ export function draw() {
   }
 
   /* 播放头已由 GPU DOM 层 #stage-playhead 独立渲染，底布不再重绘播放头 */
+  clips.overlay(ctx);
 }
 
 export function init(el, opts) {
@@ -430,6 +431,7 @@ export function init(el, opts) {
   onEnter = (opts && opts.onEnter) || null;
   onDropAudio = (opts && opts.onDropAudio) || null;
   ctx = canvas.getContext('2d');
+  clips.init(canvas, { draw, band: partBandOf, at: laneAt, visible: i => !rowHidden(i) && trackVisible(i) });
   refreshCssMetrics();
   resize();
   new ResizeObserver(() => { refreshCssMetrics(); resize(); sched.invalidate('lanes', draw, canvas); }).observe(canvas);
@@ -471,15 +473,19 @@ export function init(el, opts) {
   canvas.addEventListener('mousedown', (e) => {
     if (e.button !== 0) return;
     if (isDragging()) return;   // 拖动中不重入
+    if (store.clipTool === 'range') { clips.down(e, -1, null); return; }
     const fl = flagAt(e.offsetX, e.offsetY);   // M-V8 E1：小旗 → 选中 + 跳转
     if (fl) { setSelBookmark(fl.i); seekTo(fl.b.start); return; }
     const ti = laneAt(e.offsetY);
     if (ti < 0) return;
     const trk = store.score && store.score.tracks[ti];
+    if (!trackVisible(ti)) return;
+    const band = partBandOf(ti);
+    const hit = (trk.kind === 'audio' ? clipHitBand : partHitBand)(ti, e.offsetX, e.offsetY, band.yTop, band.hh);
+    if (clips.down(e, ti, hit)) return;
     /* S3.3：Part 整块命中（总谱内不可编辑音符，整块都可拖） */
     if (trk && trk.kind !== 'audio' && !isPartDragging()) {
-      const pb = partBandOf(ti);
-      const ph = partHitBand(ti, e.offsetX, e.offsetY, pb.yTop, pb.hh);
+      const ph = hit;
       if (ph) {
         beginPartDrag(ti, ph, e, draw, (offY) => laneAt(offY));
         canvas.style.cursor = ph.zone === 'move' ? 'grabbing' : 'ew-resize';
@@ -490,15 +496,7 @@ export function init(el, opts) {
     if (e.ctrlKey || e.metaKey) { toggleSelectedTrack(ti); return; }
     if (e.shiftKey) { selectTrackRange(ti); return; }
     if (trk && trk.kind === 'audio') {   /* M-V8 E2/E6：音频轨手势（移动/修剪/淡化/伸缩/切分） */
-      const bd = audioBandOf(ti);
-      const hit = clipHitBand(ti, e.offsetX, e.offsetY, bd.yTop, bd.hh);
       if (hit) {
-        const stretchHold = e.altKey && hit.zone === 'trim-out';
-        if ((store.tool === 'scissors' || e.altKey) && !stretchHold) {
-          /* 剪刀工具 / Alt 快捷：单击 → 切分（吸附；Alt=自由） */
-          splitClipAt(ti, hit.idx, tOf(e.offsetX), e.altKey);
-          return;
-        }
         beginAudioDrag(ti, hit, e, draw);
         canvas.style.cursor = 'grabbing';
         return;
@@ -560,15 +558,16 @@ export function init(el, opts) {
       const hit = clipHitBand(ti, e.offsetX, e.offsetY, bd.yTop, bd.hh);
       if (hit) {
         if (e.altKey && hit.zone === 'trim-out') cur = 'col-resize';
-        else if (hit.zone === 'move') cur = (store.tool === 'scissors' || e.altKey) ? 'cell' : 'grab';
+        else if (hit.zone === 'move') cur = e.altKey ? 'cell' : 'grab';
         else cur = 'ew-resize';
       }
     }
-    canvas.style.cursor = cur;
+    canvas.style.cursor = ({ range: 'crosshair', scissors: 'col-resize', glue: 'pointer', eraser: 'cell' })[store.clipTool] || cur;
   });
   canvas.addEventListener('mouseleave', hideTip);
 
   canvas.addEventListener('dblclick', (e) => {
+    if (store.clipTool !== 'smart') return;
     const ti = laneAt(e.offsetY);
     if (ti < 0) return;
     const trk = store.score && store.score.tracks[ti];
@@ -583,12 +582,12 @@ export function init(el, opts) {
     const ti = laneAt(e.offsetY);
     if (ti < 0) return;
     const trk = store.score && store.score.tracks[ti];
-    if (!trk || trk.kind === 'audio') return;
+    if (!trk || !trackVisible(ti)) return;
     const band = partBandOf(ti);
-    const hit = partHitBand(ti, e.offsetX, e.offsetY, band.yTop, band.hh);
+    const hit = (trk.kind === 'audio' ? clipHitBand : partHitBand)(ti, e.offsetX, e.offsetY, band.yTop, band.hh);
     if (!hit) return;
     e.preventDefault();
-    openPartMenu(ti, hit.part.id, e.clientX, e.clientY, tOf(e.offsetX));
+    clips.context(e, ti, hit);
   });
 
   /* M-V8 E2/E6：音频手势（松手提交） + 文件拖入导入 */

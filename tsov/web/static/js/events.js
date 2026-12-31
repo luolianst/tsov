@@ -1,5 +1,7 @@
 /* events.js —— 轻量事件总线 + SSE 订阅（模块间不直接引用 DOM，只经 bus 通信） */
 
+import { applyStateDelta } from './state-delta.js';
+
 const listeners = new Map();   // type -> Set<cb>
 
 export const bus = {
@@ -27,6 +29,7 @@ const SSE_TYPES = [
   /* 批B P20/P23：流等待心跳 / 断流重试（后端新事件——白名单不登记即不转发） */
   'agent_wait', 'agent_retry', 'agent_record',
   'state_updated', 'diff_applied', 'highlight_notes', 'playback_start', 'playback_pause', 'playback_stop',
+  'state_delta',
   'playhead',
   'render_progress', 'render_done',
   /* M-V8 E3 段2：处理链（agent/REST 通道触发的运行也驱动 UI 刷新） */
@@ -47,27 +50,58 @@ const SSE_TYPES = [
 
 let current = null;      // 当前 EventSource
 let currentName = '';    // 当前订阅工程名
+let currentState = null; // Full server state retained only for opt-in delta connections
 let retryTimer = null;   // 自管重连定时器
 let retryDelay = 0;      // 重连退避（毫秒）
 let downSince = 0;       // 断线起点（0 = 连接正常）
 
-export function connectEvents(projectName) {
+export function connectEvents(projectName, initialState = null) {
   disconnectEvents();
   if (!projectName) return;
   currentName = projectName;
+  currentState = initialState && initialState.project === projectName ? initialState : null;
   open();
   return current;
+}
+
+export function updateEventBaseline(state) {
+  if (!state || state.project !== currentName) return false;
+  currentState = state;
+  return true;
 }
 
 function open() {
   const name = currentName;
   if (!name) return;
-  const es = new EventSource('/api/projects/' + encodeURIComponent(name) + '/events');
+  const base = '/api/projects/' + encodeURIComponent(name) + '/events';
+  const deltaReady = currentState && currentState.project === name
+    && typeof currentState.project_version === 'string';
+  const url = deltaReady ? base + '?state_delta=1&since='
+    + encodeURIComponent(currentState.project_version) : base;
+  const es = new EventSource(url);
   for (const t of SSE_TYPES) {
     es.addEventListener(t, (ev) => {
       if (current !== es) return;
       let data = {};
-      try { data = JSON.parse(ev.data); } catch (e) { /* 忽略坏帧 */ }
+      try { data = JSON.parse(ev.data); } catch (e) {
+        if (t === 'state_delta' || t === 'state_updated') {
+          bus.dispatch('state_delta_mismatch', { project: name });
+        }
+        return;
+      }
+      if (t === 'state_updated') {
+        if (!data || data.project !== name) return;
+        currentState = data;
+      } else if (t === 'state_delta') {
+        const next = applyStateDelta(currentState, data);
+        if (!next) {
+          bus.dispatch('state_delta_mismatch', { project: name });
+          return;
+        }
+        currentState = next;
+        bus.dispatch('state_updated', next);
+        return;
+      }
       bus.dispatch(t, data);
     });
   }
@@ -97,6 +131,7 @@ export function disconnectEvents() {
   clearTimeout(retryTimer);
   retryTimer = null;
   currentName = '';
+  currentState = null;
   downSince = 0;
   retryDelay = 0;
   if (current) { current.close(); current = null; }

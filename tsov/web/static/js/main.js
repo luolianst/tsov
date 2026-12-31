@@ -3,7 +3,7 @@
 import { t, initI18n, getLang, setLang } from './i18n.js';
 import { api } from './api.js';
 import { initLocationShortcuts } from './location-shortcuts.js';
-import { bus, connectEvents } from './events.js';
+import { bus, connectEvents, updateEventBaseline } from './events.js';
 import { KEYS_W, store, setState, setError, toast, setLiveSync, setLiveOperation, setLiveMetrics, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, setSelection, splitPartner, setPartner, clearPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs, tempo, beatsPerBar, cycleFollowMode, setRowHeightPx, setLaneHeightMode, setWheelMode, beginProjectListLoad, isProjectListLoadCurrent } from './state.js';
 import { xOf } from './geom.js';
 import { bumpPlayheadMove } from './render/scheduler.js';
@@ -11,6 +11,7 @@ import * as roll from './editor/roll.js';
 import * as timeline from './timeline.js';
 import * as dock from './dock.js';
 import * as lanes from './editor/lanes.js';
+import * as clipTools from './editor/clip_tools.js';
 import { initTheme, setTheme, themeName, initUiScale, setUiScale, uiScale, trackColorFor } from './theme.js';
 import { initDiffBadge } from './editor/diff.js';
 import { initComparison } from './editor/compare.js';
@@ -236,7 +237,7 @@ async function openProject(name) {
     /* P86c：记住上次打开的工程，刷新/重开页面时恢复（而不是谁 mtime 新就开谁） */
     try { localStorage.setItem('tsov.lastProject', name); } catch (e) { /* 隐私模式忽略 */ }
     lastLiveSyncNotice = '';
-    connectEvents(name);
+    connectEvents(name, s);
     chat.switchProject(name);
     /* P86j：后台预热实时宿主（失败静默），就绪后回刷设备与休眠轨状态。 */
     previewSnapshot.resetForProjectSwitch();
@@ -1034,6 +1035,7 @@ function boot() {
   $('keys-close').addEventListener('click', () => toggleKeys(false));
 
   const reg = registerAction;
+  clipTools.register(reg);
   reg({ id: 'cancel', keys: 'Escape', allowInInput: true, group: t('全局 / 对话'), label: t('关闭弹窗/菜单 · 回智能指针 · 清选区 · 退单轨'), ctx: 'global', run: () => {
     if (isDialogOpen()) { closeActiveDialog(); return true; }
     if (auditionHistory.closeDialog()) return true;
@@ -1043,6 +1045,7 @@ function boot() {
     if (!$('dlg-fav').hidden) { $('dlg-fav').hidden = true; return true; }
     if (!$('dlg-del').hidden) { $('dlg-del').hidden = true; return true; }
     if (!dlgKeys.hidden) { dlgKeys.hidden = true; return true; }
+    if (store.viewMode === 'lanes' && clipTools.cancel()) return true;
     if (tools.cancelTool()) return true;
     if (store.viewMode === 'single' && store.selection && store.selection.indices && store.selection.indices.length) {
       setSelection(store.singleTrack, []);
@@ -1118,6 +1121,7 @@ function boot() {
   reg({ id: 'delete', keys: ['Delete', 'Backspace'], displayKeys: 'Delete / Backspace', group: t('单轨工具与选区'), label: t('删除选中音符或选中片段'), ctx: 'selection', run: async () => {
     const hasNotes = !!(store.selection && store.selection.indices && store.selection.indices.length);
     const hasParts = !!(store.partSelection && store.partSelection.ids.length);
+    if (store.viewMode === 'lanes' && store.clipSelection.length) return clipTools.action('delete');
     if (store.viewMode === 'single' && hasNotes) return applySelectionOp('delete');
     if (hasParts) return deleteSelectedPart();
     if (hasNotes) return applySelectionOp('delete');
@@ -1127,6 +1131,7 @@ function boot() {
   reg({ id: 'cut', keys: 'Ctrl+X', group: t('单轨工具与选区'), label: t('剪切选区音符'), ctx: 'single', run: () => tools.cutSel() });
   reg({ id: 'paste', keys: 'Ctrl+V', group: t('单轨工具与选区'), label: t('粘贴到播放头'), ctx: 'single', run: () => tools.pasteTo(store.playhead) });
   reg({ id: 'duplicate', keys: 'Ctrl+D', group: t('单轨工具与选区'), label: t('紧跟选区再制'), ctx: 'project', run: () => {
+    if (store.viewMode === 'lanes' && store.clipSelection.length) return clipTools.action('duplicate');
     if (store.viewMode === 'single' && store.selection && store.selection.indices.length) return tools.duplicateSel();
     if (store.partSelection && store.partSelection.ids.length) return duplicateSelectedParts(false);
     if (store.viewMode === 'single') return tools.duplicateSel();
@@ -1138,7 +1143,7 @@ function boot() {
       hasProject: !!store.project,
       viewMode: store.viewMode,
       selCount: (store.selection && store.selection.indices) ? store.selection.indices.length : 0,
-      hasPartSel: !!store.partSel,
+      hasPartSel: !!store.partSel || !!store.clipSelection.length,
       modalOpen: isDialogOpen() || !dlgKeys.hidden || !$('dlg-export').hidden || !$('dlg-fav').hidden || !$('dlg-del').hidden || !$('dlg-audition-history').hidden,
     }),
     isDialogOpen: () => isDialogOpen() || !dlgKeys.hidden || !$('dlg-export').hidden || !$('dlg-fav').hidden || !$('dlg-del').hidden || !$('dlg-audition-history').hidden,
@@ -1411,9 +1416,23 @@ function boot() {
   });
 
   /* SSE → store（本地直接消费事件负载，契约 §六 数据流） */
+  let stateDeltaRecoveryId = 0;
   bus.on('state_updated', (s) => {
     if (!s || s.project !== store.project) return;
+    stateDeltaRecoveryId += 1;
+    updateEventBaseline(s);
     setState(s, { preserveSelection: true, expectedProject: store.project });
+  });
+  bus.on('state_delta_mismatch', async (patch) => {
+    const project = store.project;
+    if (!project || !patch || patch.project !== project) return;
+    const requestId = ++stateDeltaRecoveryId;
+    try {
+      const state = await api.getState(project);
+      if (requestId !== stateDeltaRecoveryId || store.project !== project) return;
+      updateEventBaseline(state);
+      setState(state, { preserveSelection: true, expectedProject: project });
+    } catch (e) { /* the next SSE delta retries recovery against its base version */ }
   });
   bus.on('live_sync', (d) => {
     setLiveSync(d, { silent: true });
@@ -1428,6 +1447,7 @@ function boot() {
       const request = beginProjectListLoad();
       const s = await api.getState(project);
       if (store.project !== project || !isProjectListLoadCurrent(request)) return;
+      updateEventBaseline(s);
       setState(s, { preserveSelection: true, expectedProject: project });
       bus.dispatch('toast', t('已重新连接（状态已同步）'));
     } catch (e) { /* 拉取失败：留给下一次事件或手动刷新 */ }

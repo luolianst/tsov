@@ -385,6 +385,24 @@ body.chat-folded #rail-chat { display: flex; }
 }
 /* 显式排位（隐藏 stage-head 时不影响行分配） */
 #stage-head { grid-row: 1; }
+#clip-bar:not([hidden]) {
+  grid-row: 1; min-width: 0; display: flex; align-items: center; gap: 6px;
+  height: 36px; padding: 0 8px; overflow-x: auto; scrollbar-width: thin;
+  white-space: nowrap; color: var(--muted); background: var(--bg-elev);
+  border-bottom: 1px solid var(--border); font-size: var(--fs-sm);
+  container-type: inline-size;
+}
+#clip-bar[hidden] { display: none; }
+#layout:has(#clip-bar:not([hidden])) #track-list-top { height: calc(var(--markers-h) + 36px); }
+#clip-bar > * { flex: none; }
+.clip-actions { display: flex; align-items: center; gap: 2px; }
+#clip-bar button { display: inline-flex; align-items: center; gap: 4px; padding: 0 6px; height: 25px; font-size: var(--fs-sm); }
+#clip-bar button:not(.on) { background: transparent; border-color: transparent; }
+#clip-bar button:not(:disabled):not(.on):hover { background: var(--bg-hover); border-color: var(--border); }
+#clip-bar button:disabled { opacity: .42; }
+#clip-count { margin-left: auto; padding-inline: 5px; font-variant-numeric: tabular-nums; }
+@container (max-width: 830px) { #clip-bar .clip-caption { display: none; } }
+@container (max-width: 580px) { #clip-bar #clip-count { display: none; } }
 #ruler { grid-row: 2; }
 #markers { grid-row: 3; }
 #stage-body { grid-row: 4; }
@@ -1394,6 +1412,8 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 }
 
 /* ============ UI v2.1 U2：统一传输 / 多选 / 弹窗 / 通知栈 ============ */
+#btn-play .btn-txt { min-width: 2em; text-align: center; }
+:lang(en) #btn-play .btn-txt { min-width: 4.5em; }
 #btn-play.playing { background: var(--text); color: var(--bg-elev); border-color: var(--text); }
 #btn-play:not(.playing):not(:disabled) {
   background: var(--accent); color: var(--on-accent); border-color: var(--accent);

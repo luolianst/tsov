@@ -71,7 +71,8 @@ export function snapTime(t, free) {
   t = Math.max(0, Number(t) || 0);
   if (free) return t;
   const beat = 60 / tempo();
-  const grid = (store.snapFrac && store.snapFrac > 0) ? beat * store.snapFrac : beat;
+  if (!store.snapFrac) return t;
+  const grid = beat * store.snapFrac;
   return Math.max(0, Math.round(t / grid) * grid);
 }
 
@@ -122,7 +123,7 @@ export function beginAudioDrag(ti, hit, e, drawFn) {
   const trk = store.score.tracks[ti];
   const base = audioClipsOf(trk).map((c) => Object.assign({}, c));
   const mode = (e.altKey && hit.zone === 'trim-out') ? 'stretch' : hit.zone;
-  drag = { ti, mode, idx: hit.idx, startX: e.clientX, alt: !!e.altKey,
+  drag = { ti, mode, idx: hit.idx, startX: e.clientX, alt: !!e.altKey, project: store.project, version: store.projectVersion,
            base, preview: base.map((c) => Object.assign({}, c)), moved: false, targetTi: ti };
   selClip = { ti, idx: hit.idx };
   if (typeof drawFn === 'function') lastDraw = drawFn;
@@ -174,6 +175,9 @@ export async function finishAudioDrag() {
   drag = null;
   const fn = lastDraw;
   if (!d || !d.moved || !store.project) { fn(); return; }
+  if (d.project !== store.project || d.version !== store.projectVersion) {
+    fn(); setError(t('工程已变化，请重新选择片段')); return;
+  }
   const clips = d.preview.map((c) => ({
     clip_id: c.clip_id || '', file: c.file, start: r6(c.start), src_offset: r6(c.src_offset),
     src_len: c.src_len == null ? null : r6(c.src_len), stretch: r6(c.stretch || 1),
@@ -190,11 +194,11 @@ export async function finishAudioDrag() {
       const r = await api.postBatch(store.project, t('移动音频片段到另一轨'),
         [{ op: 'move_audio_clip_to_track', track: d.ti,
            value: { clip_id: c.clip_id || '', target_track: d.targetTi,
-                    start: r6(c.start) } }], null);
+                    start: r6(c.start) } }], null, d.version);
       if (!r.applied) setError(t('被拒：') + (r.errors || []).join('；'));
     } else {
       const r = await api.postBatch(store.project, LABEL[d.mode] || t('编辑音频片段'),
-        [{ op: 'set_audio_clips', track: d.ti, value: { clips } }], null);
+        [{ op: 'set_audio_clips', track: d.ti, value: { clips } }], null, d.version);
       if (!r.applied) setError(t('被拒：') + (r.errors || []).join('；'));
     }
   } catch (e) { setError(e.message); }
@@ -211,7 +215,7 @@ export function drawClipBlocks(ctx, o) {
     const w = g.w == null ? 3 * v.pxPerSec : g.w;   /* 素材时长未知：占位宽（peaks 拉回后重绘） */
     const x0 = g.x0, x1 = x0 + w;
     if (x1 < o.xLo || x0 > o.xHi) return;
-    const isSel = o.selIdx != null && o.selIdx === idx;
+    const isSel = o.selIds ? o.selIds.has(c.clip_id || '@' + idx) : o.selIdx != null && o.selIdx === idx;
     ctx.fillStyle = o.col;
     ctx.globalAlpha = o.inDrag ? 0.30 : (isSel ? 0.26 : (o.dim ? 0.10 : 0.16));
     ctx.fillRect(x0, o.yTop, w, o.hh);
@@ -266,8 +270,11 @@ export function drawClipBlocks(ctx, o) {
       ctx.fillRect(x0, o.yTop, 5, 5);
       ctx.fillRect(Math.max(x0 + 5, x1 - 5), o.yTop, 5, 5);
     }
-    ctx.strokeStyle = p.keySep;
+    ctx.save();
+    ctx.strokeStyle = isSel ? o.col : p.keySep;
+    if (isSel) ctx.lineWidth = 2;
     ctx.strokeRect(x0 + 0.5, o.yTop + 0.5, Math.max(2, w) - 1, o.hh - 1);
+    ctx.restore();
     if (!o.dim && w > 64 && o.label) {
       const st = (c.stretch && Math.abs(c.stretch - 1) > 1e-6) ? (' ×' + Number(c.stretch).toFixed(2)) : '';
       ctx.fillStyle = p.laneLabel;

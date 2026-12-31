@@ -75,7 +75,6 @@
 
   <div class="tb-right">
     <span id="live-warmup-pill" class="live-warmup-pill" hidden title="实时宿主后台热身进度" data-i18n-title></span>
-    <span id="live-operation-pill" class="live-operation-pill" hidden title="实时插件加载状态" data-i18n-title></span>
     <button id="btn-keys" title="快捷键速查（?）" aria-label="快捷键速查（?）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#keyboard"/></svg></button>
     <span id="save-state" class="save-state" title="工程保存状态" data-i18n-title>—</span>
     <button id="btn-theme" title="切换深/浅（母版双态）" aria-label="切换深/浅（母版双态）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#contrast"/></svg></button>
@@ -190,6 +189,15 @@
   <div id="rail-tracks" class="rail" title="展开轨道面板" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#layers"/></svg><span data-i18n>轨道</span></div>
 
   <section id="roll-wrap">
+    <div id="clip-bar" role="toolbar" aria-label="片段编辑" hidden>
+      <div id="clip-modes" class="clip-actions"></div>
+      <span class="tl-sep"></span>
+      <div id="clip-ops" class="clip-actions"></div>
+      <span class="tl-sep"></span>
+      <label class="tl-ck"><input type="checkbox" id="clip-snap"><span data-i18n>吸附</span></label>
+      <select id="clip-grid" aria-label="片段网格"></select>
+      <span id="clip-count" aria-live="polite"></span>
+    </div>
     <div id="stage-head" hidden>
       <button id="btn-back-lanes" title="返回总谱预览（Esc）" data-i18n-title><svg class="ic" aria-hidden="true"><use href="icons.svg#arrow-left"/></svg><span class="btn-txt" data-i18n>总谱</span></button>
       <span class="sb-chip"><span id="single-chip" class="track-chip"></span><b id="single-name">—</b></span>
@@ -459,6 +467,7 @@
 <div id="warn-card" class="warn-card" hidden></div>
 
 <footer id="statusbar">
+  <span id="live-operation-pill" class="live-operation-pill" hidden title="实时插件加载状态" data-i18n-title></span>
   <span id="status-summary" class="muted" data-i18n>未打开工程</span>
   <span id="status-diff"></span>
   <button id="compare-summary" aria-label="改动对比" data-i18n-aria hidden></button>

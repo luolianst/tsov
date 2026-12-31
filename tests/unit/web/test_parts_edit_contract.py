@@ -42,4 +42,13 @@ def test_part_and_track_shortcuts_use_command_layer():
     timeline = (JS / "timeline.js").read_text(encoding="utf-8")
     assert "duplicateSelectedParts(false)" in main
     assert "op: 'duplicate_track'" in timeline
-    assert "openPartMenu(ti, hit.part.id" in (JS / "editor" / "lanes.js").read_text(encoding="utf-8")
+    lanes = (JS / "editor" / "lanes.js").read_text(encoding="utf-8")
+    clips = (JS / "editor" / "clip_tools.js").read_text(encoding="utf-8")
+    assert "clips.context(e, ti, hit)" in lanes
+    assert "duplicateSelectedParts(true)" in clips
+    assert "clipTools.register(reg)" in main
+    assert "api.postBatch(name, t(label), commands, null, store.projectVersion)" in clips
+    for op in ("split_part", "split_audio_clip", "merge_parts", "merge_audio_clips",
+               "add_part", "add_audio_clip", "delete_part", "set_audio_clips"):
+        assert f"op: '{op}'" in clips
+    assert "openPartMenu(" in (JS / "editor" / "roll.js").read_text(encoding="utf-8")
