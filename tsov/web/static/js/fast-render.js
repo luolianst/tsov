@@ -89,6 +89,13 @@ export async function fastRender(action, track = null, opts = {}) {
       unsupported_source: '音源设置不支持分段',
     }[x.reason] || x.reason));
     status.textContent = summary(r) + ' · ' + clock() + (reasons.length ? ' · ' + reasons.join(', ') : '');
+    const why = { cold: '首次计算', body: '段内音符变化', preroll: '预演音符变化',
+      both: '预演与段内音符变化', boundary: '切点变化', context: '音源或渲染设置变化',
+      damaged: '缓存校验失败', evicted: '缓存缺失' };
+    const changes = r.tracks.flatMap(row => (row.spans || []).filter(s => s.reason !== 'hit')
+      .map(s => '#' + (row.track + 1) + ' ' + s.start.toFixed(2) + '–' + s.stop.toFixed(2)
+        + 's ' + t(why[s.reason] || s.reason)));
+    if (changes.length) status.textContent += ' · ' + changes.join(' / ');
     if (r.silent_tracks?.length) {
       job.silentTracks = r.silent_tracks.map(row => row.name).join('、');
       status.textContent += ' · ' + t('未出声：{tracks}', {tracks: job.silentTracks});

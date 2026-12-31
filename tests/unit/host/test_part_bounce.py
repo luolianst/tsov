@@ -105,7 +105,9 @@ def test_independent_processes_crop_preroll_and_reuse(rig):
     t.notes[0].velocity = .6
     assert render().rendered == (0,)
     t.notes[2].velocity = .25
-    assert render().rendered == (0, 1)
+    changed = render()
+    assert changed.rendered == (0, 1)
+    assert changed.reasons == ("body", "preroll", "hit")
     t.notes[2].velocity = .35
     assert not render().rendered
     assert not t.freeze
@@ -116,10 +118,10 @@ def test_cache_damage_repairs_only_bad_row_and_checks_real_content(rig, tmp_path
     a = render()
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("UPDATE dry SET pcm=zeroblob(length(pcm)) WHERE key=?", (a.segments[1].key,))
-    assert render().rendered == (1,)
+    assert render().reasons == ("hit", "damaged", "hit")
     for name in ("test.state", "PianoPhysics.vst3", "host.exe"):
         (tmp_path / name).write_bytes(b"changed")
-        assert render().rendered == (0, 1, 2)
+        assert render().reasons == ("context",) * 3
 
 
 def test_apply_fx_once_after_join_including_tail(rig, monkeypatch):
