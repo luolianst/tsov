@@ -31,6 +31,7 @@ export const store = {
   project: null,
   projectRevision: 0,
   projectVersion: null,
+  fastRender: null,
   projects: [],
   score: null,                 // Score JSON（ADR-0005 schema）
   derived: null,               // U3-2：派生索引缓存 {lo,hi,tEnd,totalNotes,perTrack:[{lo,hi,maxDur,byStart}]}
@@ -268,6 +269,7 @@ export function setState(s, opts) {
   store.projectRevision = incomingRevision;
   store.projectVersion = incomingVersion;
   if (switched) {
+    store.fastRender = null;
     store.clipTool = 'smart';
     store.partSel = null;
     store.partSelection = null;
@@ -1202,6 +1204,9 @@ export function snapshot() {
     project: store.project,
     projectRevision: store.projectRevision,
     projectVersion: store.projectVersion,
+    fastRender: store.fastRender?.project === store.project ? {
+      ...store.fastRender, tracks: store.fastRender.tracks.map(row => ({...row, rendered: row.rendered?.slice()})),
+    } : null,
     projectSummary: projectSummary ? { ...projectSummary } : null,
     score: store.score,               // ADR-0005 schema（大对象，按需取字段）
     summary: store.summary,

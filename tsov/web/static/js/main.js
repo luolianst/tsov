@@ -2,6 +2,7 @@
 
 import { t, initI18n, getLang, setLang } from './i18n.js';
 import { api } from './api.js';
+import { fastRender, leaveFastRender } from './fast-render.js';
 import { initLocationShortcuts } from './location-shortcuts.js';
 import { bus, connectEvents, updateEventBaseline } from './events.js';
 import { KEYS_W, store, setState, setError, toast, setLiveSync, setLiveOperation, setLiveMetrics, fitView, setView, clearDiff, setDiff, setAnnotations, clearAnnotations, setSnap, setViewMode, setSingleTrack, fitViewTrack, refTag, favSource, bookmarks, setSelBookmark, setLoopOn, setLoop, setPlayhead, setSelection, splitPartner, setPartner, clearPartner, audioClipsOf, setMetaParams, paramLabel, setSplitSameAxis, setRefs, clearRefs, tempo, beatsPerBar, cycleFollowMode, setRowHeightPx, setLaneHeightMode, setWheelMode, beginProjectListLoad, isProjectListLoadCurrent } from './state.js';
@@ -222,6 +223,7 @@ async function openProject(name) {
       refreshToolbar();
       return;
     }
+    await leaveFastRender();
     try { await playback.stopAll(); } catch (e) { /* 停播失败不阻断切工程 */ }
     setPlayhead(0);
     setLoop(null);
@@ -1169,6 +1171,13 @@ function boot() {
     dlgExport.hidden = false;
   }
   $('ex-cancel').addEventListener('click', () => { dlgExport.hidden = true; });
+  $('ex-fast').addEventListener('click', () => {
+    dlgExport.hidden = true;
+    fastRender('preview', null, {
+      bit_depth: $('ex-depth').value,
+      range: ($('ex-range').checked && store.loop) ? [store.loop.start, store.loop.end] : null,
+    });
+  });
   $('ex-run').addEventListener('click', async () => {
     if (!store.project) return;
     const btn = $('ex-run');
@@ -1184,6 +1193,7 @@ function boot() {
       const files = r.files || [];
       $('ex-result').hidden = false;
       $('ex-result').textContent = t('✓ 已导出 ') + files.length + t(' 个文件 → ') + r.out_dir +
+        (r.render_mode === 'continuous' ? '\n· ' + t('连续渲染') : '') +
         (r.range ? t('\n· 选段 ') + r.range[0] + ' – ' + r.range[1] + t(' s（音频产物）') : '') +
         t('\n· 位深 ') + (r.bit_depth || 'PCM_16') + '\n' +
         files.map((f) => '· ' + f).join('\n');

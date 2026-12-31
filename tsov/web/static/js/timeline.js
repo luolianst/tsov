@@ -3,6 +3,7 @@ import { t } from './i18n.js';
 
 import { bus } from './events.js';
 import { api } from './api.js';
+import { fastRender } from './fast-render.js';
 import { KEYS_W, store, tempo, beatsPerBar, segments, scoreBounds, setSelection, setSelectedTracks, toggleSelectedTrack, selectTrackRange, setError, partnerOf, setPartner, swapMainPartner, toggleRef, cycleTrackVis, setPartnerLane, setAutoLane, trackLanes, refTag, paramLabel, hasVelocityLane, toggleVelocityLane, bookmarks, folderTracks, setLoop, setLoopOn, setSelBookmark, setSelFolder, toggleFolderCollapse, setSingleTrack } from './state.js';
 import { pal, trackColors, trackColorFor } from './theme.js';
 import { seekTo } from './playback.js';
@@ -694,8 +695,10 @@ function renderTracks(el) {
       quickFreeze.className = 'ms track-freeze-quick' + (tr.freeze ? ' on' : '');
       quickFreeze.dataset.track = String(ti);
       quickFreeze.dataset.testid = 'track-freeze-quick-' + ti;
-      quickFreeze.textContent = '❄';
-      quickFreeze.title = tr.freeze ? t('解冻此轨') : t('冻结此轨');
+      const fastFrozen = tr.freeze?.render_mode === 'fast';
+      quickFreeze.textContent = fastFrozen ? '⚡' : '❄';
+      quickFreeze.title = fastFrozen ? t('快速冻结 · 正式导出使用连续渲染') + ' · ' + t('解冻此轨')
+        : tr.freeze ? t('解冻此轨') : t('冻结此轨');
       quickFreeze.setAttribute('aria-label', quickFreeze.title);
       quickFreeze.disabled = freezeBusyTracks.has(ti);
       quickFreeze.addEventListener('click', (e) => {
@@ -714,7 +717,7 @@ function renderTracks(el) {
       fr.title = isStale
         ? t('冻结资产已过期/缺失：请右键重新冻结或解冻')
         : t('已冻结：源侧锁定，混音仍可调（右键解冻/重冻）');
-      top.appendChild(fr);
+      if (isStale || tr.freeze.render_mode !== 'fast') top.appendChild(fr);
     }
 
     const sub = document.createElement('div');
@@ -784,6 +787,11 @@ function renderTracks(el) {
           label: t('转乐谱…（实验性）'),
           fn: () => bus.dispatch('voice2score', { track: ti }),
         }] : []),
+        ...(/(?:^vst3:|[\\/])PianoPhysics\.vst3$/i.test(tr.instrument?.program || '') && tr.notes?.length ? [
+          { label: t(tr.freeze ? '快速重新冻结' : '快速冻结'), id: 'fast-freeze',
+            fn: () => fastRender('freeze', ti, {force: !!tr.freeze}) },
+        ] : []),
+        { label: t('快速试听导出此轨'), id: 'fast-preview', fn: () => fastRender('preview', ti) },
         { label: t('冻结所选轨道（') + selectedTargets.length + t('）'),
           fn: () => batchFreezeTracks('freeze', selectedTargets, t('冻结所选')) },
         { label: t('解冻所选轨道（') + selectedTargets.length + t('）'),
@@ -1164,9 +1172,10 @@ export function openBmMenu(x, y, items) {
   menuEl = document.createElement('div');
   menuEl.className = 'bm-menu';
   menuEl.style.left = Math.min(x, window.innerWidth - 140) + 'px';
-  menuEl.style.top = Math.min(y, window.innerHeight - 30 - items.length * 24) + 'px';
+  menuEl.style.top = Math.max(6, Math.min(y, window.innerHeight - 30 - items.length * 24)) + 'px';
   for (const it of items) {
     const b = document.createElement('button');
+    if (it.id) b.dataset.action = it.id;
     b.textContent = it.label;
     if (it.disabled) {
       b.classList.add('bm-disabled');   /* 置灰占位（效果参数——随 P26 批开放） */

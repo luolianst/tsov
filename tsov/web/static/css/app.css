@@ -1016,6 +1016,20 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
 .set-foot { border-top: 1px solid var(--border); padding: 6px 10px 2px; text-align: right; color: var(--faint); font-size: var(--fs-xs); }
 
 /* ---- 三级弹窗（导出 / 恢复收藏） ---- */
+#fast-panel {
+  position: fixed; right: 16px; bottom: 28px; z-index: 80;
+  width: min(360px, calc(100vw - 32px)); padding: 12px 14px;
+  background: var(--bg-elev); border: 1px solid var(--border-strong);
+  border-top: 2px solid var(--accent); box-shadow: var(--shadow-pop); border-radius: var(--r-ctl);
+}
+.fast-head, .fast-preview-row { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+.fast-head button, .fast-preview-row button { flex: none; }
+.fast-head strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#fast-status { margin-top: 6px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#fast-audio { width: 100%; height: 34px; margin: 12px 0 8px; }
+#fast-save { color: var(--accent-ink); }
+body:has(#fast-panel:not([hidden])) #notify-stack { bottom: 210px; }
+.fast-preview-row { border-top: 1px solid var(--border); padding-top: 10px; color: var(--muted); font-size: var(--fs-sm); }
 .dlg-wrap {
   position: fixed; inset: 0; z-index: 90;
   background: var(--scrim);
@@ -1161,6 +1175,7 @@ body.chat-resizing { cursor: col-resize; user-select: none; }
   padding: 2px 7px; border-radius: var(--r-ctl); font-size: var(--fs-xs, 11px); pointer-events: none;
 }
 .bm-menu {
+  max-height: calc(100vh - 12px); overflow-y: auto;
   position: fixed; z-index: 62; background: var(--bg-elev);
   border: 1px solid var(--border); box-shadow: var(--shadow-pop);
   border-radius: var(--r-ctl); padding: 3px 0; min-width: 120px;
