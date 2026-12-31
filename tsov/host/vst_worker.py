@@ -640,9 +640,15 @@ class VstWorker:
         # （否则状态永久「打开中」、后续开窗被单窗锁拒，需 worker/服务重启自愈）。
         epoch_before = self._editor_epochs.get(apath, 0)
         self._editor_error = None
-        self._editor_state_paths.pop(apath, None)
-        res = self._request("open_editor", timeout=LOAD_TIMEOUT, path=apath, sr=int(sr),
-                            state_path=str(state), **settings)
+        # MCP binds a pending save to this window at open time. Reserve the
+        # path before the RPC so a fast error/close can revoke it permanently.
+        self._editor_state_paths[apath] = str(state)
+        try:
+            res = self._request("open_editor", timeout=LOAD_TIMEOUT, path=apath, sr=int(sr),
+                                state_path=str(state), **settings)
+        except Exception:
+            self._editor_state_paths.pop(apath, None)
+            raise
         self._editor_open = apath
         self._editor_last_plugin = apath
         if self._editor_epochs.get(apath, 0) != epoch_before:
@@ -728,7 +734,7 @@ def editor_status() -> dict:
     if plugin:
         out["plugin"] = plugin
         state = getattr(w, "_editor_state_paths", {}).get(plugin)
-        if state:
+        if state and not out.get("editor_error"):
             out["state_path"] = state
     return out
 
