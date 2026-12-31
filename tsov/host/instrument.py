@@ -335,7 +335,17 @@ class VST3Source(SoundSource):
                 cancel_event=cancel_event, deadline=deadline,
             )  # 失败 → RuntimeError
             return
-        _INPROC_OWNER.submit(self._open_inproc).result()
+        # Command-line callers may already have initialised JUCE on the main
+        # thread. Moving their work to a pool would block on that same thread.
+        self._main_thread = threading.current_thread() is threading.main_thread()
+        self._inproc_call(self._open_inproc)
+
+    def _inproc_call(self, fn, *args):
+        if self._main_thread:
+            if threading.current_thread() is not threading.main_thread():
+                raise RuntimeError("主线程创建的进程内插件必须在主线程使用")
+            return fn(*args)
+        return _INPROC_OWNER.submit(fn, *args).result()
 
     def _open_inproc(self) -> None:
         import dawdreamer as daw
@@ -403,10 +413,10 @@ class VST3Source(SoundSource):
                 params=self._params, preset=self._preset,
                 cancel_event=cancel_event, deadline=deadline,
             )
-        return _INPROC_OWNER.submit(
+        return self._inproc_call(
             self._render_inproc, events_from_notes(notes), samplerate, n_frames,
             cancel_event, deadline,
-        ).result()
+        )
 
     def _render_inproc(self, events, samplerate, n_frames, cancel_event, deadline):
         check_request_abort(cancel_event, deadline, "VST3 渲染")
@@ -431,7 +441,7 @@ class VST3Source(SoundSource):
         进程内模式丢弃引擎/插件引用（GC 回收）。"""
         if self._worker is not None:
             return
-        _INPROC_OWNER.submit(self._release_inproc).result()
+        self._inproc_call(self._release_inproc)
 
     def _release_inproc(self) -> None:
         self._proc = None
