@@ -295,7 +295,7 @@ export function down(e, ti, hit) {
     select(has ? store.clipSelection.filter(r => key(r) !== key(row)) : [...store.clipSelection, row]);
     return true;
   }
-  if (e.shiftKey) {
+  if (e.shiftKey && !(row.kind === 'midi' && hit.zone !== 'move')) {
     const anchor = store.clipSelection.at(-1) || row;
     const list = allRows().sort((a, b) => a.track - b.track || byTime(a, b));
     const i = list.findIndex(r => key(r) === key(anchor)), j = list.findIndex(r => key(r) === key(row));

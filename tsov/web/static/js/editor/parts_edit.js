@@ -144,7 +144,9 @@ export function beginPartDrag(ti, hit, e, drawFn, laneResolver = null) {
   const orig = base.find((p) => String(p.id) === String(hit.part.id));
   if (!orig) return;
   if ((e.ctrlKey || e.metaKey) && !e.altKey) { togglePartSelection(ti, orig.id); return; }
-  if (e.shiftKey) { rangePartSelection(ti, orig.id); return; }
+  const stretch = !!e.shiftKey && hit.zone !== 'move' && trk.kind !== 'audio';
+  if (stretch && !(orig.length > 0)) return;
+  if (e.shiftKey && !stretch) { rangePartSelection(ti, orig.id); return; }
   if (store.viewMode === 'single' && store.tool === 'scissors' && hit.zone === 'move' && !e.altKey) {
     splitPartAt(ti, orig.id, tOf(e.offsetX));
     return;
@@ -157,7 +159,7 @@ export function beginPartDrag(ti, hit, e, drawFn, laneResolver = null) {
   const origins = base.filter((p) => selected.includes(String(p.id)));
   if (!origins.length) origins.push(orig);
   drag = {
-    ti, mode: hit.zone, idx: hit.idx, orig, origins, base, preview: base,
+    ti, stretch, mode: hit.zone, idx: hit.idx, orig, origins, base, preview: base,
     project: store.project, version: store.projectVersion,
     startX: e.clientX, startY: e.clientY, startT: orig.start,
     copy: !!e.altKey && hit.zone === 'move', linked: !!e.altKey && !!(e.ctrlKey || e.metaKey),
@@ -216,6 +218,13 @@ export function updatePartDrag(e) {
     const e2 = Math.max(part.start + MIN_LEN, snapPartTime(end + dt));
     part.length = Math.max(MIN_LEN, e2 - part.start);
   }
+  if (d.stretch) {
+    part.start = r6(Math.max(0, part.start));
+    part.length = r6(d.mode === 'trim-in' ? end - part.start : part.length);
+    part.notes = o.notes.map(n => ({ ...n, start: r6(n.start / o.length * part.length),
+      end: r6(n.end / o.length * part.length) }));
+    store.partStretch = { track: d.ti, part: o.id, start: part.start, length: part.length };
+  }
   if (d.mode === 'move' && d.copy) {
     // Alt 复制时保留原片段；每个选中片段沿同一位移预览。
     d.preview = d.base.concat(d.origins.map((source, i) => ({
@@ -248,9 +257,24 @@ export function updatePartDrag(e) {
   lastDraw();
 }
 
+export function stretchNotes(ti) {
+  if (!drag?.stretch || drag.ti !== ti) return null;
+  return drag.preview.flatMap(p => p.notes.map(n => ({
+    ...n, start: p.start + n.start, end: p.start + n.end,
+  })));
+}
+
+function cancelPartDrag() {
+  if (!drag) return;
+  drag = null;
+  store.partStretch = null;
+  lastDraw?.();
+}
+
 export async function finishPartDrag() {
   const d = drag;
   drag = null;
+  store.partStretch = null;
   const fn = lastDraw;
   if (!d || !store.project) { if (fn) fn(); return; }
   if (d.project !== store.project || d.version !== store.projectVersion) {
@@ -299,8 +323,15 @@ export async function finishPartDrag() {
   } else {
     const p = d.preview.find((x) => String(x.id) === String(o.id));
     if (!p) { if (fn) fn(); return; }
-    label = d.mode === 'trim-in' ? t('裁剪片段') : t('延伸片段');
-    commands = [d.mode === 'trim-in'
+    if (d.stretch && r6(p.length) === r6(o.length) && r6(p.start) === r6(o.start)) {
+      if (fn) fn();
+      return;
+    }
+    label = d.stretch ? t('拉伸片段') : d.mode === 'trim-in' ? t('裁剪片段') : t('延伸片段');
+    commands = [d.stretch
+      ? { op: 'resize_part', track: d.ti,
+          value: { part: o.id, start: r6(p.start), length: r6(p.length), mode: 'stretch' } }
+      : d.mode === 'trim-in'
       ? { op: 'resize_part', track: d.ti,
           value: { part: o.id, start: r6(p.start), length: r6(p.length), mode: 'crop' } }
       : { op: 'resize_part', track: d.ti,
@@ -507,6 +538,15 @@ export function openPartMenu(ti, id, x, y, splitTime = null) {
 
 /* 模块级 mouseup：视图只需在 mousedown 启动；松手统一提交（Delete/Backspace 统一走 keymap.js） */
 if (typeof window !== 'undefined') {
+  window.addEventListener('blur', cancelPartDrag);
+  window.addEventListener('pointercancel', cancelPartDrag);
+  window.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && drag) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      cancelPartDrag();
+    }
+  }, true);
   window.addEventListener('mouseup', () => { if (drag) finishPartDrag(); });
 }
 

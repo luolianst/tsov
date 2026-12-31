@@ -45,7 +45,7 @@
   力度 = Note.velocity 派生 bars 视图，零新 op）
 - v0.2 批C 后段增补（2026-10-08 轨管理）：move_track（轨重排——移除后插入；书签 ref=轨名不受影响）
   / move_folder（文件夹成员整块移动 = 成员连续化，显示序随块序；P4/P5）
-- S3.2 增补（2026-10-18 Part）：add_part / move_part / copy_part / resize_part（loop 右拉延伸 / crop 裁剪 /
+- S3.2 增补（2026-10-18 Part）：add_part / move_part / copy_part / resize_part（stretch 等比拉伸 / loop 右拉延伸 / crop 裁剪 /
   start 左拉 trim）/ delete_part / move_part_to_track（MIDI→MIDI）；set_notes 支持 part 级 local notes。
   所有 op 仍走 EditBatch 事务 + 快照窗口；默认 Part 与旧平铺 notes 双读兼容。
 - 事务协议：EditBatch.apply(score) 在深拷贝上逐条执行——非法命令被拒绝并记录 error，

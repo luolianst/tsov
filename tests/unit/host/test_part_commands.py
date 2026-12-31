@@ -456,3 +456,47 @@ def test_note_ops_on_multi_part_track_update_owning_parts():
     p_a, p_b = reloaded.tracks[0].parts
     assert [(round(n.start, 3), n.pitch_midi) for n in p_a.notes] == [(0.2, 60), (1.0, 62)]
     assert [(round(n.start, 3), n.pitch_midi) for n in p_b.notes] == [(0.5, 72), (0.2, 69)]
+
+def test_stretch_edges_roundtrip(tmp_path):
+    part = Part(id="p", start=8, length=4, notes=[_note(.5, 1.75), _note(1.9, 3)])
+    project = Project.create("stretch", _score(_track([part])), parent=tmp_path)
+    import pretty_midi
+    from tsov.midi.export import score_to_midi
+
+    for start, length, bounds in [(8, 6, (.75, 2.625)), (10, 2, (.25, .875))]:
+        batch = EditBatch("stretch").add("resize_part", 0, value=dict(
+            part="p", mode="stretch", start=start, length=length))
+        result = project.apply_batch(batch, source="agent")
+        assert result["applied"] == 1, result
+        saved = Project.open(project.root).score.tracks[0]
+        n = saved.parts[0].notes[0]
+        assert (n.start, n.end) == bounds and n.pitch_midi == 60
+        assert saved.notes[0].start == start + bounds[0]
+        assert saved.notes[1].end == start + 3 * length / 4
+        midi = tmp_path / "stretch.mid"
+        score_to_midi(project.score, str(midi))
+        note = pretty_midi.PrettyMIDI(str(midi)).instruments[0].notes[0]
+        assert abs(note.start - start - bounds[0]) < .003
+        assert abs(note.end - start - bounds[1]) < .003
+        assert project.undo() and project.score.tracks[0].parts[0].length == 4
+        assert project.redo() and project.score.tracks[0].parts[0].length == length
+        assert project.undo()
+
+
+def test_stretch_linked_frozen_and_invalid():
+    a = Part(id="a", start=8, length=4, notes=[_note(.5, 1.75)])
+    b = Part(id="b", start=12, length=4, notes=[_note(.5, 1.75)])
+    score = _score(_track([a]))
+    score.tracks.append(_track([b]))
+    score.meta["part_link_groups"] = {"group": [{"track": 0, "part_id": "a"}, {"track": 1, "part_id": "b"}]}
+    def stretch(length):
+        return _batch(score, "resize_part", value=dict(part="a", mode="stretch", length=length))
+    new, result = stretch(6)
+    assert result.ok, result.errors
+    assert new.tracks[1].notes[0].start == 12.75
+    assert new.tracks[1].parts[0].length == 4
+    for length in (0, -1, float("inf"), float("nan"), 1e-10):
+        assert not stretch(length)[1].ok
+    score.tracks[1].freeze = {"asset": "test"}
+    rejected, result = stretch(6)
+    assert not result.ok and rejected.tracks[0].parts[0].length == 4

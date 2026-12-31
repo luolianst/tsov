@@ -1232,6 +1232,7 @@ export function snapshot() {
     history: store.history,
     selection: { track: store.selection.track, indices: store.selection.indices.slice() },
     partSel: store.partSel ? Object.assign({}, store.partSel) : null,
+    partStretch: store.partStretch ? { ...store.partStretch } : null,
     partSelection: store.partSelection
       ? Object.assign({}, store.partSelection, { ids: (store.partSelection.ids || []).slice() }) : null,
     viewMode: store.viewMode,
