@@ -748,7 +748,9 @@ def _apply_part_op(score: Score, track, c: EditCommand) -> str | None:
         if err:
             return err
         content = max((float(n.end) for n in notes), default=0.0)
-        length = content if length is None else max(length, content)
+        # A copied split part may own a note sustaining past its right edge.
+        if length is None or spec.get("preserve_length") is not True:
+            length = content if length is None else max(length, content)
         pid = str(spec.get("id") or _new_part_id(track))
         if any(p.id == pid for p in track.parts):
             return f"add_part id 重复：{pid!r}"

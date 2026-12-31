@@ -1601,6 +1601,34 @@ def test_p138_empty_project_play_error_mentions_playable_content(tmp_path):
         transport._manifest_for(project)
 
 
+def test_empty_vst3_only_enters_graph_for_requested_editor(tmp_path, monkeypatch):
+    """P153. Selecting a preset must work before the first note is written."""
+    plugin = tmp_path / "Piano.vst3"
+    plugin.touch()
+    project = _Project(Score(tracks=[
+        Track(name=name, instrument=Instrument(program=f"vst3:{plugin}"), notes=[])
+        for name in ("other", "piano")
+    ]), tmp_path)
+    transport = LiveTransport(EventBus())
+    monkeypatch.setattr(transport, "_prewarm_vst3_param_cache", lambda p: None)
+    monkeypatch.setattr(transport, "_validate_live_sources", lambda p: None)
+    observed = []
+
+    def inspect(p):
+        tracks, selected = transport._manifest_for(p)
+        observed.append((selected, [item["type"] for item in tracks]))
+        raise RuntimeError("end of probe")
+
+    monkeypatch.setattr(transport, "_ensure_client", inspect)
+    from tsov.webapp.live_transport import LiveEditorUnavailable
+    with pytest.raises(LiveEditorUnavailable):
+        transport.open_instrument_editor(project.score, 1, project=project)
+    assert observed == [([1], ["vst3"])]
+    assert all(not t.notes for t in project.score.tracks)
+    with pytest.raises(LiveUnsupported, match="还没有可播放的内容"):
+        transport._manifest_for(project)
+
+
 def test_host_client_defaults_to_system_output_device():
     """便携包/干净机没有 GP-50：HostClient 默认设备应为空串（由 tsov-host 选系统默认设备）。"""
     assert HostClient("manifest.json").device == ""

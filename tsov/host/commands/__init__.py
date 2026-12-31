@@ -14,6 +14,7 @@ from .audio_clips import (
     _apply_set_audio_clips,
     _apply_set_audio_track,
     _apply_split_audio_clip,
+    _apply_merge_audio_clips,
     _audio_default_name,
     _audio_track_path_guard,
     _validate_clip,

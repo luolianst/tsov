@@ -16,6 +16,7 @@ from tsov.core.score import Instrument, Score, Track
 from tsov.mcp.server import build_server
 from tsov.mcp.sessions import ProjectStore
 from tsov.sources import Source, SourceLibrary
+from tsov.web import create_app
 
 from unit._cleanup import rmtree_force
 
@@ -189,5 +190,71 @@ def test_mcp_list_sources_readonly_and_mount_chain(monkeypatch):
         inst = saved["tracks"][0]["instrument"]
         assert inst["source_id"] == mounted_id
         assert inst["program"] == f"sfz:{sfz_file}"
+    finally:
+        rmtree_force(ws)
+
+
+def test_sources_contract_web_agent_and_host_share_ids_paths_roots_and_missing(monkeypatch, tmp_path):
+    """P76：同一 sources.json 在宿主、Web 与 MCP 读回相同音源身份和目录元数据。"""
+    from fastapi.testclient import TestClient
+    from tsov.host.project import Project
+
+    ws = tmp_path / "contract"
+    try:
+        src_path, _ = _seed_library(ws)
+        roots = [str(ws / "vpo"), str(ws / "plugins")]
+        host_library = SourceLibrary(src_path)
+        host_library.roots = roots
+        missing_id = "vst3:missing-deadbeef"
+        host_library.get(missing_id).favorite = True
+        project = Project.create("demo", Score(tracks=[
+            Track(name="lead", instrument=Instrument(program="piano", source_id=missing_id))
+        ]), parent=ws / "output")
+        before = (project.root / "score.json").read_bytes()
+        for source in host_library.sources.values():
+            source.root = roots[0] if str(source.path).startswith(roots[0]) else roots[1]
+        host_library.save()
+        monkeypatch.setenv("TSOV_SOURCES_PATH", str(src_path))
+
+        async def read_mcp():
+            async with _client(ProjectStore(ws)) as client:
+                result = await client.call_tool("list_sources", {"include_missing": True})
+                assert not result.is_error, result.content
+                return json.loads(result.content[0].text)
+
+        with TestClient(create_app(ws / "output")) as web:
+            web_data = web.get("/api/sources").json()
+            agent_data = asyncio.run(read_mcp())
+            assert agent_data["summary"]["roots"] == web_data["summary"]["roots"] == host_library.roots
+            host_rows = {source.id: source.to_dict() for source in host_library.sources.values()}
+            web_rows = {source["id"]: source for source in web_data["sources"]}
+            agent_rows = {source["id"]: source for source in agent_data["items"]}
+            assert agent_rows.keys() == web_rows.keys() == host_rows.keys()
+            for source_id, host_source in host_rows.items():
+                web_source = web_rows[source_id]
+                agent_source = agent_rows[source_id]
+                assert {key: web_source[key] for key in ("path", "root", "missing")} == {
+                    key: host_source[key] for key in ("path", "root", "missing")}
+                assert {key: agent_source[key] for key in ("path", "root", "missing")} == {
+                    key: host_source[key] for key in ("path", "root", "missing")}
+
+            assert host_rows[missing_id]["missing"] is True
+            relink_path = ws / "plugins" / "Relinked.vst3"
+            relink_path.write_bytes(b"fake-relinked-vst3")
+            relink = web.post("/api/sources/relink", json={"source_id": missing_id, "path": str(relink_path)})
+            assert relink.status_code == 200, relink.text
+            assert relink.json()["source"]["id"] == missing_id
+            assert relink.json()["source"]["missing"] is False
+
+            host_after = SourceLibrary(src_path).get(missing_id).to_dict()
+            web_after = {row["id"]: row for row in web.get("/api/sources").json()["sources"]}[missing_id]
+            agent_after = {row["id"]: row for row in asyncio.run(read_mcp())["items"]}[missing_id]
+            for row in (host_after, web_after, agent_after):
+                assert row["id"] == missing_id and row["root"] == roots[1]
+                assert row["path"] == str(relink_path.resolve())
+                assert row["missing"] is False
+                assert row["favorite"] is True
+            assert (project.root / "score.json").read_bytes() == before
+            assert Project.open(project.root).score.tracks[0].instrument.source_id == missing_id
     finally:
         rmtree_force(ws)

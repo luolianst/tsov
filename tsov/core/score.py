@@ -15,9 +15,32 @@ v0.2 批C2 增补（additive + 缺省旧数据同构）：
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, replace
+import copy
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 
 from .notes import Note
+
+
+def _asdict_value(value):
+    """Copy model fields while converting nested dataclasses like asdict did."""
+    if is_dataclass(value) and not isinstance(value, type):
+        return {item.name: _asdict_value(getattr(value, item.name)) for item in fields(value)}
+    if isinstance(value, dict):
+        return type(value)((_asdict_value(key), _asdict_value(item)) for key, item in value.items())
+    if isinstance(value, list):
+        return [_asdict_value(item) for item in value]
+    if isinstance(value, tuple) and hasattr(value, "_fields"):
+        return type(value)(*(_asdict_value(item) for item in value))
+    if isinstance(value, tuple):
+        return tuple(_asdict_value(item) for item in value)
+    return copy.deepcopy(value)
+
+
+def _item_to_dict(value):
+    """Accept model objects and legacy dict-shaped values in model collections."""
+    if isinstance(value, dict):
+        return _asdict_value(value)
+    return value.to_dict()
 
 
 def parse_time_signature(sig: str | None) -> tuple[int, int]:
@@ -95,7 +118,7 @@ class Effect:
     params: dict = field(default_factory=dict)  # 参数表
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        return {"type": self.type, "params": _asdict_value(self.params)}
 
     @classmethod
     def from_dict(cls, data: dict) -> "Effect":
@@ -117,7 +140,16 @@ class Instrument:
     soundfont: str = ""
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        return {
+            "backend": self.backend,
+            "program": self.program,
+            "volume": self.volume,
+            "effects": [_item_to_dict(effect) for effect in self.effects],
+            "params": _asdict_value(self.params),
+            "preset": _asdict_value(self.preset),
+            "source_id": self.source_id,
+            "soundfont": self.soundfont,
+        }
 
     @classmethod
     def from_dict(cls, data: dict) -> "Instrument":
@@ -152,7 +184,7 @@ class Part:
             "id": self.id,
             "start": self.start,
             "length": self.length,
-            "notes": [n.to_dict() for n in self.notes],
+            "notes": [note.to_dict() for note in self.notes],
         }
 
     @classmethod
@@ -205,12 +237,27 @@ class Track:
                 self.notes = self.flat_notes()
 
     def to_dict(self) -> dict:
-        data = asdict(self)
-        if self.parts is not None:
-            data["parts"] = [p.to_dict() for p in self.parts]
-            # 旧读侧兼容：Track.notes 始终是 part 展开后的绝对时间
-            data["notes"] = [n.to_dict() for n in self.flat_notes()]
-        return data
+        # Avoid asdict(self), which recursively serializes notes and every
+        # nested model before the legacy flat-note/part representation replaces
+        # those values below. Keep declared field order for score.json diffs.
+        return {
+            "name": self.name,
+            "instrument": self.instrument.to_dict(),
+            "notes": [note.to_dict() for note in
+                      (self.flat_notes() if self.parts is not None else self.notes)],
+            "bus": self.bus,
+            "pan": self.pan,
+            "mute": self.mute,
+            "solo": self.solo,
+            "automation": _asdict_value(self.automation),
+            "folder": self.folder,
+            "kind": self.kind,
+            "audio": _asdict_value(self.audio),
+            "sends": _asdict_value(self.sends),
+            "lanes": _asdict_value(self.lanes),
+            "parts": [part.to_dict() for part in self.parts] if self.parts is not None else None,
+            "freeze": _asdict_value(self.freeze),
+        }
 
     def flat_notes(self) -> list[Note]:
         """把 parts 展开成绝对时间 notes（旧代码/旧读侧兼容）。"""
@@ -296,7 +343,14 @@ class Bus:
     effects: list[Effect] = field(default_factory=list)  # master 同 Bus 类，一并可用
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        return {
+            "name": self.name,
+            "volume": self.volume,
+            "pan": self.pan,
+            "mute": self.mute,
+            "automation": _asdict_value(self.automation),
+            "effects": [_item_to_dict(effect) for effect in self.effects],
+        }
 
     @classmethod
     def from_dict(cls, data: dict) -> "Bus":
@@ -316,7 +370,7 @@ class KeyCandidate:
     confidence: float  # 0-1
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        return {"key": self.key, "confidence": self.confidence}
 
     @classmethod
     def from_dict(cls, data: dict) -> "KeyCandidate":
@@ -342,7 +396,15 @@ class Bookmark:
     color: str = ""
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        return {
+            "scope": self.scope,
+            "ref": self.ref,
+            "kind": self.kind,
+            "start": self.start,
+            "end": self.end,
+            "label": self.label,
+            "color": self.color,
+        }
 
     @classmethod
     def from_dict(cls, data: dict) -> "Bookmark":
@@ -376,9 +438,18 @@ class Score:
     folders: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
-        data = asdict(self)
-        data["tracks"] = [track.to_dict() for track in self.tracks]
-        return data
+        return {
+            "title": self.title,
+            "tempo": self.tempo,
+            "time_signature": self.time_signature,
+            "key_candidates": [_item_to_dict(candidate) for candidate in self.key_candidates],
+            "tracks": [track.to_dict() for track in self.tracks],
+            "meta": _asdict_value(self.meta),
+            "buses": [_item_to_dict(bus) for bus in self.buses],
+            "master": _item_to_dict(self.master),
+            "bookmarks": [_item_to_dict(bookmark) for bookmark in self.bookmarks],
+            "folders": _asdict_value(self.folders),
+        }
 
     @classmethod
     def from_dict(cls, data: dict) -> "Score":

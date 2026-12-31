@@ -98,3 +98,25 @@ def test_sources_api_roots_edit_persist_empty_and_report_errors(tmp_path, monkey
         repeated = client.post("/api/sources/scan", json={})
         assert repeated.status_code == 200, repeated.text
         assert repeated.json()["summary"]["roots"] == []
+
+
+def test_sources_api_reopen_keeps_last_scan_summary(tmp_path, monkeypatch):
+    """P152：浏览器刷新后仍能从隔离 sources.json 恢复最近扫描计数与问题。"""
+    root = tmp_path / "library"
+    root.mkdir()
+    _fake_tree(root)
+    store = tmp_path / "isolated-sources.json"
+    monkeypatch.setenv("TSOV_SOURCES_PATH", str(store))
+
+    with TestClient(create_app(tmp_path / "output")) as client:
+        scan = client.post("/api/sources/scan", json={"roots": [str(root)]})
+        assert scan.status_code == 200, scan.text
+        expected = {key: scan.json()[key] for key in ("added", "updated", "missing", "total", "errors")}
+
+    # A newly created app mirrors a real page refresh/reopen and reads only the isolated library file.
+    with TestClient(create_app(tmp_path / "output")) as reopened:
+        summary = reopened.get("/api/sources").json()["summary"]
+        last_scan = summary.get("last_scan")
+        assert isinstance(last_scan, dict), "最近扫描摘要在重开后消失"
+        for key, value in expected.items():
+            assert last_scan[key] == value

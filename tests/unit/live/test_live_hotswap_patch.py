@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -205,6 +206,19 @@ def _bind_in_memory(
         lambda *_args, **_kwargs: [],
     )
     monkeypatch.setattr(transport, "_state_signatures", lambda *_args: {})
+
+
+@pytest.mark.parametrize("failure", [TimeoutError(), HostError("message thread timeout")])
+def test_timed_out_patch_marks_graph_uncertain(failure):
+    client = HostClient("manifest.json")
+
+    def timeout(*args):
+        raise failure
+
+    client.request = timeout
+    with pytest.raises(type(failure)):
+        client.graph_patch([], transaction_id="tx-timeout")
+    assert client.graph_uncertain
 
 
 def test_host_client_graph_patch_rpc_contract():
@@ -434,6 +448,39 @@ def test_compile_graph_patch_separates_insert_replace_remove_and_bus_targets():
     assert bus_insert["slot_uid"] == "bus-new"
 
 
+@pytest.mark.parametrize("before,after,replace", [
+    ("0123456789abcdeij", "0123456789abcdefij", "ci"),
+    ("abc", "bc", "b"),
+    ("abc", "dab", "b"),
+    ("ab", "cba", ""),
+    ("abcd", "dcxa", "ca"),
+])
+def test_staging_track_order(before, after, replace):
+    transport = LiveTransport(EventBus())
+    def specs(order, changed=""):
+        return [dict(uid=u, name="same", type="audio", generation=1 + (u in changed))
+                for u in order]
+
+    def check(old, new):
+        staging = list(old)
+        for op in transport._compile_graph_patch(old, new):
+            if "expected_index" in op:
+                assert staging[op["expected_index"]]["uid"] == op["track_uid"]
+            if op["op"] == "remove_track":
+                staging.pop(op["expected_index"])
+            elif op["op"] == "add_track":
+                staging.insert(op["at"], op["spec"])
+            elif op["op"] == "replace_track_source":
+                staging[op["expected_index"]] = op["source"]
+            else:
+                assert op["op"] == "move_tracks"
+                staging = [staging[i] for i in op["order"]]
+        assert staging == new
+
+    check(specs(before), specs(after, replace))
+    check(specs(after, replace), specs(before))
+
+
 def test_compile_graph_patch_move_order_is_new_position_to_old_index():
     transport = LiveTransport(EventBus())
     previous = [
@@ -476,6 +523,69 @@ def test_ensure_client_uses_graph_patch_instead_of_process_rebuild(tmp_path, mon
     assert kwargs["base_graph_rev"] == 3
     assert kwargs["transaction_id"].startswith("tx-")
     assert synced and synced[0][1] is score
+
+
+@pytest.mark.parametrize("outcome", ["late", "queued", "wrong_order", "stale", "unreadable", "newer"])
+def test_graph_patch_timeout_checks_receipt_before_reuse(tmp_path, monkeypatch, outcome):
+    plugin = _plugin(tmp_path, "Inst.vst3")
+    score = Score(title="p", tracks=[_track("lead", plugin, effects=[])])
+    project = _Project(score, tmp_path)
+    fake = _FakeClient(patch_error=HostError("-32603: message thread timeout"))
+    transport = LiveTransport(EventBus())
+    _bind(transport, project, fake, tmp_path / "manifest.json")
+    monkeypatch.setattr(transport, "_validate_live_sources", lambda _project: None)
+    monkeypatch.setattr(transport, "_prune_assets", lambda _project, _tracks: 0)
+    project._live_bridge = SimpleNamespace(client=fake, sync=lambda score: None)
+    uid = transport._manifest_tracks[0]["uid"]
+    def state():
+        if outcome == "unreadable":
+            raise HostError("disconnected")
+        tx = fake.graph_patch_calls[-1][1]["transaction_id"]
+        return dict(last_patch_id="older" if outcome == "stale" else tx,
+                    graph_rev=5 if outcome == "newer" else 4,
+                    last_patch_rev=-1 if outcome == "queued" else 4,
+                    tracks=[{"uid": "other" if outcome == "wrong_order" else uid}])
+    fake.state = state
+    score.tracks[0].instrument.effects.append(Effect(type="reverb", params={}))
+    if outcome == "late":
+        assert transport._ensure_client(project) is fake
+        assert not fake.graph_uncertain
+        assert transport._ensure_client(project) is fake
+    else:
+        with pytest.raises(LiveSyncError, match="message thread timeout"):
+            transport._ensure_client(project)
+        assert fake.graph_uncertain
+        assert transport.live_sync_status(project.name)["state"] == "degraded"
+        def fail_rebuild(*args, **kwargs):
+            raise HostError("candidate failed")
+        monkeypatch.setattr(transport, "_start_sidecar", fail_rebuild)
+        with pytest.raises(LiveSyncError, match="candidate failed"):
+            transport._ensure_client(project)
+        assert transport._client is fake and fake.stopped == 0
+    assert len(fake.graph_patch_calls) == 1
+
+
+def test_committed_patch_with_failed_hot_update_cannot_be_replayed(tmp_path, monkeypatch):
+    score = Score(title="p", tracks=[_track("lead", _plugin(tmp_path, "Inst.vst3"), effects=[])])
+    project = _Project(score, tmp_path)
+    client = _FakeClient()
+    transport = LiveTransport(EventBus())
+    _bind(transport, project, client, tmp_path / "manifest.json")
+    monkeypatch.setattr(transport, "_validate_live_sources", lambda project: None)
+    score.tracks[0].instrument.effects.append(Effect(type="reverb", params={}))
+
+    def fail(*args, **kwargs):
+        raise HostError("late update failed")
+
+    monkeypatch.setattr(transport, "_apply_manifest_hot_updates", fail)
+    monkeypatch.setattr(transport, "_start_sidecar", fail)
+    with pytest.raises(LiveSyncError, match="hot-update failed"):
+        transport._ensure_client(project)
+    assert client.graph_uncertain
+    with pytest.raises(LiveSyncError, match="staged rebuild failed"):
+        transport._ensure_client(project)
+    assert len(client.graph_patch_calls) == 1
+    assert client.stopped == 0
 
 
 def test_graph_patch_unsupported_stages_new_sidecar_after_saving_windows(
@@ -914,6 +1024,371 @@ def test_timeout_shutdown_does_not_stop_a_newer_client():
     assert shut_down is False
     assert stale_client.stopped == 0
     assert transport._client is current_client
+
+
+@pytest.mark.parametrize("case", ["join", "cancel", "edit", "reopen", "failed"])
+def test_play_during_cold_prewarm(tmp_path, monkeypatch, case):
+    """A waiting play may reuse one load, without inheriting its terminal state."""
+    project = _Project(Score(title="p"), tmp_path)
+    target = _Project(project.score, tmp_path) if case == "reopen" else project
+    live = LiveTransport(EventBus())
+    entered, release, queued = threading.Event(), threading.Event(), threading.Event()
+    clients, events, plays, results = [], [], [], {}
+    releases = []
+    monkeypatch.setenv("TSOV_LIVE_RELEASE_DELAY", "10")
+    monkeypatch.setattr(live, "_validate_live_sources", lambda p: None)
+    monkeypatch.setattr(live, "_manifest_for", lambda p: ([], []))
+    monkeypatch.setattr(live, "_prune_assets", lambda *args: 0)
+    monkeypatch.setattr(live, "_ensure_latest_live_sync", lambda p: None)
+    monkeypatch.setattr(live, "_sync_bridge", lambda *args, **kw: None)
+    monkeypatch.setattr(live, "_acquire_device", lambda client: None)
+    monkeypatch.setattr(live, "_release_device", lambda: releases.append("released"))
+    monkeypatch.setattr(live, "_schedule_idle_shutdown", lambda *args: None)
+    monkeypatch.setattr(live, "_stream_playhead", lambda *args: None)
+
+    def publish(name, kind, payload):
+        if kind == "live_operation":
+            events.append(payload)
+            if payload["action"] == "play":
+                queued.set()
+
+    def start(p, **kwargs):
+        client = _FakeClient()
+        clients.append(client)
+        client.set_metronome = lambda *args, **kw: None
+        client.transport = lambda action, **kw: plays.append((action, kw))
+        if len(clients) == 1:
+            entered.set()
+            assert release.wait(5)
+            if case == "failed":
+                raise RuntimeError("warmup failed")
+        path = tmp_path / f"{len(clients)}.json"
+        path.touch()
+        return client, path, "Windows Audio"
+
+    monkeypatch.setattr(live.bus, "publish", publish)
+    monkeypatch.setattr(live, "_start_sidecar", start)
+    warm = threading.Thread(target=lambda: results.update(warm=live.prewarm(project)))
+    play = threading.Thread(target=lambda: results.update(play=live.play(target, start=2)))
+    warm.start()
+    assert entered.wait(3)
+    play.start()
+    try:
+        assert queued.wait(3)
+        if case == "cancel":
+            assert live._cancel_live_operation("p")
+        if case == "edit":
+            project._rev += 1
+    finally:
+        release.set()
+        warm.join(5)
+        play.join(5)
+    assert not warm.is_alive() and not play.is_alive()
+    if case == "cancel":
+        assert results["play"]["superseded"] and not plays
+        assert len(clients) == 1 and clients[0].stopped == 1
+        assert live._live_operation_snapshot()["state"] == "cancelled"
+        return
+    assert len(clients) == (1 if case == "join" else 2)
+    assert results["play"]["mode"] == "live"
+    assert live._project is target and live._client is clients[-1]
+    assert [p["position"] for a, p in plays if a == "seek"] == [88200]
+    assert [e["action"] for e in events if e["state"] == "ready"] == ["play"]
+    if case == "join":
+        assert any(e["phase"] == "waiting_for_prewarm" for e in events)
+        assert releases == [] and live._release_timer is None
+
+
+def test_stop_during_device_start_skips_graph_and_fallback(tmp_path, monkeypatch):
+    project = _Project(Score(title="p"), tmp_path)
+    live = LiveTransport(EventBus())
+    calls = []
+
+    class StartingClient(_FakeClient):
+        def __init__(self, manifest, **kwargs):
+            super().__init__()
+            self.manifest = manifest
+
+        def start(self):
+            calls.append("start")
+            live.stop(project.name)
+
+        def load_graph(self, *args, **kwargs):
+            calls.append("load")
+
+        def stop(self):
+            calls.append("stop")
+
+    monkeypatch.setattr("tsov.webapp.live_transport.HostClient", StartingClient)
+    monkeypatch.setattr(live, "_device_types", lambda: ["first", "fallback"])
+    result = live._run_live_operation(project, "play", lambda: live._start_sidecar(
+        project, tracks=[], buses=[], master_effects=[], selected=[],
+    ))
+    assert calls == ["start", "stop"]
+    assert result["superseded"] and live._live_operation_snapshot()["state"] == "cancelled"
+
+
+def test_late_prewarm_does_not_replace_play(tmp_path):
+    project = _Project(Score(title="p"), tmp_path)
+    live = LiveTransport(EventBus())
+    request = live._begin_live_operation(project, "play")
+    assert live.prewarm(project)["superseded"]
+    current = live._live_operation_snapshot()
+    assert current["action"] == "play" and current["request_id"] == request
+    assert current["state"] == "loading"
+
+
+@pytest.mark.parametrize("blocked_phase", ["starting_host", "loading_plugin_graph"])
+@pytest.mark.parametrize("cancel_kind", ["stop", "project_switch"])
+def test_cancel_cold_start_aborts_candidate_and_retry_does_not_touch_active_host(
+    tmp_path, monkeypatch, blocked_phase, cancel_kind
+):
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    project = _Project(Score(title="p"), project_root)
+    live = LiveTransport(EventBus())
+    active = _FakeClient()
+    live._client = active
+    live._project = project
+    live._project_name = project.name
+    live._stop.set()
+    monkeypatch.setattr(live, "_device_types", lambda: ["Windows Audio"])
+    monkeypatch.setattr(live, "_manifest_for", lambda p: ([], []))
+    monkeypatch.setattr(live, "_write_manifest_atomic", lambda path, data: Path(path).touch())
+    monkeypatch.setattr(live, "_schedule_release", lambda: None)
+    entered, aborted = threading.Event(), threading.Event()
+    clients = []
+
+    class Candidate(_FakeClient):
+        def __init__(self, manifest, **kwargs):
+            super().__init__()
+            self.info["sampleRate"] = 44100.0
+            self.manifest = manifest
+            self.abort_count = 0
+            clients.append(self)
+
+        def start(self):
+            if self is clients[0] and blocked_phase == "starting_host":
+                entered.set()
+                assert aborted.wait(2)
+
+        def load_graph(self, *args, **kwargs):
+            if self is clients[0] and blocked_phase == "loading_plugin_graph":
+                entered.set()
+                assert aborted.wait(2)
+
+        def abort_startup(self):
+            self.abort_count += 1
+            aborted.set()
+            return True
+
+    monkeypatch.setattr("tsov.webapp.live_transport.HostClient", Candidate)
+    result = []
+    loading = threading.Thread(
+        target=lambda: result.append(live._run_live_operation(
+            project, "prewarm", lambda: live._start_sidecar(
+                project, tracks=[], buses=[], master_effects=[], selected=[],
+            ),
+        )),
+        daemon=True,
+    )
+    loading.start()
+    assert entered.wait(1)
+    started = time.monotonic()
+    stopped = None
+    replacement_id = None
+    if cancel_kind == "stop":
+        stopped = live.stop(project.name)
+    else:
+        other = _Project(Score(title="other"), tmp_path, name="other")
+        replacement_id = live._begin_live_operation(other, "play")
+    assert time.monotonic() - started < 1.0
+    loading.join(2)
+    assert not loading.is_alive()
+    if cancel_kind == "stop":
+        assert stopped and stopped["cancelled_loading"] is True
+    else:
+        status = live._live_operation_snapshot("other")
+        assert status["request_id"] == replacement_id and status["state"] == "loading"
+        assert live._cancel_live_operation("other")
+    assert result and result[0]["superseded"] is True
+    assert clients[0].abort_count == 1 and clients[0].stopped == 1
+    assert active.stopped == 0
+
+    retried = live._run_live_operation(
+        project, "play", lambda: live._start_sidecar(
+            project, tracks=[], buses=[], master_effects=[], selected=[],
+        ),
+    )
+    assert retried[0] is clients[-1] and len(clients) == 2
+    assert active.stopped == 0
+    retried[0].stop()
+    live._forget_pending_cold_client(retried[0])
+    retried[1].unlink(missing_ok=True)
+
+
+def test_commit_and_cancel_do_not_abort_a_published_host(tmp_path, monkeypatch):
+    project = _Project(Score(title="p"), tmp_path)
+    live = LiveTransport(EventBus())
+    live._stop.set()
+    monkeypatch.setattr(live, "_schedule_release", lambda: None)
+    entered, finish_commit, stop_started = threading.Event(), threading.Event(), threading.Event()
+    result, stopped = [], []
+
+    class Candidate(_FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.abort_count = 0
+
+        def abort_startup(self):
+            self.abort_count += 1
+            return True
+
+    client = Candidate()
+
+    def commit(*args, **kwargs):
+        entered.set()
+        assert finish_commit.wait(2)
+        live._client = client
+        live._project = project
+        live._project_name = project.name
+
+    monkeypatch.setattr(live, "_commit_client", commit)
+
+    def load():
+        def publish():
+            live._register_pending_cold_client(client)
+            return live._commit_client_if_current(
+                project, client, tmp_path / "manifest.json", "Windows Audio",
+                [], [], [], [],
+            )
+        result.append(live._run_live_operation(project, "prewarm", publish))
+
+    worker = threading.Thread(target=load, daemon=True)
+    worker.start()
+    assert entered.wait(1)
+
+    def stop():
+        stop_started.set()
+        stopped.append(live.stop(project.name))
+
+    stopper = threading.Thread(target=stop, daemon=True)
+    stopper.start()
+    assert stop_started.wait(1)
+    finish_commit.set()
+    worker.join(2)
+    stopper.join(2)
+    assert not worker.is_alive() and not stopper.is_alive()
+    assert result == [True]
+    assert live._client is client
+    assert id(client) not in live._pending_cold_clients
+    assert client.abort_count == 0
+    assert stopped and stopped[0]["ok"] is True
+
+
+def test_failed_commit_aborts_and_forgets_only_candidate(tmp_path, monkeypatch):
+    project = _Project(Score(title="p"), tmp_path)
+    live = LiveTransport(EventBus())
+
+    class Candidate(_FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.abort_count = 0
+
+        def abort_startup(self):
+            self.abort_count += 1
+            return True
+
+    client = Candidate()
+
+    def fail_commit(*args, **kwargs):
+        raise RuntimeError("commit failed")
+
+    monkeypatch.setattr(live, "_commit_client", fail_commit)
+
+    def publish():
+        live._register_pending_cold_client(client)
+        return live._commit_client_if_current(
+            project, client, tmp_path / "manifest.json", "Windows Audio",
+            [], [], [], [],
+        )
+
+    with pytest.raises(RuntimeError, match="commit failed"):
+        live._run_live_operation(project, "prewarm", publish)
+    assert id(client) not in live._pending_cold_clients
+    assert client.abort_count == 1
+    assert live._client is None
+
+
+def test_host_client_abort_before_spawn_prevents_process_creation(monkeypatch, tmp_path):
+    from tsov.host import host_client
+
+    manifest = tmp_path / "manifest.json"
+    manifest.touch()
+    client = HostClient(manifest)
+    spawned = []
+    monkeypatch.setattr(host_client.subprocess, "Popen", lambda *a, **kw: spawned.append(True))
+    assert client.abort_startup() is False
+    with pytest.raises(HostError, match="startup cancelled"):
+        client.start()
+    assert spawned == []
+
+
+def test_host_client_abort_during_ipc_ready_wait_unblocks_start(monkeypatch, tmp_path):
+    from tsov.host import host_client
+
+    manifest = tmp_path / "manifest.json"
+    manifest.touch()
+    finished = threading.Event()
+    spawned = threading.Event()
+
+    class FakeProcess:
+        returncode = None
+
+        class Reader:
+            def readline(self):
+                assert finished.wait(1)
+                return ""
+
+            def read(self):
+                return ""
+
+        stdout = Reader()
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = 1
+            finished.set()
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+    process = FakeProcess()
+
+    def popen(*args, **kwargs):
+        spawned.set()
+        return process
+
+    monkeypatch.setattr(host_client.subprocess, "Popen", popen)
+    client = HostClient(manifest)
+    errors = []
+
+    def start():
+        try:
+            client.start()
+        except Exception as exc:  # noqa: BLE001 -- expected IPC closure after process termination
+            errors.append(exc)
+
+    worker = threading.Thread(target=start)
+    worker.start()
+    assert spawned.wait(1)
+    assert client.abort_startup() is True
+    worker.join(1)
+    assert not worker.is_alive()
+    assert errors and isinstance(errors[0], HostError)
+    assert process.poll() == 1
 
 
 def test_switching_project_discards_stale_cold_sidecar(tmp_path, monkeypatch):

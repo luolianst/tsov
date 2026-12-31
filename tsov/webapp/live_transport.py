@@ -415,6 +415,11 @@ class LiveTransport:
         self._transport_intent_lock = threading.Lock()
         self._operation_local = threading.local()
         self._operation_seq = 0
+        self._operation_project_key: tuple[int, int] | None = None
+        self._joined_prewarm_id: int | None = None
+        # Only unpublished cold candidates are tracked. Committed hosts and
+        # editor processes never enter this map.
+        self._pending_cold_clients: dict[int, tuple[HostClient, set[int]]] = {}
         self._live_operation: dict[str, Any] = {
             "request_id": 0,
             "state": "idle",
@@ -517,8 +522,30 @@ class LiveTransport:
         public.pop("started_at", None)
         self.bus.publish(str(public.get("project") or ""), "live_operation", public)
 
-    def _begin_live_operation(self, project_name: str, action: str) -> int:
+    @staticmethod
+    def _operation_key(project) -> tuple[int, int] | None:
+        if isinstance(project, str):
+            return None
+        return id(project), int(getattr(project, "_rev", 0) or 0)
+
+    def _begin_live_operation(self, project: Any, action: str) -> int:
+        project_name = project if isinstance(project, str) else str(getattr(project, "name", "") or "")
+        superseded_id = None
         with self._operation_lock:
+            current = self._live_operation
+            key = self._operation_key(project)
+            loading = current.get("state") == "loading"
+            same_project_loading = loading and current.get("project") == project_name
+            if same_project_loading and action == "prewarm":
+                # A delayed page-open request must never supersede a foreground command.
+                return 0
+            join = (
+                same_project_loading and action == "play" and current.get("action") == "prewarm"
+                and current.get("phase") in ("loading_plugin_graph", "starting_host")
+                and key is not None and key == self._operation_project_key
+            )
+            self._joined_prewarm_id = current["request_id"] if join else None
+            self._operation_project_key = key
             self._operation_seq += 1
             request_id = self._operation_seq
             self._live_operation = {
@@ -526,15 +553,65 @@ class LiveTransport:
                 "state": "loading",
                 "project": str(project_name),
                 "action": str(action),
-                "phase": "queued",
+                "phase": "waiting_for_prewarm" if join else "queued",
                 "started_at": time.monotonic(),
                 "elapsed_ms": 0.0,
                 "error": None,
                 "retryable": False,
             }
             snapshot = dict(self._live_operation)
+            if join:
+                for _client, owners in self._pending_cold_clients.values():
+                    if current["request_id"] in owners:
+                        owners.add(request_id)
+            elif loading:
+                superseded_id = int(current.get("request_id", 0) or 0)
+        if superseded_id:
+            self._abort_pending_cold_clients({superseded_id})
         self._publish_live_operation(snapshot)
         return request_id
+
+    def _register_pending_cold_client(self, client: HostClient) -> None:
+        request_id = self._current_operation_id()
+        if request_id is None:
+            return
+        with self._operation_lock:
+            current_id = int(self._live_operation.get("request_id", 0) or 0)
+            if request_id not in (current_id, self._joined_prewarm_id):
+                return
+            owners = {request_id}
+            if request_id == self._joined_prewarm_id and current_id:
+                owners.add(current_id)
+            self._pending_cold_clients[id(client)] = (client, owners)
+
+    def _forget_pending_cold_client(self, client: HostClient) -> None:
+        with self._operation_lock:
+            self._pending_cold_clients.pop(id(client), None)
+
+    def _abort_and_forget_pending_cold_client_locked(self, client: HostClient) -> bool:
+        """Abort one unpublished candidate while publication is excluded."""
+        pending = self._pending_cold_clients.pop(id(client), None)
+        if pending is None:
+            return False
+        abort = getattr(client, "abort_startup", None)
+        if not callable(abort):
+            return False
+        try:
+            return bool(abort())
+        except Exception:  # noqa: BLE001 -- owning request finishes candidate cleanup
+            return False
+
+    def _abort_pending_cold_clients(self, request_ids: set[int]) -> int:
+        with self._operation_lock:
+            # Keep this brief termination under the same lock as publication.
+            # If commit wins, it removes the client before cancellation can
+            # see it. If cancellation wins, commit will observe the cancelled
+            # request and cannot publish the terminated process.
+            aborted = 0
+            for client, owners in list(self._pending_cold_clients.values()):
+                if owners.intersection(request_ids):
+                    aborted += self._abort_and_forget_pending_cold_client_locked(client)
+            return aborted
 
     def _set_live_operation_phase(self, request_id: int | None, phase: str) -> None:
         if request_id is None:
@@ -581,7 +658,9 @@ class LiveTransport:
 
     def _run_live_operation(self, project: Any, action: str, callback):
         project_name = str(getattr(project, "name", "") or "")
-        request_id = self._begin_live_operation(project_name, action)
+        request_id = self._begin_live_operation(project, action)
+        if not request_id:
+            return {"ok": False, "superseded": True, "project": project_name, "action": action}
         previous_id = getattr(self._operation_local, "request_id", None)
         self._operation_local.request_id = request_id
         try:
@@ -627,7 +706,7 @@ class LiveTransport:
             return
         with self._operation_lock:
             if (
-                int(self._live_operation.get("request_id", 0) or 0) != request_id
+                request_id not in (self._live_operation.get("request_id"), self._joined_prewarm_id)
                 or self._live_operation.get("state") != "loading"
             ):
                 raise LiveRequestSuperseded("实时宿主请求已被更新操作取代")
@@ -673,27 +752,47 @@ class LiveTransport:
                 invalidate_seq=invalidate_seq,
                 loaded_graph=loaded_graph,
             )
+            self._forget_pending_cold_client(client)
             return True
         with self._operation_lock:
+            # Only the cold graph is shared. Progress and terminal events still
+            # belong exclusively to the foreground request's own id.
+            joined = (
+                request_id == self._joined_prewarm_id
+                and self._operation_key(project) == self._operation_project_key
+                and invalidate_seq == self._invalidate_seq
+            )
             if (
-                int(self._live_operation.get("request_id", 0) or 0) != request_id
+                (self._live_operation.get("request_id") != request_id and not joined)
                 or self._live_operation.get("state") != "loading"
                 or str(self._live_operation.get("project") or "")
                 != str(getattr(project, "name", "") or "")
             ):
+                self._abort_and_forget_pending_cold_client_locked(client)
                 return False
-            self._commit_client(
-                project,
-                client,
-                manifest,
-                used_type,
-                tracks,
-                buses,
-                master_effects,
-                selected,
-                invalidate_seq=invalidate_seq,
-                loaded_graph=loaded_graph,
-            )
+            try:
+                self._commit_client(
+                    project,
+                    client,
+                    manifest,
+                    used_type,
+                    tracks,
+                    buses,
+                    master_effects,
+                    selected,
+                    invalidate_seq=invalidate_seq,
+                    loaded_graph=loaded_graph,
+                )
+            except Exception:
+                with self._session_lock:
+                    published = self._client is client
+                if published:
+                    self._pending_cold_clients.pop(id(client), None)
+                else:
+                    self._abort_and_forget_pending_cold_client_locked(client)
+                raise
+            else:
+                self._pending_cold_clients.pop(id(client), None)
             return True
 
     def _operation_phase(self, phase: str) -> None:
@@ -731,6 +830,7 @@ class LiveTransport:
                 "started_at": None,
             })
             snapshot = dict(operation)
+        self._abort_pending_cold_clients({request_id})
         self._publish_live_operation(snapshot)
         return True, request_id
 
@@ -976,6 +1076,11 @@ class LiveTransport:
             return False
         return bool(getattr(track, "mute", False)) and not bool(getattr(track, "solo", False))
 
+    def _requested_editor_track(self, project, index: int) -> bool:
+        """Only the originating editor request can include an otherwise empty MIDI track."""
+        target = getattr(self._operation_local, "editor_target", None)
+        return target is not None and target[0] is project and target[1] == index
+
     def _score_structure_signature(self, project) -> tuple:
         """Cheap structural identity; deliberately excludes notes/params/mix values."""
 
@@ -998,7 +1103,7 @@ class LiveTransport:
                     list(getattr(track.instrument, "effects", None) or [])
                 )))
                 continue
-            if kind != "midi" or not track.notes:
+            if kind != "midi" or (not track.notes and not self._requested_editor_track(project, index)):
                 continue
             freeze = getattr(track, "freeze", None)
             if freeze:
@@ -1132,7 +1237,7 @@ class LiveTransport:
                 # P128：先前某次后台同步失败落入 degraded 时，不永久锁死 503，
                 # 在点播/导出前做一次受控自愈（先直同步，仍坏且无开窗则重建一次 sidecar）。
                 msg = str(exc)
-                if "timeout" in msg or "cancelled" in msg:
+                if ("timeout" in msg and "message thread timeout" not in msg) or "cancelled" in msg:
                     raise
                 prior_degraded = True
         elif project_rev <= 0:
@@ -1144,6 +1249,7 @@ class LiveTransport:
         if (
             not prior_degraded
             and client is not None
+            and getattr(client, "graph_uncertain", False) is not True
             and current_name == project.name
             and synced >= project_rev
         ):
@@ -1153,7 +1259,11 @@ class LiveTransport:
         except (LiveSyncError, HostError) as first_exc:
             with self._session_lock:
                 broken_client = self._client if self._project_name == project.name else None
-            if broken_client is None or self._has_open_editor(broken_client):
+            if (
+                broken_client is None
+                or getattr(broken_client, "graph_uncertain", False) is True
+                or self._has_open_editor(broken_client)
+            ):
                 raise LiveSyncError(str(first_exc)) from first_exc
             self._shutdown_client(send_stop=False)
             try:
@@ -1851,7 +1961,7 @@ class LiveTransport:
                 # Frozen assets already contain the offline effect chain.
                 selected.append(index)
                 continue
-            if not track.notes:
+            if not track.notes and not self._requested_editor_track(project, index):
                 continue
             track_identity = aligned_tracks[index]
             track_uid = str(track_identity["uid"])
@@ -2563,10 +2673,16 @@ class LiveTransport:
                 "expected_index": int(old_idx),
             })
 
+        # The native transaction validates each op against the staging graph.
+        # Removals have already compacted it; inserts shift later replacements.
+        staging = [uid for uid in old_tracks if uid in current_uid_set]
+        new_uid_order = []
         for new_idx, item in enumerate(current_tracks):
             track_uid = str(item.get("uid") or f"legacy-track:{new_idx}")
+            new_uid_order.append(track_uid)
             old_pair = old_tracks.get(track_uid)
             if old_pair is None:
+                staging.insert(new_idx, track_uid)
                 ops.append({
                     "op": "add_track",
                     "track_uid": track_uid,
@@ -2574,7 +2690,7 @@ class LiveTransport:
                     "spec": dict(item),
                 })
                 continue
-            old_idx, old = old_pair
+            _, old = old_pair
             state_cleared = bool(old.get("state")) and not item.get("state")
             audio_regenerated = (
                 str(item.get("type") or "") == "audio"
@@ -2590,7 +2706,7 @@ class LiveTransport:
                 ops.append({
                     "op": "replace_track_source",
                     "track_uid": track_uid,
-                    "expected_index": int(old_idx),
+                    "expected_index": staging.index(track_uid),
                     "source": source,
                     "instance_generation": int(item.get("generation", 1) or 1),
                 })
@@ -2602,16 +2718,8 @@ class LiveTransport:
                 )
             )
 
-        old_uid_order = [
-            str(item.get("uid") or f"legacy-track:{idx}")
-            for idx, item in enumerate(previous_tracks)
-        ]
-        new_uid_order = [
-            str(item.get("uid") or f"legacy-track:{idx}")
-            for idx, item in enumerate(current_tracks)
-        ]
-        if set(old_uid_order) == set(new_uid_order) and old_uid_order != new_uid_order:
-            positions = {uid: idx for idx, uid in enumerate(old_uid_order)}
+        if staging != new_uid_order:
+            positions = {uid: idx for idx, uid in enumerate(staging)}
             ops.append({
                 "op": "move_tracks",
                 # New position k takes the Track previously at order[k].
@@ -2813,16 +2921,21 @@ class LiveTransport:
                     sample_rate=sample_rate,
                     block_size=block_size,
                 )
+                self._register_pending_cold_client(client)
                 try:
                     self._operation_phase("starting_host")
+                    self._assert_live_request_current()
                     client.start()
+                    self._assert_live_request_current()
                     graph = score_to_graph(
                         project.score,
                         sample_rate=float(client.info.get("sampleRate", 44100.0)),
                     )
                     graph["tracks"] = [graph["tracks"][index] for index in selected]
                     self._operation_phase("loading_plugin_graph")
+                    self._assert_live_request_current()
                     client.load_graph(graph, revision=0)
+                    self._assert_live_request_current()
                     self._last_loaded_graph = graph
                     return client, manifest, device_type
                 except Exception as exc:  # noqa: BLE001
@@ -2831,7 +2944,13 @@ class LiveTransport:
                         client.stop()
                     except Exception:  # noqa: BLE001
                         pass
+                    self._forget_pending_cold_client(client)
                     client = None
+                    try:
+                        self._assert_live_request_current()
+                    except LiveRequestSuperseded:
+                        manifest.unlink(missing_ok=True)
+                        raise
             if device_index + 1 < len(device_candidates):
                 if not (last_exc and "output device not found" in str(last_exc)):
                     break
@@ -2897,9 +3016,10 @@ class LiveTransport:
                     current_master_effects=master_effects,
                 )
 
-                requires_rebuild = self._requires_full_rebuild(
-                    project,
-                    client=existing_client,
+                # Never replay a delta on top of an unconfirmed late commit.
+                uncertain = getattr(existing_client, "graph_uncertain", False) is True
+                requires_rebuild = uncertain or self._requires_full_rebuild(
+                    project, client=existing_client,
                 )
                 patch_error: Exception | None = None
                 if ops and not requires_rebuild:
@@ -2918,12 +3038,39 @@ class LiveTransport:
                         )
 
                         def call_graph_patch():
-                            return graph_patch_fn(
-                                ops,
-                                transaction_id=transaction_id,
-                                base_project_rev=base_project_rev,
-                                base_graph_rev=base_graph_rev,
-                            )
+                            try:
+                                return graph_patch_fn(
+                                    ops,
+                                    transaction_id=transaction_id,
+                                    base_project_rev=base_project_rev,
+                                    base_graph_rev=base_graph_rev,
+                                )
+                            except HostError as exc:
+                                if "message thread timeout" not in str(exc):
+                                    raise
+                                # A native timeout response leaves IPC usable. A
+                                # socket timeout does not, so never poll in that case.
+                                existing_client.graph_uncertain = True
+                                started = time.perf_counter()
+                                try:
+                                    snap = existing_client.state()
+                                    rev = snap.get("graph_rev")
+                                    confirmed = (
+                                        snap.get("last_patch_id") == transaction_id
+                                        and isinstance(rev, int) and rev > base_graph_rev
+                                        and snap.get("last_patch_rev") == rev
+                                        and [t["uid"] for t in snap["tracks"]]
+                                        == [t["uid"] for t in tracks]
+                                    )
+                                except Exception as read_error:
+                                    raise HostError(
+                                        f"message thread timeout, readback failed: {type(read_error).__name__}"
+                                    ) from exc
+                                finally:
+                                    record_phase("patch_readback_ms", started)
+                                if not confirmed:
+                                    raise
+                                return {"ok": True, "graph_rev": rev, "transaction_id": transaction_id}
 
                         def retry_after_conflict():
                             nonlocal base_graph_rev
@@ -3050,6 +3197,10 @@ class LiveTransport:
                                     })
                                     raise LiveSyncError(error)
 
+                    # A committed graph must not be patched again from the old
+                    # manifest if a later hot update, bridge sync or save fails.
+                    if patch_error is None:
+                        existing_client.graph_uncertain = True
                     self._assert_live_project_current(project.name)
 
                 record_phase("patch_ms", patch_started)
@@ -3104,6 +3255,7 @@ class LiveTransport:
                             new_client.stop()
                         except Exception:  # noqa: BLE001 -- stale staged sidecar cleanup
                             pass
+                        self._forget_pending_cold_client(new_client)
                         new_manifest.unlink(missing_ok=True)
                         self._last_loaded_graph = None
                         raise LiveRequestSuperseded(
@@ -3122,8 +3274,11 @@ class LiveTransport:
                         old_project._live_sync_callback = None
                     if old_manifest is not None:
                         old_manifest.unlink(missing_ok=True)
+                    reason = type(patch_error).__name__ if patch_error else "Device change"
+                    if uncertain:
+                        reason = "Unconfirmed graph patch"
                     self._last_error = (
-                        f"{type(patch_error).__name__ if patch_error else 'Device change'}: "
+                        f"{reason}: "
                         "staged full rebuild completed; saved open editor states="
                         f"{sum(1 for item in saved_states if item.get('ok'))}"
                     )
@@ -3213,6 +3368,8 @@ class LiveTransport:
                     self._manifest_state_signatures = current_state_signatures
                     self._selected = selected
                     self._project_structure_signature = self._score_structure_signature(project)
+                    if ops:
+                        existing_client.graph_uncertain = False
                 self._prune_assets(project, tracks)
                 return existing_client
 
@@ -3259,6 +3416,7 @@ class LiveTransport:
                     client.stop()
                 except Exception:  # noqa: BLE001 -- stale sidecar is best-effort cleanup
                     pass
+                self._forget_pending_cold_client(client)
                 manifest.unlink(missing_ok=True)
                 raise LiveRequestSuperseded(
                     "工程切换或停播已取消旧的实时加载请求"
@@ -4375,6 +4533,7 @@ class LiveTransport:
 
         lock_wait_started = time.perf_counter()
         with self._lifecycle_lock:
+            self._assert_live_request_current()
             lock_wait_ms = round(
                 (time.perf_counter() - lock_wait_started) * 1000,
                 1,
@@ -4383,10 +4542,6 @@ class LiveTransport:
                 self._metronome_enabled = bool(metronome)
             with self._session_lock:
                 had_client = self._client is not None and self._project_name == project.name
-            if self._release_timer is not None:
-                self._release_timer.cancel()
-                self._release_timer = None
-            with self._session_lock:
                 self._play_gen += 1
             self._cancel_idle_shutdown()
 
@@ -4448,6 +4603,11 @@ class LiveTransport:
                 )
                 self._assert_live_request_current()
                 client.transport("play")
+                # _release_if_idle takes the lifecycle lock too. Keep the
+                # fallback armed until the playback handoff actually succeeds.
+                if self._release_timer is not None:
+                    self._release_timer.cancel()
+                    self._release_timer = None
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(
                     target=self._stream_playhead,
@@ -4555,6 +4715,7 @@ class LiveTransport:
             self._ensure_latest_live_sync(project)
             self._assert_live_project_current(project.name)
             with self._lifecycle_lock:
+                self._assert_live_request_current()
                 with self._session_lock:
                     client_now = self._client
                     current_name = self._project_name
@@ -4562,11 +4723,19 @@ class LiveTransport:
                     return {"ok": True, "warmed": True, "reason": "already"}
                 client = self._ensure_client(project)
                 self._assert_live_request_current()
-                # 预热只留 sidecar 进程与活图在内存，立刻释放独占设备，避免打开/刷新工程后锁死 GP-50 抢占浏览器试听
+                # Standalone prewarm releases immediately. A queued play can
+                # take the device directly, with normal idle release as backup.
+                with self._operation_lock:
+                    handing_off = (
+                        self._joined_prewarm_id == self._current_operation_id()
+                        and self._live_operation.get("state") == "loading"
+                    )
                 if self._release_timer is not None:
                     self._release_timer.cancel()
                     self._release_timer = None
-                if not self._has_open_editor(client):
+                if handing_off:
+                    self._schedule_release()
+                elif not self._has_open_editor(client):
                     self._release_device()
                 with self._session_lock:
                     still_current = self._client is client
@@ -4601,6 +4770,8 @@ class LiveTransport:
                 if startup_timing is not None:
                     result_payload["startup_timing"] = startup_timing
                 return result_payload
+        except LiveRequestSuperseded:
+            raise
         except Exception as exc:  # noqa: BLE001 —— 预热失败不影响正常播放路径
             self._last_error = f"{type(exc).__name__}: {exc}"
             return {"ok": False, "error": self._last_error}
@@ -5088,11 +5259,16 @@ class LiveTransport:
             raise LiveEditorUnavailable("实时宿主已切换工程")
         if project is None:
             raise LiveEditorUnavailable("没有活动工程，无法打开实时插件编辑器")
-        return self._run_live_operation(
-            project,
-            "open_editor",
-            lambda: self._open_instrument_editor_for_project(project, int(track_idx)),
-        )
+        previous = getattr(self._operation_local, "editor_target", None)
+        self._operation_local.editor_target = (project, int(track_idx))
+        try:
+            return self._run_live_operation(
+                project,
+                "open_editor",
+                lambda: self._open_instrument_editor_for_project(project, int(track_idx)),
+            )
+        finally:
+            self._operation_local.editor_target = previous
 
     def _open_instrument_editor_for_project(
         self, project: Any, track_idx: int

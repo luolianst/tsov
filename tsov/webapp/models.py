@@ -29,6 +29,7 @@ class ImportIn(BaseModel):
 
 
 class BatchIn(BaseModel):
+    expected_version: str | None = None
     label: str = ""
     commands: list[dict]
     commit_message: str | None = None

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -15,7 +16,7 @@ from ..core.notes import Note
 from ..core.score import Score, Track
 from ..render.fluidsynth_backend import default_soundfont
 from .audio_source import AudioClipSource
-from .instrument import SoundSource, make_source
+from .instrument import SF2Source, SoundSource, make_source
 
 
 class _LazySource(SoundSource):
@@ -40,7 +41,25 @@ class _LazySource(SoundSource):
         return self._src
 
     def render(self, notes, samplerate: int, n_frames: int):
-        return self._get().render(notes, samplerate, n_frames)
+        with self.offline_source() as source:
+            return source.render(notes, samplerate, n_frames)
+
+    @contextmanager
+    def offline_source(self):
+        """Release SF2 voices after a stem, without closing a streaming source."""
+        with self._lock:
+            src = self._src
+            transient = False
+            if src is None:
+                src = self._factory()
+                transient = isinstance(src, SF2Source)
+                if not transient:
+                    self._src = src
+        try:
+            yield src
+        finally:
+            if transient:
+                src.close()
 
     def close(self) -> None:
         src, self._src = self._src, None

@@ -301,7 +301,7 @@ class Project:
         return rev
 
     def apply_batch(self, batch: EditBatch, commit_message: str | None = None, *,
-                    source: str = "user", record: bool = True) -> dict:
+                    source: str = "user", record: bool = True, expected_version: str | None = None) -> dict:
         """应用一批编辑命令（事务）→ 结果 dict（diff/错误/窗口 seq）。
 
         - 全部命令被拒绝时：返回 {ok: False, applied: 0, errors}，工程不变
@@ -310,8 +310,19 @@ class Project:
           （source=user/agent；record=False 供窗口自身操作静默）
         """
         with self._lock:
-            with editor_session(self.root):
-                new_score, result = batch.apply(self.score)
+            if expected_version is not None and expected_version != f"{self._disk_mtime}:{self._rev}":
+                return {"ok": False, "applied": 0, "changed": False,
+                        "errors": ["工程已有更新，请重新选择片段"]}
+            with editor_session(self.root) as session:
+                try:
+                    new_score, result = batch.apply(self.score)
+                except Exception:
+                    for asset in session.created_audio:
+                        asset.unlink(missing_ok=True)
+                    raise
+                if result.applied == 0:
+                    for asset in session.created_audio:
+                        asset.unlink(missing_ok=True)
             if result.applied == 0:
                 return {
                     "ok": False,
@@ -324,10 +335,10 @@ class Project:
                 }
 
             pre_dict = self.score.to_dict()
+            post_dict = new_score.to_dict()
             # C4（P62b-6）：实质变更门——命令已执行（applied>0）但谱面 dict 无变化（副作用型 op，
             # 如 open_instrument_editor）→ 不落盘 / 不记快照（与 agent 工具路径副作用对齐；web 路由同门槛：
             # changed=False 不广播）。响应额外带 changed 标志。
-            post_dict = new_score.to_dict()
             if post_dict == pre_dict:
                 return {
                     "ok": result.ok,
@@ -345,8 +356,9 @@ class Project:
             self.score = new_score
             # M-V2.4（审计修复）：命令层编辑后重算调性标签——原 bug：/batch transpose 后 key_candidates 陈旧
             self.score.key_candidates = detect_key(self.score.tracks[0].notes if self.score.tracks else [])
-            # P0 A2/D：整条编辑链只序列化一次谱面，落盘与快照共用同一份 dict。
-            post_dict = self.score.to_dict()
+            # Reuse the post-command serialization. Key detection is the only
+            # model change after the no-op gate, so update just that field.
+            post_dict["key_candidates"] = [candidate.to_dict() for candidate in self.score.key_candidates]
             self._write_score_dict(post_dict)
 
             message = commit_message or batch.label or "编辑"

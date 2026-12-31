@@ -224,50 +224,51 @@ def cleanup_temporary_auditions(
     return removed
 
 
-def _store_audio(project: Any, source: Path) -> tuple[str, str, bool]:
-    if not source.is_file():
-        raise FileNotFoundError(f"试听音频不存在：{source}")
+def _store_audio(project: Any, sources: list[Path]) -> list[tuple[str, str, bool]]:
+    """Encode one audition in one process. Publish only a complete set of files."""
+    for source in sources:
+        if not source.is_file():
+            raise FileNotFoundError(f"试听音频不存在：{source}")
     directory = _audio_dir(project)
     directory.mkdir(parents=True, exist_ok=True)
-    file_id = uuid4().hex
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg and source.suffix.lower() == ".wav":
-        final = directory / f"{file_id}.m4a"
-        temp = directory / f".{file_id}.tmp.m4a"
-        try:
+    ids = [uuid4().hex for _ in sources]
+    temps = [directory / f".{uid}.tmp.m4a" for uid in ids]
+    published = []
+    try:
+        encoded = False
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg and all(path.suffix.lower() == ".wav" for path in sources):
+            args = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+            for path in sources:
+                args.extend(["-i", str(path)])
+            for i, temp in enumerate(temps):
+                args.extend(["-map", f"{i}:a:0", "-vn", "-c:a", "aac", "-b:a", "320k",
+                             "-movflags", "+faststart", str(temp)])
             try:
-                proc = subprocess.run(
-                    [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
-                 "-vn", "-c:a", "aac", "-b:a", "320k", "-movflags", "+faststart", str(temp)],
-                    capture_output=True,
-                    text=True,
-                    timeout=180,
-                    check=False,
-                )
+                proc = subprocess.run(args, capture_output=True, timeout=180, check=False)
+                encoded = proc.returncode == 0 and all(t.is_file() and t.stat().st_size for t in temps)
             except (OSError, subprocess.TimeoutExpired):
-                proc = None
-            if proc is not None and proc.returncode == 0 and temp.is_file() and temp.stat().st_size > 0:
-                os.replace(temp, final)
-                return final.name, "audio/mp4", True
-            # Keep the audition usable when a local ffmpeg build lacks an AAC encoder.
-        finally:
+                pass
+        result = []
+        for uid, source, temp in zip(ids, sources, temps, strict=True):
+            mp4 = encoded or source.suffix.lower() == ".m4a"
+            final = directory / (uid + (".m4a" if mp4 else ".wav"))
+            if not encoded:
+                shutil.copyfile(source, temp)
+            os.replace(temp, final)
+            published.append(final)
+            result.append((final.name, "audio/mp4" if mp4 else "audio/wav", encoded))
+        return result
+    except Exception:
+        for path in published:
+            path.unlink(missing_ok=True)
+        raise
+    finally:
+        for temp in temps:
             try:
                 temp.unlink(missing_ok=True)
             except OSError:
                 pass
-    suffix = ".m4a" if source.suffix.lower() == ".m4a" else ".wav"
-    final = directory / f"{file_id}{suffix}"
-    temp = directory / f".{file_id}.tmp{suffix}"
-    try:
-        shutil.copyfile(source, temp)
-        os.replace(temp, final)
-    finally:
-        try:
-            temp.unlink(missing_ok=True)
-        except OSError:
-            pass
-    media_type = "audio/mp4" if suffix == ".m4a" else "audio/wav"
-    return final.name, media_type, False
 
 
 def register_audition(
@@ -289,10 +290,10 @@ def register_audition(
     if not files:
         raise ValueError("试听至少需要一个音频文件")
     record_id = uuid4().hex
+    stored = _store_audio(project, [Path(item["path"]) for item in files])
     copied: list[dict[str, Any]] = []
     try:
-        for item in files:
-            name, media_type, encoded = _store_audio(project, Path(item["path"]))
+        for item, (name, media_type, encoded) in zip(files, stored, strict=True):
             copied.append({
                 "file": name,
                 "media_type": media_type,
@@ -328,9 +329,9 @@ def register_audition(
     except Exception:
         # Failed registrations never leave a misleading history row or orphaned files.
         directory = _audio_dir(project)
-        for item in copied:
+        for name, _, _ in stored:
             try:
-                (directory / item["file"]).unlink(missing_ok=True)
+                (directory / name).unlink(missing_ok=True)
             except OSError:
                 pass
         raise

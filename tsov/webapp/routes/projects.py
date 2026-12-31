@@ -142,7 +142,7 @@ def register(app: FastAPI) -> None:
                 raise HTTPException(400, f"第 {i} 条命令缺 op")
             batch.add(op, track=int(c.get("track", 0)), index=c.get("index"), value=c.get("value"))
         result = proj.apply_batch(batch, commit_message=body.commit_message or body.label or "编辑",
-                                  source="user")
+                                  source="user", expected_version=body.expected_version)
         if result["applied"] == 0:
             # 全部命令被拒 → 工程不动；契约 §五：applied=0 + errors 清单仍在响应体里
             return result

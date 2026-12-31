@@ -359,6 +359,7 @@ class SourceLibrary:
         self.sources: dict[str, Source] = {}
         self.recent: list[str] = []
         self.errors: list[str] = []
+        self.last_scan: dict | None = None
         self.load()
 
     # ---- 持久化 ----
@@ -382,6 +383,21 @@ class SourceLibrary:
                 self.sources[src.id] = src
         self.recent = [str(x) for x in (data.get("recent") or []) if str(x) in self.sources]
         self.errors = [str(x) for x in (data.get("errors") or [])]
+        raw_scan = data.get("last_scan")
+        if isinstance(raw_scan, dict):
+            try:
+                self.last_scan = {
+                    "added": max(0, int(raw_scan.get("added", 0))),
+                    "updated": max(0, int(raw_scan.get("updated", 0))),
+                    "missing": max(0, int(raw_scan.get("missing", 0))),
+                    "total": max(0, int(raw_scan.get("total", 0))),
+                    "errors": [str(x) for x in (raw_scan.get("errors") or [])],
+                    "scanned_at": max(0.0, float(raw_scan.get("scanned_at", 0.0) or 0.0)),
+                }
+            except (TypeError, ValueError):
+                self.last_scan = None
+        else:
+            self.last_scan = None
         return self
 
     def save(self) -> None:
@@ -393,6 +409,7 @@ class SourceLibrary:
             "sources": [self.sources[k].to_dict() for k in sorted(self.sources)],
             "recent": list(self.recent[:30]),
             "errors": list(self.errors[-50:]),
+            "last_scan": dict(self.last_scan) if self.last_scan is not None else None,
         }
         write_json_atomic(self.path, payload, indent=1)
 
@@ -572,12 +589,14 @@ class SourceLibrary:
                 discovered[sid] = old
         self.sources = discovered
         self.recent = [x for x in self.recent if x in self.sources]
-        self.save()
         missing = sum(1 for s in self.sources.values() if s.missing)
-        return {
+        result = {
             "added": added, "updated": updated, "missing": missing,
             "total": len(self.sources), "errors": list(self.errors),
         }
+        self.last_scan = {**result, "scanned_at": _now()}
+        self.save()
+        return result
 
     # ---- relink ----
 
@@ -628,6 +647,7 @@ class SourceLibrary:
             "missing": missing,
             "total": len(self.sources),
             "errors": list(self.errors[-20:]),
+            "last_scan": dict(self.last_scan) if self.last_scan is not None else None,
         }
 
 

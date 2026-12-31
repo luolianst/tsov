@@ -43,6 +43,31 @@ def _windows(ranges, duration, pad):
     return windows
 
 
+def _clip_windows(data, score, ranges, auto, duration, sr):
+    full = data.get("full", False)
+    exact = data.get("_exact") is True
+    if exact:
+        raw_ranges = data.get("ranges")
+        if not isinstance(raw_ranges, list) or not raw_ranges:
+            raise ValueError("精确回听需要 ranges")
+        windows = []
+        for pair in raw_ranges:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                raise ValueError("每处精确回听需给出起止秒")
+            start, end = float(pair[0]), float(pair[1])
+            if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+                raise ValueError("精确回听范围非法")
+            windows.append([start, end])
+        if len(windows) > 16 or sum(end - start for start, end in windows) > 90:
+            raise ValueError("精确回听范围较长，请拆分试听")
+    elif auto and duration > 0:
+        # 删除曲尾后，改动可能已经落在新版谱面以外，回听仍保留结尾衔接。
+        ranges = [(min(start, duration - 1 / sr), end) for start, end in ranges]
+    if not exact:
+        windows = [[0, duration]] if full else _windows(ranges, duration, 120 / (score.tempo or 120))
+    return windows
+
+
 def audition(project, engine, data):
     directory = project.root / CACHE
     if directory.resolve() != project.root.resolve() / CACHE:
@@ -74,37 +99,30 @@ def audition(project, engine, data):
         for folder in score.folders.values():
             if isinstance(folder, dict):
                 folder.update(mute=False, solo=False)
+    from ..host.engine import HostEngine
+    from ..host.preview_mix import cached_windows, preview_frames
+
     session = engine.load(score, base_dir=project.root)
+    sr = engine.samplerate
+    exact = data.get("_exact") is True
+    chunks = None
     try:
-        audio = engine.render(session, stereo=True, cache=StemStore(project.root))
+        cache = StemStore(project.root)
+        if not full and not exact and isinstance(engine, HostEngine):
+            frames = preview_frames(session)
+            if frames is not None:
+                windows = _clip_windows(data, score, ranges, auto, frames / sr, sr)
+                chunks = cached_windows(session, cache, windows, render_missing=True)
+        if chunks is None:
+            audio = engine.render(session, stereo=True, cache=cache)
+            windows = _clip_windows(data, score, ranges, auto, len(audio) / sr, sr)
+            chunks = [audio[round(a * sr):round(b * sr)] for a, b in windows]
     finally:
         session.close()
-    sr = engine.samplerate
-    duration = len(audio) / sr
-    exact = data.get("_exact") is True
-    if exact:
-        raw_ranges = data.get("ranges")
-        if not isinstance(raw_ranges, list) or not raw_ranges:
-            raise ValueError("精确回听需要 ranges")
-        windows = []
-        for pair in raw_ranges:
-            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                raise ValueError("每处精确回听需给出起止秒")
-            start, end = float(pair[0]), float(pair[1])
-            if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
-                raise ValueError("精确回听范围非法")
-            windows.append([start, end])
-        if len(windows) > 16 or sum(end - start for start, end in windows) > 90:
-            raise ValueError("精确回听范围较长，请拆分试听")
-    elif auto and duration > 0:
-        # 删除曲尾后，改动可能已经落在新版谱面以外，回听仍保留结尾衔接。
-        ranges = [(min(start, duration - 1 / sr), end) for start, end in ranges]
-    if not exact:
-        windows = [[0, duration]] if full else _windows(ranges, duration, 120 / (score.tempo or 120))
     directory.mkdir(parents=True, exist_ok=True)
     pending = []
     try:
-        for start, end in windows:
+        for (start, end), chunk in zip(windows, chunks, strict=True):
             a = round(start * sr)
             b = round(end * sr)
             target_frames = b - a
@@ -112,10 +130,6 @@ def audition(project, engine, data):
                 raise ValueError("回听区间为空")
             filename = uuid4().hex + ".wav"
             path = directory / filename
-            if a >= len(audio):
-                chunk = audio[:0]
-            else:
-                chunk = audio[a:min(len(audio), b)]
             if exact and len(chunk) < target_frames:
                 import numpy as np
 

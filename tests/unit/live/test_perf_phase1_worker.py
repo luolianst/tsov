@@ -390,13 +390,20 @@ def _host_session(programs: list[str], sources=None) -> HostSession:
 class _MemoryCache:
     def __init__(self) -> None:
         self.data: dict[str, np.ndarray] = {}
+        self.has_calls: list[str] = []
+        self.load_calls: list[str] = []
 
     @staticmethod
     def key_for(track, samplerate: int) -> str:
         return f"{samplerate}:{track.name}:{track.instrument.program}"
 
     def load(self, key: str):
+        self.load_calls.append(key)
         return self.data.get(key)
+
+    def has(self, key: str) -> bool:
+        self.has_calls.append(key)
+        return key in self.data
 
     def save(self, key: str, audio: np.ndarray, _samplerate: int) -> None:
         self.data[key] = np.asarray(audio, dtype=np.float32)
@@ -416,14 +423,126 @@ def test_render_buses_parallelizes_cold_vst_tracks_through_patchable_entry(monke
     monkeypatch.setattr(mix_mod, "render_track_source", _fake_render)
     session = _host_session(["vst3:one.vst3", "vst3:two.vst3"])
     stats: dict = {}
+    cache = _MemoryCache()
     render_buses(
-        session, samplerate=44100, cache=_MemoryCache(),
+        session, samplerate=44100, cache=cache,
         stats=stats, auto_scale=False,
     )
 
     assert len(thread_ids) == 2
     assert set(stats.get("rendered", [])) == {"t0", "t1"}
     assert not stats.get("cached")
+    assert len(cache.has_calls) == 2 and cache.load_calls == []
+
+
+def test_render_buses_cache_probe_does_not_decode_hits_twice(monkeypatch):
+    import tsov.host.mix as mix_mod
+
+    session = _host_session(["vst3:one.vst3", "vst3:two.vst3"])
+    cache = _MemoryCache()
+    expected = np.zeros((int(round((session.duration + 1.0) * 44100)), 2), dtype=np.float32)
+    for idx, host_track in enumerate(session.tracks):
+        audio = np.full_like(expected, 0.01 * (idx + 1))
+        key = cache.key_for(host_track.track, 44100)
+        cache.data[key] = audio
+        expected += audio
+
+    def fail_render(*_args, **_kwargs):
+        raise AssertionError("缓存命中不应渲染音源")
+
+    monkeypatch.setattr(mix_mod, "render_track_source", fail_render)
+    stats: dict = {}
+    actual = render_buses(session, samplerate=44100, cache=cache, stats=stats, auto_scale=False)
+
+    assert np.array_equal(actual, expected)
+    assert len(cache.has_calls) == 2
+    assert cache.load_calls == cache.has_calls
+    assert stats.get("cached") == ["t0", "t1"] and not stats.get("rendered")
+
+
+def test_render_buses_single_cold_vst_track_reads_cached_peer_once(monkeypatch):
+    import tsov.host.mix as mix_mod
+
+    session = _host_session(["vst3:one.vst3", "vst3:two.vst3"])
+    cache = _MemoryCache()
+    frames = int(round((session.duration + 1.0) * 44100))
+    cached = np.full((frames, 2), 0.015, dtype=np.float32)
+    cache.data[cache.key_for(session.tracks[0].track, 44100)] = cached
+    rendered: list[str] = []
+
+    def render(host_track, _samplerate, n_frames):
+        rendered.append(host_track.track.name)
+        return np.full((n_frames, 2), 0.025, dtype=np.float32)
+
+    monkeypatch.setattr(mix_mod, "render_track_source", render)
+    stats: dict = {}
+    actual = render_buses(session, samplerate=44100, cache=cache, stats=stats, auto_scale=False)
+
+    assert len(cache.has_calls) == 2
+    assert cache.load_calls == cache.has_calls
+    assert rendered == ["t1"]
+    assert stats.get("cached") == ["t0"] and stats.get("rendered") == ["t1"]
+    assert np.array_equal(actual, cached + np.full_like(cached, 0.025))
+
+
+def test_render_buses_releases_consumed_parallel_stems(monkeypatch):
+    import gc
+    import weakref
+    import tsov.host.mix as mix_mod
+
+    class DiskLikeCache:
+        def __init__(self):
+            self.keys = set()
+
+        def key_for(self, track, samplerate):
+            return _MemoryCache.key_for(track, samplerate)
+
+        def has(self, key):
+            return key in self.keys
+
+        def load(self, _key):
+            return None
+
+        def save(self, key, _audio, _samplerate):
+            self.keys.add(key)
+
+    class InlinePool:
+        max_workers = 2
+
+        def __init__(self, _workers):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def run(self, _plugin, fn, **_kwargs):
+            return fn()
+
+    session = _host_session(["vst3:one.vst3", "vst3:two.vst3"])
+    cache = DiskLikeCache()
+    refs = []
+    original_mix = mix_mod.apply_track_mix
+
+    def observe(stereo, track, times):
+        if track.name == "t0":
+            refs.append(weakref.ref(stereo))
+        else:
+            gc.collect()
+            assert refs and refs[0]() is None
+        return original_mix(stereo, track, times)
+
+    monkeypatch.setattr(mix_mod, "VstWorkerPool", InlinePool)
+    monkeypatch.setattr(mix_mod, "apply_track_mix", observe)
+    monkeypatch.setattr(
+        mix_mod,
+        "render_track_source",
+        lambda _ht, _sr, n: np.full((n, 2), 0.01, dtype=np.float32),
+    )
+    result = render_buses(session, samplerate=44100, cache=cache, auto_scale=False)
+    assert np.max(result) == pytest.approx(0.02)
 
 
 def test_render_buses_checks_cancel_between_tracks(monkeypatch):

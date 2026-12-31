@@ -95,7 +95,10 @@ class HostClient:
         self.info: dict[str, Any] = {}
         self.revision = 0
         self.graph_rev: int | None = None
+        self.graph_uncertain = False
         self._io_lock = threading.Lock()
+        self._startup_lock = threading.Lock()
+        self._startup_cancelled = False
         self._stdout_thread: threading.Thread | None = None
         self._active_request_id: int | None = None
 
@@ -139,16 +142,19 @@ class HostClient:
         if self.monitor:
             cmd += ["--monitor"]
         try:
-            self.proc = subprocess.Popen(
-                cmd,
-                cwd=str(self.root),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-            )
+            with self._startup_lock:
+                if self._startup_cancelled:
+                    raise HostError("host startup cancelled")
+                self.proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(self.root),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                )
         except OSError as exc:
             _write_host_log(
                 f"op=host.start result=error reason=spawn_failed error_type={type(exc).__name__} "
@@ -332,15 +338,27 @@ class HostClient:
     ) -> dict[str, Any]:
         """Apply one all-or-nothing structural graph transaction."""
 
-        result = self.request(
-            "graph_patch",
-            {
-                "transaction_id": str(transaction_id),
-                "base_project_rev": int(base_project_rev),
-                "base_graph_rev": int(base_graph_rev),
-                "ops": list(ops),
-            },
-        )
+        started = time.perf_counter()
+        try:
+            result = self.request(
+                "graph_patch",
+                {
+                    "transaction_id": str(transaction_id),
+                    "base_project_rev": int(base_project_rev),
+                    "base_graph_rev": int(base_graph_rev),
+                    "ops": list(ops),
+                },
+            )
+        except (HostError, TimeoutError) as exc:
+            if not isinstance(exc, TimeoutError) and "message thread timeout" not in str(exc):
+                raise
+            self.graph_uncertain = True
+            _write_host_log(
+                f"op=graph_patch phase=uncertain project_rev={base_project_rev} "
+                f"base_graph_rev={base_graph_rev} ops={len(ops)} "
+                f"elapsed_ms={int((time.perf_counter() - started) * 1000)}"
+            )
+            raise
         if isinstance(result, dict) and result.get("graph_rev") is not None:
             self.graph_rev = int(result["graph_rev"])
         return result
@@ -581,6 +599,15 @@ class HostClient:
             except (HostError, OSError):
                 pass
         self._close_socket()
+
+    def abort_startup(self) -> bool:
+        with self._startup_lock:
+            self._startup_cancelled = True
+            proc = self.proc
+            if proc is None or proc.poll() is not None:
+                return False
+            proc.terminate()
+            return True
 
     def stop(self) -> None:
         self.shutdown()

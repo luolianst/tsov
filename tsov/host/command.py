@@ -110,6 +110,7 @@ from .commands import (
     _apply_set_track_folder,
     _apply_set_track_mix,
     _apply_split_audio_clip,
+    _apply_merge_audio_clips,
     _apply_unfreeze_track,
     _audio_default_name,
     _audio_track_path_guard,
@@ -156,7 +157,7 @@ class EditBatch:
         applied = 0
         # A multi-part gesture is one musical edit. Do not strand half of a
         # selection when a later destination is frozen or outside the song.
-        grouped_parts = len(self.commands) > 1 and all(c.op in _PART_OPS for c in self.commands)
+        grouped_parts = len(self.commands) > 1 and all(c.op in _CLIP_OPS for c in self.commands)
         for c in self.commands:
             err = _apply_one(out, c)
             if err:
@@ -194,6 +195,7 @@ _TRACK_SCORE_OPS = {
     "add_audio_clip": _apply_add_audio_clip,
     "move_audio_clip_to_track": _apply_move_audio_clip_to_track,
     "split_audio_clip": _apply_split_audio_clip,
+    "merge_audio_clips": _apply_merge_audio_clips,
     "set_track_mix": _apply_set_track_mix,
     "set_notes": _apply_set_notes,
     "set_track_folder": _apply_set_track_folder,
@@ -228,6 +230,11 @@ _PART_OPS = {
     "delete_part", "move_part_to_track", "split_part", "merge_parts",
 }
 
+
+_CLIP_OPS = _PART_OPS | {
+    "add_audio_clip", "set_audio_clips", "move_audio_clip_to_track",
+    "split_audio_clip", "merge_audio_clips",
+}
 
 _BUS_MASTER_FX_OPS = {"add_effect", "remove_effect", "set_effect_params"}
 

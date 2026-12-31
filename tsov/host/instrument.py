@@ -160,7 +160,12 @@ class SF2Source(SoundSource):
             self._sfid = pooled._sfid
             self._synth.system_reset()   # 清上次会话状态（尾音/参数）
         else:
-            self._synth = self._fluid.Synth(gain=gain, samplerate=self._samplerate)
+            # One MIDI group covers melodic channel 0 and GM percussion 9.
+            # Load samples at preset selection, not the entire bank per process.
+            self._synth = self._fluid.Synth(
+                gain=gain, samplerate=self._samplerate, channels=16,
+                **{"synth.dynamic-sample-loading": 1},
+            )
             self._sfid = self._synth.sfload(str(soundfont))
             if self._sfid == self._fluid.FLUID_FAILED:
                 self._synth.delete()
@@ -203,7 +208,7 @@ class SF2Source(SoundSource):
         for t, kind, n in events:
             i = min(n_frames, max(pos, int(round(t * samplerate))))
             if i > pos:
-                out[pos:i] += self._pull(i - pos)
+                self._render_into(out, pos, i)
                 pos = i
             if kind == 1:
                 vel = int(round(127.0 * min(1.0, max(0.0, float(n.velocity)))))
@@ -211,8 +216,16 @@ class SF2Source(SoundSource):
             else:
                 self._synth.noteoff(self._channel, int(n.pitch_midi))
         if pos < n_frames:
-            out[pos:] += self._pull(n_frames - pos)
+            self._render_into(out, pos, n_frames)
         return out
+
+    def _render_into(self, out: np.ndarray, pos: int, end: int) -> None:
+        # Long rests still need release tails, but the interleaved int16 and
+        # float conversion buffers need not span the entire rest.
+        while pos < end:
+            stop = min(end, pos + 1024 * _FLUID_BLOCK)
+            out[pos:stop] = self._pull(stop - pos)
+            pos = stop
 
     def _pull(self, n_frames: int) -> np.ndarray:
         """从 synth 拉 n_frames 帧（get_samples 返回 2n 个 int16 立体声交织）→ mono。"""

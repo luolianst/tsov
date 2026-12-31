@@ -20,7 +20,18 @@ class Note:
     is_ornament: bool = False  # 装饰音标记（短音/倚音倾向）
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        # Notes are the widest model in a score. asdict() recursively inspects
+        # every dataclass on every call, even though these fields are scalars.
+        return {
+            "start": self.start,
+            "end": self.end,
+            "pitch_midi": self.pitch_midi,
+            "pitch_hz": self.pitch_hz,
+            "velocity": self.velocity,
+            "confidence": self.confidence,
+            "deviation_cents": self.deviation_cents,
+            "is_ornament": self.is_ornament,
+        }
 
     @classmethod
     def from_dict(cls, data: dict) -> "Note":
@@ -53,7 +64,14 @@ class Voice:
     backend: str = ""  # DSP 后端（crepe_notes / basic-pitch）
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        return {
+            "notes": [note.to_dict() for note in self.notes],
+            "bpm": self.bpm,
+            "bpm_confidence": self.bpm_confidence,
+            "segments": [segment.to_dict() for segment in self.segments],
+            "source_audio": self.source_audio,
+            "backend": self.backend,
+        }
 
     @classmethod
     def from_dict(cls, data: dict) -> "Voice":

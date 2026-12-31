@@ -321,3 +321,73 @@ def _apply_split_audio_clip(score: Score, track, c: EditCommand) -> str | None:
     clips[idx : idx + 1] = [left, right]
     track.audio = {"clips": clips}
     return None
+
+
+def _apply_merge_audio_clips(score: Score, track: Track, c: EditCommand) -> str | None:
+    """Glue consecutive clips. Keep contiguous source spans editable, otherwise print dry audio."""
+    if track.kind != "audio":
+        return "merge_audio_clips 只作用于音频轨"
+    ids = c.value.get("clip_ids") if isinstance(c.value, dict) else None
+    if (not isinstance(ids, list) or not all(isinstance(i, str) and i for i in ids)
+            or len(set(ids)) != len(ids) or len(ids) < 2):
+        return "请选择至少两个不同的音频片段"
+    clips = sorted(track.audio_clips(), key=lambda item: item["start"])
+    wanted = set(ids)
+    positions = [i for i, item in enumerate(clips) if item["clip_id"] in wanted]
+    if len(positions) != len(ids) or positions[-1] - positions[0] + 1 != len(ids):
+        return "请选择同一轨上连续的音频片段"
+    items = clips[positions[0]:positions[-1]+1]
+    first, last = items[0], items[-1]
+
+    def contiguous(a, b):
+        length = a["src_len"]
+        return (length is not None and a["file"] == b["file"] and a["stretch"] == b["stretch"]
+                and not a["fade_out"] and not b["fade_in"]
+                and abs(a["src_offset"] + length - b["src_offset"]) < 2e-6
+                and abs(a["start"] + length * a["stretch"] - b["start"]) < 2e-6)
+
+    if all(contiguous(a, b) for a, b in zip(items, items[1:])):
+        length = None if last["src_len"] is None else round(
+            last["src_offset"] + last["src_len"] - first["src_offset"], 6)
+        merged = dict(first, src_len=length, fade_out=last["fade_out"])
+    else:
+        try:
+            merged = _print_audio_clips(items)
+        except (ValueError, OSError, RuntimeError, OverflowError, MemoryError) as exc:
+            return f"合并音频失败：{exc}"
+    clips[positions[0]:positions[-1]+1] = [merged]
+    track.audio = {"clips": clips}
+    return None
+
+
+def _print_audio_clips(items: list[dict]) -> dict:
+    from ..audio_source import AudioClipSource
+    from ..editor_state import current_session
+    import math
+    import soundfile as sf
+
+    session = current_session()
+    if session is None:
+        raise ValueError("跨素材合并需要工程上下文")
+    folder = session.root / "audio"
+    if folder.resolve() != folder:
+        raise ValueError("音频目录须位于工程内")
+    first = items[0]
+    resolved = []
+    for item in items:
+        path = (session.root / item["file"]).resolve()
+        if _audio_track_path_guard(item["file"]) or not path.is_relative_to(folder):
+            raise ValueError("素材须位于工程 audio 目录内")
+        resolved.append(dict(item, path=path, start=item["start"] - first["start"]))
+    source = AudioClipSource(clips=resolved)
+    rate = max(item["fsr"] for item in source.clips)
+    frames = math.ceil(source.clip_end * rate)
+    if not 0 < frames <= 64_000_000:
+        raise ValueError("音频为空或跨度过大，请分段合并")
+    data = source.render([], rate, frames)
+    path = folder / f"glue-{uuid.uuid4().hex}.wav"
+    with path.open("xb") as stream:
+        session.created_audio.append(path)
+        sf.write(stream, data, rate, format="WAV", subtype="FLOAT")
+    return dict(first, file=f"audio/{path.name}", src_offset=0.0, src_len=None,
+                stretch=1.0, fade_in=0.0, fade_out=0.0)

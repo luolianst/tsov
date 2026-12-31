@@ -6,13 +6,14 @@ import json
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
 @dataclass
 class EditorSession:
     root: Path
+    created_audio: list[Path] = field(default_factory=list)
     output: Path | None = None
     slot: tuple | None = None
 
