@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -225,6 +227,17 @@ class TrackTemplateApplyIn(BaseModel):
     """S4.2：应用全局轨模板（追加到工程末尾）。"""
 
     name: str
+
+
+class FastRenderIn(BaseModel):
+    action: Literal["freeze", "preview"]
+    request_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{8,64}$")
+    expected_version: str
+    track: int | None = Field(default=None, ge=0)
+    force: bool = False
+    workers: int = Field(default=2, ge=1, le=6)
+    bit_depth: int | str = 24
+    range: tuple[float, float] | None = None
 
 
 class FreezeIn(BaseModel):

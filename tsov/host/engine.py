@@ -18,6 +18,7 @@ import numpy as np
 
 from ..core.score import Score
 from ..render.fluidsynth_backend import default_soundfont
+from .cache import StemStore
 from .device import write_wav
 from .session import HostSession
 
@@ -63,6 +64,9 @@ class HostEngine:
         """
         from .mix import render_buses
 
+        if out_wav:
+            from .export import continuous_session
+            session = continuous_session(session, cache)
         audio = render_buses(session, samplerate=self.samplerate, stereo=stereo,
                              cache=cache, stats=stats, on_progress=on_progress,
                              cancel_event=cancel_event, deadline=deadline)
@@ -80,7 +84,8 @@ class HostEngine:
         """Score JSON → WAV（一步式，agent 工具/CLI 常用）。"""
         session = self.load_score(score_path)
         try:
-            self.render(session, out_wav=out_wav)
+            cache = StemStore(Path(score_path).parent) if any(t.freeze for t in session.score.tracks) else None
+            self.render(session, out_wav=out_wav, cache=cache)
         finally:
             session.close()
         return str(out_wav)
@@ -91,11 +96,10 @@ class HostEngine:
         F2（2026-09-22）：自 host/export.py 迁入——解 engine↔export 双向引用，
         统一单方向（engine → export）。
         """
-        import json
-
-        score = Score.from_dict(json.loads(Path(score_path).read_text(encoding="utf-8")))
-        session = self.load(score)
+        session = self.load_score(score_path)
         try:
+            if any(t.freeze for t in session.score.tracks):
+                opts.setdefault("cache", StemStore(Path(score_path).parent))
             return self.export(session, out_dir, **opts)
         finally:
             session.close()

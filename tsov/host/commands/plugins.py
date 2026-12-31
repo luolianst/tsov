@@ -43,6 +43,8 @@ def _apply_freeze_track(track: Track, c: EditCommand) -> str | None:
         "length": round(length, 6),
         "rendered_at": str(v.get("rendered_at") or ""),
     }
+    if v.get("render_mode") == "fast":
+        track.freeze["render_mode"] = "fast"
     return None
 
 

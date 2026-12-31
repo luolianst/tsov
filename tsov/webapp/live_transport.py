@@ -8,14 +8,17 @@ projects containing unsupported sources still fall back to the legacy wav path.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
 import hashlib
 import socket
+import tempfile
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +28,7 @@ import soundfile as sf
 from ..host.audio_source import AudioClipSource
 from ..host.cache import StemStore
 from ..host.effect import resolve_vst3_binary, resolve_vst3_params_batch, resolve_vst3_params_for_host
-from ..host.freeze import freeze_state
+from ..host.freeze import continuous_score, freeze_state, has_fast_freeze
 from ..host.host_client import HostClient, HostError
 from ..host.live import score_to_graph
 from ..host.live_editor import (
@@ -1882,7 +1885,9 @@ class LiveTransport:
         if requests:
             resolve_vst3_params_batch(requests)
 
-    def _manifest_for(self, project) -> tuple[list[dict[str, Any]], list[int]]:
+    def _manifest_for(
+        self, project, *, continuous_tracks: frozenset[int] = frozenset(),
+    ) -> tuple[list[dict[str, Any]], list[int]]:
         self._validate_live_sources(project)
         self._prewarm_vst3_param_cache(project)
         tracks: list[dict[str, Any]] = []
@@ -2016,7 +2021,9 @@ class LiveTransport:
                 plugin = _resolve_plugin(program)
                 if plugin is None or not plugin.exists():
                     raise LiveUnsupported(f"VST3 插件不存在：{track.name} / {program}")
-                if state_path is None:
+                # A fast source uses its explicit state or plugin defaults, never
+                # a shared editor snapshot left behind by a different project.
+                if state_path is None and index not in continuous_tracks:
                     saved = self._editor_state_for(
                         project,
                         plugin=str(plugin),
@@ -4428,7 +4435,7 @@ class LiveTransport:
         bit_depth: int = 16,
         tracks: list[int] | None = None,
     ) -> dict[str, Any]:
-        """Render through the live graph, which retains in-process plugin state."""
+        """Use the mounted graph unless a fast freeze requires a private continuous graph."""
 
         if duration is not None:
             duration = float(duration)
@@ -4437,6 +4444,23 @@ class LiveTransport:
         start = float(start)
         if not math.isfinite(start):
             raise ValueError("start must be finite")
+        if has_fast_freeze(project.score):
+            with project._lock:
+                snapshot = copy.copy(project)
+                snapshot.score = copy.deepcopy(project.score)
+            private = _ContinuousBounce(self.bus)
+            with self._session_lock:
+                private._identity_by_project[project.name] = copy.deepcopy(
+                    self._identity_state_for(project.name))
+            try:
+                result = private.render(
+                    snapshot, out_wav, stems_dir, max(0.0, start), duration, bit_depth, tracks,
+                    self._block_size,
+                )
+                result["render_revision"] = snapshot._rev
+                return result
+            except (OSError, sf.LibsndfileError) as exc:
+                raise HostError(f"连续整轨渲染失败：{exc}") from exc
         self._ensure_latest_live_sync(project)
         with self._lifecycle_lock:
             # P134: 冷启动时须先拉起 sidecar（可能入队 progressive_pending_tracks），
@@ -6034,3 +6058,100 @@ class LiveTransport:
             self._shutdown_client()
         with self._active_lock:
             self._active_project = None
+
+
+class _ContinuousBounce(LiveTransport):
+    """Use the same manifest compiler with private identities and no device or lazy tracks."""
+
+    @staticmethod
+    def _progressive_enabled() -> bool:
+        return False
+
+    @staticmethod
+    def _lazy_muted_enabled() -> bool:
+        return False
+
+    def render(self, project, out_wav, stems_dir, start, duration, bit_depth, tracks, block_size):
+        continuous = frozenset(i for i, tr in enumerate(project.score.tracks)
+                               if (tr.freeze or {}).get("render_mode") == "fast")
+        project.score = continuous_score(project.score, project.root)
+        sources, selected = self._manifest_for(project, continuous_tracks=continuous)
+        sr = int(float(os.environ.get("TSOV_LIVE_SAMPLE_RATE", "44100")))
+        graph = score_to_graph(project.score, sample_rate=sr, selected_tracks=selected)
+        if duration is None:
+            duration = max(.001, score_duration(project.score, project.root))
+        first = int(start * sr + .5)
+        count = max(1, int(duration * sr + .5))
+        root = project.root.parent / ".tsov-live"
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root, prefix="continuous-") as tmp:
+            manifest = Path(tmp) / "manifest.json"
+            self._write_manifest_atomic(manifest, self._manifest_document(
+                sources, self._manifest_master_effects, self._manifest_buses))
+            client = HostClient(manifest, port=_free_port(), device="null",
+                                sample_rate=sr, block_size=block_size)
+            try:
+                client.start()
+                client.load_graph(graph, revision=0)
+                # Seeking would lose held notes, pedal state and effect history.
+                seconds = (first + count) / sr
+                report = client.offline_bounce(
+                    str(Path(tmp) / "mix.wav") if out_wav else "",
+                    stems_dir=str(Path(tmp) / "stems") if stems_dir or first else None,
+                    start=0, duration=seconds, bit_depth=int(bit_depth), tracks=tracks,
+                    timeout=max(900., seconds * 6),
+                )
+            finally:
+                client.stop()
+            if stems_dir and {int(s["track"]) for s in report["stems"]} != set(tracks or range(len(selected))):
+                raise HostError("连续渲染的分轨清单不完整")
+            pending = []
+            if out_wav:
+                mix = Path(tmp) / "mix.wav"
+                peak, rms = _prepare_window(mix, sr, first, count)
+                pending.append((mix, Path(out_wav)))
+                report.update(out_wav=str(out_wav), master_peak_dbfs=peak, master_rms_dbfs=rms)
+            if stems_dir or first:
+                for stem in report["stems"]:
+                    name = f"track_{int(stem['track'])}.wav"
+                    src = Path(tmp) / "stems" / name
+                    peak, rms = _prepare_window(src, sr, first, count)
+                    dst = Path(stems_dir) / name if stems_dir else None
+                    if dst:
+                        pending.append((src, dst))
+                    stem.update(wav=str(dst or ""), peak_dbfs=peak, rms_dbfs=rms)
+                report["stems_dir"] = str(stems_dir or "")
+            for src, dst in pending:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                src.replace(dst)
+            report.update(render_mode="continuous", selected_tracks=selected, duration=count / sr)
+            return report
+
+
+def _prepare_window(src: Path, sr: int, first: int, count: int) -> tuple[float, float]:
+    """Validate private WAVs and measure only the requested frames before publishing."""
+    if not src.is_file():
+        raise HostError(f"连续渲染缺少文件 {src.name}")
+    cropped = src.with_suffix(".cut.wav")
+    peak = power = 0.
+    with sf.SoundFile(src) as audio:
+        if audio.samplerate != sr or len(audio) != first + count or audio.channels != 2:
+            raise HostError(f"连续渲染长度或采样率不符 {src.name}")
+        audio.seek(first)
+        writer = sf.SoundFile(cropped, "w", sr, audio.channels, subtype=audio.subtype) if first else nullcontext()
+        with writer as out:
+            for block in audio.blocks(65536):
+                if not np.isfinite(block).all():
+                    raise HostError(f"连续渲染含无效采样 {src.name}")
+                peak = max(peak, float(np.max(np.abs(block))))
+                power += float(np.sum(block * block))
+                if out is not None:
+                    out.write(block)
+        rms = math.sqrt(power / (count * audio.channels))
+    if first:
+        cropped.replace(src)
+
+    def dbfs(level: float) -> float:
+        return max(-144., 20 * math.log10(level)) if level > 0 else -144.
+
+    return dbfs(peak), dbfs(rms)

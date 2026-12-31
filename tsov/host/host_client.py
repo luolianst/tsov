@@ -26,6 +26,7 @@ class HostError(RuntimeError):
 
 
 _LOG = logging.getLogger(__name__)
+DEFAULT_HOST = Path(__file__).resolve().parents[2] / "native" / "tsov-host" / "build" / "bin" / "Release" / "tsov-host.exe"
 _LOG_LOCK = threading.Lock()
 _SECRET_RE = re.compile(
     r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|authorization)"
@@ -77,6 +78,7 @@ class HostClient:
         block_size: int = 128,
         input_channels: int = 0,
         monitor: bool = False,
+        render_policy: str | None = None,
     ) -> None:
         self.manifest = Path(manifest)
         self.port = port
@@ -86,8 +88,9 @@ class HostClient:
         self.block_size = block_size
         self.input_channels = int(input_channels)
         self.monitor = bool(monitor)
+        self.render_policy = render_policy
         self.root = Path(__file__).resolve().parents[2]
-        self.host = Path(host) if host else self.root / "native" / "tsov-host" / "build" / "bin" / "Release" / "tsov-host.exe"
+        self.host = Path(host) if host else DEFAULT_HOST
         self.proc: subprocess.Popen[str] | None = None
         self.sock: socket.socket | None = None
         self._reader = None
@@ -148,6 +151,8 @@ class HostClient:
                 self.proc = subprocess.Popen(
                     cmd,
                     cwd=str(self.root),
+                    env=({**os.environ, "TSOV_RENDER_POLICY": self.render_policy}
+                         if self.render_policy else None),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,

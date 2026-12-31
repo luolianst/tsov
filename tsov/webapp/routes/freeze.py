@@ -44,6 +44,9 @@ def _freeze_render_snapshot(project, track_index: int):
 
 
 def register(app: FastAPI) -> None:
+    from . import fast_render
+    fast_render.register(app)
+
     def st() -> WebState:
         return app.state.tsov
 

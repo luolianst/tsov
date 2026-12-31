@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,6 +24,36 @@ from .mix import render_track_source
 from .session import HostSession
 
 FREEZE_VERSION = 2
+
+
+def has_fast_freeze(score: Score) -> bool:
+    return any((t.freeze or {}).get("render_mode") == "fast" for t in score.tracks)
+
+
+def continuous_score(score: Score, root: Path | None = None) -> Score:
+    """Private export projection. Ordinary frozen assets retain their original pins."""
+    if root is not None:
+        for track in score.tracks:
+            if (track.freeze or {}).get("render_mode") != "fast":
+                continue
+            preset = track.instrument.preset or {}
+            if preset.get("kind") == "state" and not (root / (preset.get("path") or "")).is_file():
+                raise ValueError(f"快速冻结轨「{track.name}」的音色状态文件缺失，无法连续渲染")
+    return replace(score, tracks=[
+        replace(t, freeze=None) if (t.freeze or {}).get("render_mode") == "fast" else t
+        for t in score.tracks
+    ])
+
+
+def save_fast_asset(store: StemStore, score: Score, track: int, sr: int, audio: np.ndarray) -> dict:
+    fingerprint = freeze_fingerprint(score.tracks[track], score, sr)
+    # Distinct from both the implicit stem key and the continuous freeze key.
+    digest = hashlib.sha256(("fast-freeze-v1/" + fingerprint).encode())
+    digest.update(np.ascontiguousarray(audio, dtype="<f4"))
+    key = digest.hexdigest()
+    store.save(key, audio, sr)
+    return dict(asset_id=key, render_mode="fast", content_hash=fingerprint, sample_rate=sr,
+                length=len(audio) / sr, rendered_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
 
 
 class FreezeError(RuntimeError):

@@ -18,7 +18,8 @@ import numpy as np
 from ..core.score import Score
 from .device import write_wav
 from .mix import render_buses
-from .session import HostSession
+from .session import HostSession, HostTrack
+from .freeze import continuous_score, has_fast_freeze
 
 _SAFE = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff._-]+")
 
@@ -52,6 +53,16 @@ def _slug(name: str, fallback: str) -> str:
     return s or fallback
 
 
+def continuous_session(session: HostSession, cache=None) -> HostSession:
+    """Borrow sources for a final render. Only the original session owns their lifetime."""
+    if not has_fast_freeze(session.score):
+        return session
+    score = continuous_score(session.score, getattr(cache, "root", None))
+    tracks = [HostTrack(track, ht.source)
+              for track, ht in zip(score.tracks, session.tracks, strict=True)]
+    return HostSession(score, tracks, session.samplerate)
+
+
 def export_matrix(
     session: HostSession,
     out_dir,
@@ -71,6 +82,9 @@ def export_matrix(
 
     E6 段2：bit_depth 16/24/32f → WAV subtype；range=[起, 止] 秒 → **音频产物**切片导出（MIDI 维持全曲）。
     """
+    original = session
+    if mix or stems or buses:
+        session = continuous_session(session, cache)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     sr = int(samplerate or session.samplerate)
@@ -85,16 +99,20 @@ def export_matrix(
 
     report: dict = {"out_dir": str(out), "samplerate": sr, "stereo": bool(stereo),
                     "bit_depth": sub, "files": []}
+    if session is not original:
+        report["render_mode"] = "continuous"
     if rng is not None:
         report["range"] = [round(rng[0], 6), round(rng[1], 6)]
 
     # 统一缩放系数（探针 = full mix；auto_scale=False 拿原始峰值）
-    probe = render_buses(session, sr, stereo=stereo, auto_scale=False, cache=cache)
-    peak = float(np.max(np.abs(probe))) if probe.size else 0.0
+    probe = None
+    if mix or stems or buses:
+        probe = render_buses(session, sr, stereo=stereo, auto_scale=False, cache=cache)
+    peak = float(np.max(np.abs(probe))) if probe is not None and probe.size else 0.0
     scale = (1.0 / peak) if peak > 1.0 else 1.0
     report["scale"] = round(scale, 6)
 
-    if rng is not None:
+    if rng is not None and probe is not None:
         _slice_range(probe, sr, rng)   # 选段先校验（越界立即报错，不白写产物）
 
     def _cut(buf):

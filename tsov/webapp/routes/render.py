@@ -6,6 +6,7 @@ M-V7 D1：轨道级 freeze + 统一 stem 库（ADR-0018）。
 
 from __future__ import annotations
 
+import copy
 from datetime import datetime
 from pathlib import Path
 import shutil
@@ -18,7 +19,7 @@ from ...host.device import write_wav
 from ...host.diagnostics import scan_range_warnings, scan_silent_instruments   # P62a/P98/P103：插件静音与音域/声部切换体检
 from ...host.effect import effect_tail_seconds
 from ...host.export import _slug, _subtype_of
-from ...host.freeze import freeze_state
+from ...host.freeze import freeze_state, has_fast_freeze, continuous_score
 from ...host.host_client import HostError
 from ..helpers import score_duration
 from ..live_transport import LiveSyncError, LiveUnsupported
@@ -98,7 +99,7 @@ def _export_via_live(state: WebState, proj, out_dir: Path, body: ExportIn) -> di
     store = StemStore(proj.root)
     check_sr = int(state.engine().samplerate)
     for tr in proj.score.tracks:
-        if getattr(tr, "freeze", None):
+        if getattr(tr, "freeze", None) and tr.freeze.get("render_mode") != "fast":
             tr_sr = int(tr.freeze.get("sample_rate") or check_sr)
             st_info = freeze_state(tr, proj.score, store, tr_sr)
             if st_info.get("state") != "frozen":
@@ -162,7 +163,9 @@ def _export_via_live(state: WebState, proj, out_dir: Path, body: ExportIn) -> di
             shutil.rmtree(raw_stems_dir, ignore_errors=True)
         return None
 
-    selected = state.live.selected_tracks_for(proj.name)
+    selected = res.get("selected_tracks")
+    if selected is None:
+        selected = state.live.selected_tracks_for(proj.name)
     sr = int(round(float(res.get("sample_rate") or state.engine().samplerate)))
 
     # P62a：直接用实时宿主真实渲染出的各轨峰值体检静音 VST3（零额外离线冷渲）
@@ -192,6 +195,8 @@ def _export_via_live(state: WebState, proj, out_dir: Path, body: ExportIn) -> di
         "engine": "live",
         "files": [],
     }
+    if res.get("render_mode") == "continuous":
+        report["render_mode"] = "continuous"
     if rng is not None:
         report["range"] = [round(rng[0], 6), round(rng[1], 6)]
     if body.mix and mix_path and Path(mix_path).is_file():
@@ -265,9 +270,16 @@ def register(app: FastAPI) -> None:
         """
         state = st()
         proj = state.get_project(name)
-        proj.save()
+        with proj._lock:
+            proj.save()
+            if has_fast_freeze(proj.score) and (body.mix or body.stems or body.buses):
+                # Keep stem names, range, MIDI and preview fingerprint on the
+                # same revision even if an edit lands during a long bounce.
+                proj = copy.copy(proj)
+                proj.score = copy.deepcopy(proj.score)
         engine = state.engine()
-        out_dir = proj.root / "exports" / datetime.now().strftime("%Y%m%d-%H%M%S")
+        stamp = "%Y%m%d-%H%M%S-%f" if has_fast_freeze(proj.score) else "%Y%m%d-%H%M%S"
+        out_dir = proj.root / "exports" / datetime.now().strftime(stamp)
 
         # 若测试覆写了 _pre_export_silence_check，优先执行以保持门禁契约
         if not body.allow_silent and _pre_export_silence_check is not _DEFAULT_PRE_EXPORT_SILENCE_CHECK:
@@ -302,12 +314,21 @@ def register(app: FastAPI) -> None:
             return live_report
 
         # 离线兜底路径（VST2 / 自定义总线 / 宿主机无 tsov-host）
+        from types import SimpleNamespace
+        offline = proj
+        if has_fast_freeze(proj.score):
+            try:
+                offline = SimpleNamespace(root=proj.root, score=continuous_score(proj.score, proj.root))
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
         if not body.allow_silent:
             try:
-                warns = _pre_export_silence_check(engine, proj)
+                warns = _pre_export_silence_check(engine, offline)
             except RuntimeError as e:
                 if "冻结轨" in str(e):
                     raise HTTPException(409, {"error": str(e), "stale": True})
+                if offline is not proj:
+                    raise HTTPException(502, f"连续整轨渲染失败：{e}") from e
                 raise
             if warns:
                 raise HTTPException(409, {
@@ -315,7 +336,7 @@ def register(app: FastAPI) -> None:
                              "或在导出选项里勾选「强制导出」。",
                     "warnings": warns,
                 })
-        session = engine.load(proj.score, base_dir=proj.root)
+        session = engine.load(offline.score, base_dir=proj.root)
         try:
             report = engine.export(session, out_dir,
                                    mix=body.mix, buses=body.buses, stems=body.stems,
@@ -323,11 +344,15 @@ def register(app: FastAPI) -> None:
                                    bit_depth=body.bit_depth, range=body.range,
                                    cache=StemStore(proj.root))
             report["engine"] = "offline"
+            if offline is not proj:
+                report["render_mode"] = "continuous"
         except ValueError as e:   # E6 段2：位深/选段参数非法 → 400（契约 §五 {"error": ...}）
             raise HTTPException(400, str(e))
         except RuntimeError as e:  # P83：冻结资产缺失/过期 → 409（不静默改走插件）
             if "冻结轨" in str(e):
                 raise HTTPException(409, {"error": str(e), "stale": True})
+            if offline is not proj:
+                raise HTTPException(502, f"连续整轨渲染失败：{e}") from e
             raise
         finally:
             session.close()

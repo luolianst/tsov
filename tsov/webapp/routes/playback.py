@@ -412,7 +412,7 @@ def register(app: FastAPI) -> None:
 
     @app.post("/api/projects/{name}/live/bounce")
     def live_bounce(name: str, body: LiveBounceIn) -> dict:
-        """Offline bounce through the live sidecar so mounted plugin state is reused."""
+        """Reuse mounted state except when fast freezes require a private continuous bounce."""
 
         state = st()
         proj = state.get_project(name)
@@ -437,6 +437,7 @@ def register(app: FastAPI) -> None:
                 float(body.start) == 0.0
                 and body.duration is None
                 and body.tracks is None
+                and ("render_revision" not in report or report["render_revision"] == proj._rev)
                 and out_wav.is_file()
             ):
                 try:
@@ -447,7 +448,7 @@ def register(app: FastAPI) -> None:
             return report
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        except (LiveSyncError, LiveEditorError) as exc:
+        except (LiveSyncError, LiveEditorError, LiveUnsupported) as exc:
             raise HTTPException(409, f"实时宿主同步失败：{exc}") from exc
         except HostError as exc:
             raise HTTPException(502, f"实时宿主离线导出失败：{exc}") from exc

@@ -181,6 +181,13 @@ def _cached_stem(cache, key, track):
     return None if buf is not None and _silent_sampler(track, buf) else buf
 
 
+def _silent_default_vst(track, buf):
+    """Default instruments may still be loading their samples during the first pass."""
+    inst = track.instrument
+    return (not inst.preset and (inst.program or "").startswith("vst3:")
+            and any(n.velocity > 0 for n in track.notes) and not np.any(buf))
+
+
 def _cache_probe(cache, key: str, track) -> tuple[bool, np.ndarray | None]:
     """Probe availability without decoding, with a one-read fallback for cache adapters."""
     has = getattr(cache, "has", None)
@@ -220,6 +227,7 @@ def render_buses(
     cache: StemStore | None = None,
     stats: dict | None = None,
     on_progress=None,
+    preview_source=None,
     cancel_event=None,
     deadline: float | None = None,
 ) -> np.ndarray:
@@ -300,7 +308,7 @@ def render_buses(
     ]
 
     prerendered: dict[int, tuple[str, np.ndarray]] = {}
-    if cache is not None and only_track is None:
+    if cache is not None and only_track is None and preview_source is None:
         cold: list[tuple[int, object, str]] = []
         for plan in track_plans:
             tr = plan["tr"]
@@ -379,9 +387,15 @@ def render_buses(
         name = plan["name"]
         prerendered_item = None
         check_request_abort(cancel_event, deadline, f"混音轨道 {name}")
+        preview = preview_source(idx, tr) if preview_source is not None else None
 
         # P83：冻结轨直接读 BK1 资产，不实例化插件；资产缺失/过期一律显式失败。
-        if getattr(tr, "freeze", None):
+        if preview is not None:
+            # Never write a segmented preview to the ordinary stem cache.
+            buf = preview[:n_frames]
+            if len(buf) < n_frames:
+                buf = np.pad(buf, ((0, n_frames - len(buf)), (0, 0)))
+        elif getattr(tr, "freeze", None):
             if cache is None:
                 raise RuntimeError(f"冻结轨「{name}」需要 StemStore 才能渲染/导出")
             from .freeze import freeze_state
@@ -413,14 +427,18 @@ def render_buses(
                     on_progress({"idx": idx, "name": name, "state": "cached"})
             else:
                 buf = _cached_stem(cache, key, tr)
-                if buf is None:
+                if buf is None or (preview_source is not None and _silent_default_vst(tr, buf)):
                     if on_progress:
                         on_progress({"idx": idx, "name": name, "state": "render"})
                     buf = _call_render_track_source(
                         ht, samplerate, n_frames,
                         cancel_event=cancel_event, deadline=deadline,
                     )
-                    if not _silent_sampler(tr, buf):
+                    if preview_source is not None and _silent_default_vst(tr, buf):
+                        buf = _call_render_track_source(
+                            ht, samplerate, n_frames, cancel_event=cancel_event, deadline=deadline,
+                        )
+                    if not _silent_sampler(tr, buf) and (preview_source is None or not _silent_default_vst(tr, buf)):
                         cache.save(key, buf, samplerate)
                     if stats is not None:
                         stats.setdefault("rendered", []).append(name)
