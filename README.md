@@ -162,4 +162,5 @@ For bugs and feature requests, visit [GitHub Issues](https://github.com/luolians
 > Thank you to everyone who supported me along the way, and to the AI assistants who helped me build tsov.
 
 <!-- [x] v0.3.5 source verified with 1,415 Python tests, two native tests and 38 browser modules. -->
+<!-- [x] Isolated development. Shift-drag MIDI edges to stretch notes. Fast renders explain cache misses. Export wakes deferred instruments in batches. 1,462 tests passed, one optional transcription test skipped. -->
 <!-- [x] Development only. Fast freeze, preview WAVs and continuous final exports tested on two isolated projects. 1,458 Python tests passed. -->
