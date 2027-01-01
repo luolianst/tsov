@@ -10,7 +10,7 @@ Describe what you want to hear. Your agent writes notes directly into your proje
 
 [`v0.3.1`](https://github.com/luolianst/tsov/releases/tag/v0.3.1) · `Windows x64` · `430 MiB` · [`AGPL-3.0`](LICENSE)
 
-**[Source v0.3.7](https://github.com/luolianst/tsov/tree/v0.3.7)** lets you hold Shift and drag the edge of a MIDI part to stretch its notes. Fast freeze now shows which sections need rendering again and why. Audio export loads deferred instruments in batches. The Windows ZIP remains at v0.3.1 until the planned v0.4 build.
+**[Source v0.3.8](https://github.com/luolianst/tsov/tree/v0.3.8)** waits for the audio host to confirm that instruments are ready. If a PianoPhysics track overloads playback, you can start a fast freeze from the warning. The Windows ZIP remains at v0.3.1 until the planned v0.4 build.
 
 Play the demo, edit notes and export MIDI without an API key. To start collaborating, [set up chat](#arrange-with-an-agent) or [connect your own agent](#bring-your-own-agent).
 
@@ -164,4 +164,4 @@ For bugs and feature requests, visit [GitHub Issues](https://github.com/luolians
 <!-- [x] v0.3.5 source verified with 1,415 Python tests, two native tests and 38 browser modules. -->
 <!-- [x] v0.3.6 source. Fast freeze, preview WAVs and continuous final exports tested on two isolated projects. 1,458 Python tests passed. -->
 <!-- [x] v0.3.7 source. Shift-drag MIDI edges to stretch notes. Fast renders explain cache misses. Export wakes deferred instruments in batches. 1,463 tests passed on local main. -->
-<!-- [x] Heavy-project playback. Warmup waits for host acknowledgements. Overload alerts target the correct track and offer PianoPhysics fast freeze. 1,470 tests passed. A 60-minute device run completed with 276 xruns. -->
+<!-- [x] v0.3.8 source. Heavy-project playback. Warmup waits for host acknowledgements. Overload alerts target the correct track and offer PianoPhysics fast freeze. 1,470 tests passed. A 60-minute device run completed with 276 xruns. -->
