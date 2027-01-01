@@ -10,7 +10,7 @@ Describe what you want to hear. Your agent writes notes directly into your proje
 
 [`v0.3.1`](https://github.com/luolianst/tsov/releases/tag/v0.3.1) · `Windows x64` · `430 MiB` · [`AGPL-3.0`](LICENSE)
 
-**[Source v0.3.5](https://github.com/luolianst/tsov/tree/v0.3.5)** lets you select, split and merge MIDI and audio clips across tracks. Playback reuses instrument loading already in progress. Live edits now preserve track order when adding or removing tracks, and the host checks whether a timed-out edit was committed. The Windows ZIP remains at v0.3.1 until the next planned portable build at v0.4.
+**[Source v0.3.6](https://github.com/luolianst/tsov/tree/v0.3.6)** adds fast freezing for PianoPhysics tracks and downloadable WAV previews. After an edit, the renderer can reuse unchanged segments. Final audio exports render fast-frozen instruments continuously to preserve sustained notes and effect tails. The Windows ZIP remains at v0.3.1 until the next planned portable build at v0.4.
 
 Play the demo, edit notes and export MIDI without an API key. To start collaborating, [set up chat](#arrange-with-an-agent) or [connect your own agent](#bring-your-own-agent).
 
@@ -162,4 +162,4 @@ For bugs and feature requests, visit [GitHub Issues](https://github.com/luolians
 > Thank you to everyone who supported me along the way, and to the AI assistants who helped me build tsov.
 
 <!-- [x] v0.3.5 source verified with 1,415 Python tests, two native tests and 38 browser modules. -->
-<!-- [x] Development only. Fast freeze, preview WAVs and continuous final exports tested on two isolated projects. 1,458 Python tests passed. -->
+<!-- [x] v0.3.6 source. Fast freeze, preview WAVs and continuous final exports tested on two isolated projects. 1,458 Python tests passed. -->
