@@ -6,6 +6,10 @@ import { store, setError } from './state.js';
 const el = id => document.getElementById(id);
 let active = null;
 
+export function canFastFreeze(track) {
+  return !!track?.notes?.length && /(?:^vst3:|[\\/])PianoPhysics\.vst3$/i.test(track.instrument?.program || '');
+}
+
 function dismiss() {
   const audio = el('fast-audio');
   audio.pause();

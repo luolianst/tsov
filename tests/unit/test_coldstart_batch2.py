@@ -506,3 +506,125 @@ def test_frontend_b1_warmup_and_b2_preview_snapshot_contract():
     assert "switchToLiveFromSnapshot" in snap_js
     assert "previewSnapshot.init(" in main_js
     assert "previewSnapshot.refreshSnapshotStatus(" in main_js
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("fail", [False, True])
+def test_p150_last_batch_ready_only_after_ack(tmp_path, monkeypatch, background, fail):
+    from threading import Event
+
+    transport = LiveTransport(EventBus())
+    project = _Project(Score(tracks=[Track(name="last")]), tmp_path)
+    queried = []
+
+    class Client:
+        def state(self):
+            queried.append(True)
+            return {}
+
+    client = Client()
+    transport._client = client
+    transport._project_name = project.name
+    transport._project = project
+    transport._progressive_pending_tracks = [0]
+    transport._progressive_total_active = 1
+    transport._dormant_score_tracks = {0}
+    observed = []
+    completed = Event()
+    publish = transport._publish_live_sync
+
+    def capture(name, payload):
+        publish(name, payload)
+        if payload["state"] in ("ready", "degraded"):
+            completed.set()
+
+    def sync(current, rev):
+        observed.append(transport.status(project))
+        if fail:
+            raise lt.LiveSyncError("injected")
+
+    monkeypatch.setattr(transport, "_publish_live_sync", capture)
+    monkeypatch.setattr(transport, "_sync_project_now", sync)
+    if background:
+        transport._start_progressive_warmup(project, client)
+        assert completed.wait(3)
+    elif fail:
+        with pytest.raises(lt.LiveSyncError, match="injected"):
+            transport._wake_all_progressive_tracks(project)
+    else:
+        transport._wake_all_progressive_tracks(project)
+    assert observed[0]["warmup_active"]
+    assert observed[0]["warmup_ready"] == 0
+    assert observed[0]["warmup"]["pending_tracks"] == [0]
+    assert not queried
+    if fail:
+        assert transport._warmup_snapshot()["pending_tracks"] == [0]
+        assert 0 in transport._dormant_score_tracks
+        monkeypatch.setattr(transport, "_sync_project_now", lambda *args: None)
+        assert transport._wake_all_progressive_tracks(project) is client
+    assert transport._warmup_snapshot()["ready"] == 1
+    assert not transport._warmup_snapshot()["active"]
+
+
+def test_p150_device_counter_requires_current_device():
+    transport = LiveTransport(EventBus())
+
+    class Client:
+        info = {"deviceName": "old device"}
+        state_data = {}
+
+        def state(self):
+            return self.state_data
+
+    client = Client()
+    transport._client = client
+    for sample, opened, expected in [
+        ({}, None, None),
+        ({"deviceName": "", "xruns": 100}, False, None),
+        ({"deviceName": "GP-50", "xruns": -1}, True, None),
+        ({"deviceName": "GP-50", "xruns": 0}, True, 0),
+        ({"deviceName": "GP-50", "xruns": 33}, True, 33),
+    ]:
+        client.state_data = sample
+        status = transport.status()
+        assert status["device_open"] is opened
+        assert status["xruns"] == expected
+        if opened is False:
+            assert not status["device_name"]
+
+
+def test_p150_overload_targets_score_track_after_omitted_audio():
+    transport = LiveTransport(EventBus())
+    # Empty audio track at score index zero has no engine slot.
+    transport._selected = [1, 2]
+
+    class Client:
+        def state(self):
+            return {"overloadedTracks": [0, 1, 1, -1, 2],
+                    "tracks": [{"lastRenderUs": 3300}, {"lastRenderUs": 9700}]}
+
+    transport._client = Client()
+    assert transport.status()["overloaded_tracks"] == [2, 1]
+
+
+def test_p150_failed_old_promotion_does_not_requeue_into_new_host(tmp_path, monkeypatch):
+    transport = LiveTransport(EventBus())
+    project = _Project(Score(tracks=[Track(name="old")]), tmp_path)
+    transport._progressive_pending_tracks = [0]
+    transport._dormant_score_tracks = {0}
+
+    def replace_host(current, rev):
+        assert transport._warmup_inflight == (0,)
+        transport._shutdown_client(send_stop=False)
+        transport._progressive_pending_tracks = [2]
+        transport._dormant_score_tracks = {2}
+        transport._woken_track_uids = {"new"}
+        raise lt.LiveSyncError("late failure")
+
+    monkeypatch.setattr(transport, "_sync_project_now", replace_host)
+    with transport._lifecycle_lock, pytest.raises(lt.LiveSyncError, match="late failure"):
+        transport._sync_progressive_batch(project, [0], 1)
+    assert transport._warmup_snapshot()["pending_tracks"] == [2]
+    assert transport._dormant_score_tracks == {2}
+    assert transport._woken_track_uids == {"new"}
+    assert not transport._warmup_retry

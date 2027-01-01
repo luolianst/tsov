@@ -4,6 +4,7 @@ import { t } from './i18n.js';
 import { store, toast, setLiveMetrics } from './state.js';
 import { api } from './api.js';
 import { bus } from './events.js';
+import { canFastFreeze, fastRender } from './fast-render.js';
 
 let el = null;
 let liveOverloadNotice = null;
@@ -40,6 +41,7 @@ export function noteLiveLoad({ project, renderLoad, overloadedTracks } = {}) {
   liveLoadStreak = 0;
   liveOverloadNotice = {
     project: name,
+    version: store.projectVersion,
     renderLoad: load,
     tracks: Array.from(new Set(
       (Array.isArray(overloadedTracks) ? overloadedTracks : [])
@@ -50,15 +52,22 @@ export function noteLiveLoad({ project, renderLoad, overloadedTracks } = {}) {
   render();
 }
 
-async function freezeOverloadedTrack() {
+async function freezeOverloadedTrack(fast = false) {
   const notice = liveOverloadNotice;
   if (
     !notice
     || !notice.project
     || notice.project !== store.project
+    || notice.version !== store.projectVersion
     || !notice.tracks.length
   ) return;
   const trackIdx = notice.tracks[0];
+  if (fast) {
+    const track = store.score?.tracks?.[trackIdx];
+    if (!canFastFreeze(track) || track.freeze) return;
+    await fastRender('freeze', trackIdx);
+    return;
+  }
   try {
     await api.freeze(store.project, trackIdx, false);
     setLiveMetrics({
@@ -205,6 +214,17 @@ function render() {
     const bDismiss = document.createElement('button');
     bDismiss.id = 'warn-overload-close';
     bDismiss.textContent = t('忽略');
+    const index = liveOverloadNotice.tracks[0];
+    const target = store.score?.tracks?.[index];
+    if (target) {
+      hint.textContent = '#' + (index + 1) + ' ' + (target.name || '') + ' · ' + hint.textContent;
+    }
+    if (canFastFreeze(target) && !target.freeze) {
+      const quick = document.createElement('button');
+      quick.id = 'warn-fast-freeze';
+      quick.textContent = t('快速冻结');
+      actions.appendChild(quick);
+    }
     actions.appendChild(bFreeze);
     actions.appendChild(bBuffer);
     actions.appendChild(bDismiss);
@@ -532,7 +552,8 @@ export function initWarnings(root) {
   el = root;
   if (!el) return;
   bus.on('state', () => {
-    if (liveOverloadNotice && liveOverloadNotice.project !== store.project) {
+    if (liveOverloadNotice && (liveOverloadNotice.project !== store.project
+        || liveOverloadNotice.version !== store.projectVersion)) {
       liveOverloadNotice = null;
     }
     if (staleFreezeDismissedKey && store.project && !staleFreezeDismissedKey.startsWith(store.project + ':')) {
@@ -546,6 +567,7 @@ export function initWarnings(root) {
     if (id === 'warn-open') openEditorFor(store.warnings || []);
     if (id === 'warn-overload-close') { liveOverloadNotice = null; render(); }
     if (id === 'warn-freeze-overload') freezeOverloadedTrack();
+    if (id === 'warn-fast-freeze') freezeOverloadedTrack(true);
     if (id === 'warn-buffer-512') enlargeLiveBuffer();
     if (id === 'warn-repair-stale') repairStaleFreeze();
     if (id === 'warn-stale-close') {
