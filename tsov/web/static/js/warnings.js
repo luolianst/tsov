@@ -391,7 +391,7 @@ async function openEditorCommand(label, ops, liveHint) {
     const op = ops[0];
     lastWorkerTarget = { project, track: op.track, fx_index: op.value?.index || 0,
       target: op.op === 'open_instrument_editor' ? 'instrument' : (op.value.target === 'master' ? 'master' : 'effect') };
-    toast(t('插件界面已打开 —— 完成界面内操作后关闭窗口，实时状态会同步回工程'));
+    toast(t('已请求打开插件界面，关窗后同步保存的状态'));
     return;
   }
   let open = false;
@@ -512,6 +512,10 @@ function startEditorWatch(isSettled) {
         const payload = { mode: 'worker', plugin: r.plugin || null, state_path: r.state_path || null };
         const owner = lastWorkerTarget;
         lastWorkerTarget = null;
+        if (r.editor_error) {
+          toast(t('插件界面或保存失败：') + r.editor_error);
+          return;
+        }
         if (owner && payload.state_path) {
           const { project: origin, ...slot } = owner;
           try {

@@ -1205,7 +1205,9 @@ export function snapshot() {
     projectRevision: store.projectRevision,
     projectVersion: store.projectVersion,
     fastRender: store.fastRender?.project === store.project ? {
-      ...store.fastRender, tracks: store.fastRender.tracks.map(row => ({...row, rendered: row.rendered?.slice()})),
+      ...store.fastRender, tracks: store.fastRender.tracks.map(row => ({
+        ...row, rendered: row.rendered?.slice(), spans: row.spans?.map(span => ({ ...span })),
+      })),
     } : null,
     projectSummary: projectSummary ? { ...projectSummary } : null,
     score: store.score,               // ADR-0005 schema（大对象，按需取字段）
@@ -1232,6 +1234,7 @@ export function snapshot() {
     history: store.history,
     selection: { track: store.selection.track, indices: store.selection.indices.slice() },
     partSel: store.partSel ? Object.assign({}, store.partSel) : null,
+    partStretch: store.partStretch ? { ...store.partStretch } : null,
     partSelection: store.partSelection
       ? Object.assign({}, store.partSelection, { ids: (store.partSelection.ids || []).slice() }) : null,
     viewMode: store.viewMode,

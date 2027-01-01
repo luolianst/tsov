@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterable
 
@@ -291,6 +292,11 @@ def _normalize_preset(preset: dict | None, base_dir) -> dict | None:
     return {"kind": kind, "path": str(p)}
 
 
+# In-process JUCE objects must outlive short-lived HTTP request threads.
+# The executor starts lazily. Native sidecars and worker RPCs never use it.
+_INPROC_OWNER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vst-inproc")
+
+
 class VST3Source(SoundSource):
     """VST3 音源（DawDreamer 底座——批L L1-1 换底 / L1-2 走常驻 worker，ADR-0025）。
 
@@ -329,10 +335,27 @@ class VST3Source(SoundSource):
                 cancel_event=cancel_event, deadline=deadline,
             )  # 失败 → RuntimeError
             return
-        import dawdreamer as daw  # 懒加载：没装 dawdreamer 时其他音源不受影响
+        # Command-line callers may already have initialised JUCE on the main
+        # thread. Moving their work to a pool would block on that same thread.
+        self._main_thread = threading.current_thread() is threading.main_thread()
+        self._inproc_call(self._open_inproc)
+
+    def _inproc_call(self, fn, *args):
+        if self._main_thread:
+            if threading.current_thread() is not threading.main_thread():
+                raise RuntimeError("主线程创建的进程内插件必须在主线程使用")
+            return fn(*args)
+        return _INPROC_OWNER.submit(fn, *args).result()
+
+    def _open_inproc(self) -> None:
+        import dawdreamer as daw
 
         self._daw = daw
-        self._load(self._samplerate)
+        try:
+            self._load(self._samplerate)
+        except Exception:
+            self._release_inproc()
+            raise
 
     # ---- 进程内直载（应急路径；同规则的另一实现见 vst_worker._ChildState）----
 
@@ -390,11 +413,18 @@ class VST3Source(SoundSource):
                 params=self._params, preset=self._preset,
                 cancel_event=cancel_event, deadline=deadline,
             )
+        return self._inproc_call(
+            self._render_inproc, events_from_notes(notes), samplerate, n_frames,
+            cancel_event, deadline,
+        )
+
+    def _render_inproc(self, events, samplerate, n_frames, cancel_event, deadline):
+        check_request_abort(cancel_event, deadline, "VST3 渲染")
         if self._engine is None or samplerate != self._samplerate:
             self._load(samplerate)  # 采样率变化 → 重建引擎（插件重载）
         proc = self._proc
         proc.clear_midi()  # 上一遍渲染的音符不残留（多遍/交叉重渲确定性）
-        for pitch, vel, t_on, dur in events_from_notes(notes):
+        for pitch, vel, t_on, dur in events:
             proc.add_midi_note(int(pitch), int(vel), float(t_on), float(dur))
         duration = max(0.05, (n_frames + self._latency) / float(samplerate))
         try:
@@ -411,8 +441,11 @@ class VST3Source(SoundSource):
         进程内模式丢弃引擎/插件引用（GC 回收）。"""
         if self._worker is not None:
             return
-        self._engine = None
+        self._inproc_call(self._release_inproc)
+
+    def _release_inproc(self) -> None:
         self._proc = None
+        self._engine = None
 
 
 class SFZSource(SoundSource):

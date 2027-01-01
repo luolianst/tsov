@@ -8,7 +8,7 @@ import { createScheduler, bumpBaseDraw } from '../render/scheduler.js';
 import { peaksGet } from './peaks.js';   /* E3 段1：单轨波形峰值（公共管线） */
 import { xOf, tOf } from '../geom.js';   /* v0.2 批C 前段（R2 地基件）：时间↔x 几何共享 */
 import { clipHitBand, beginAudioDrag, updateAudioDrag, finishAudioDrag, isDragging, dragPreviewOf, selOf, clearSel, splitClipAt, drawClipBlocks } from './audio_edit.js';   /* E6 段1 补：音频 clip 手势引擎（单轨/总谱共用） */
-import { partPreviewOf, partHitBand, beginPartDrag, updatePartDrag, isPartDragging, partSelOf, drawPartBands, partStripH } from './parts_edit.js';   /* S3.3：Part 顶条手势（与总谱共用） */
+import { partPreviewOf, stretchNotes, partHitBand, beginPartDrag, updatePartDrag, isPartDragging, partSelOf, drawPartBands, partStripH } from './parts_edit.js';   /* S3.3：Part 顶条手势（与总谱共用） */
 import { beginPartCreate, partSelectionOf, selectPart, openPartMenu, wasPartCreateGesture, clearPartSel } from './parts_edit.js';
 import { diffLayers } from './diff.js';
 import { pal, trackColors, trackColorFor } from '../theme.js';
@@ -129,9 +129,11 @@ export function draw() {
     store.score.tracks.forEach((tr, ti) => {
       if (store.hiddenTracks.has(ti)) return;
       if (single && ti !== store.singleTrack) return;   /* v0.2 批C2：单轨只画主轨（副区在下区单独绘制） */
+      const stretched = stretchNotes(ti);
+      if (stretched) tr = { ...tr, notes: stretched };
       const color = trackColorFor(tr, ti);
       const dt = (store.derived && store.derived.perTrack && store.derived.perTrack[ti]) || null;
-      const byStart = dt ? dt.byStart : null;
+      const byStart = dt && !stretched ? dt.byStart : null;
       const startIdx = byStart ? lowerBoundStart(byStart, visT0 - dt.maxDur) : 0;
       const endLen = byStart ? byStart.length : tr.notes.length;
       const selSet = (sel.track === ti && sel.indices.length) ? new Set(sel.indices) : null;

@@ -43,6 +43,7 @@ class PartBounce:
     workers: int
     job_seconds: tuple[float, ...]
     effects_seconds: float
+    reasons: tuple[str, ...]
 
 
 def _available_bytes() -> int:
@@ -99,7 +100,24 @@ def _read(db, segment, dest):
     return True
 
 
-def _publish(db, segments, missing, chunks, check):
+def _miss_reason(db, segment, previous, index):
+    # Compare with the last successful plan in this track slot. Diagnostics
+    # never participate in key generation or admission of cached audio.
+    if db.execute("SELECT 1 FROM dry WHERE key=?", (segment.key,)).fetchone():
+        return "damaged"
+    if index not in previous:
+        return "cold"
+    a, b, c, context, pre, body = previous[index]
+    if context != segment.context_hash:
+        return "context"
+    if (a, b, c) != (segment.render_from, segment.start, segment.stop):
+        return "boundary"
+    if body != segment.body_hash:
+        return "both" if pre != segment.preroll_hash else "body"
+    return "preroll" if pre != segment.preroll_hash else "evicted"
+
+
+def _publish(db, segments, missing, chunks, check, slot):
     # A single transaction covers all new segments. Never invalidate good rows
     # on a worker failure, failed insert, cancellation or stale snapshot.
     with db:
@@ -109,6 +127,10 @@ def _publish(db, segments, missing, chunks, check):
             data = memoryview(chunks[i]).cast("B")
             db.execute("INSERT OR REPLACE INTO dry VALUES (?, ?, ?)",
                        (seg.key, _checksum(seg.key, data), data))
+        db.execute("DELETE FROM last_plan WHERE slot=?", (slot,))
+        db.executemany("INSERT INTO last_plan VALUES (?,?,?,?,?,?,?,?)", [
+            (slot, i, s.render_from, s.start, s.stop, s.context_hash, s.preroll_hash, s.body_hash)
+            for i, s in enumerate(segments)])
         total = db.execute("SELECT coalesce(sum(length(pcm)),0) FROM dry").fetchone()[0]
         if total > _CACHE_LIMIT:
             for row_id, size in db.execute("SELECT rowid,length(pcm) FROM dry ORDER BY rowid").fetchall():
@@ -257,10 +279,17 @@ def bounce_parts(
             ignore.write_text("*\n", encoding="ascii")
         with closing(sqlite3.connect(cache / "dry.sqlite3")) as db:
             db.execute("CREATE TABLE IF NOT EXISTS dry (key TEXT PRIMARY KEY, checksum BLOB, pcm BLOB)")
+            db.execute("CREATE TABLE IF NOT EXISTS last_plan "
+                       "(slot, idx, pre, start, stop, context_hash, pre_hash, body_hash, PRIMARY KEY(slot,idx))")
+            previous = {i: tuple(row) for i, *row in db.execute(
+                "SELECT idx,pre,start,stop,context_hash,pre_hash,body_hash FROM last_plan WHERE slot=?",
+                (track_index,))}
+            reasons = ["hit"] * len(segments)
             missing = []
             for i, seg in enumerate(segments):
                 check()
                 if not _read(db, seg, chunks[i]):
+                    reasons[i] = _miss_reason(db, seg, previous, i)
                     missing.append(i)
             workers = min(len(missing), max_workers, _MAX_WORKERS, os.cpu_count() or 1,
                           budget // (192 * _MIB))
@@ -284,9 +313,8 @@ def bounce_parts(
             if _revision(*paths) != revision:
                 raise CancelledError("source changed during render")
             check()
-            if missing:
-                _publish(db, segments, missing, chunks, check)
-            return PartBounce(audio, segments, tuple(missing), workers, tuple(jobs), elapsed)
+            _publish(db, segments, missing, chunks, check, track_index)
+            return PartBounce(audio, segments, tuple(missing), workers, tuple(jobs), elapsed, tuple(reasons))
     except sqlite3.DatabaseError as exc:
         raise ContinuousRequired("cache_unavailable") from exc
     finally:

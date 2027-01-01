@@ -932,11 +932,33 @@ def _apply_part_op(score: Score, track, c: EditCommand) -> str | None:
             new_start = float(new_start) if new_start is not None else None
         except (TypeError, ValueError):
             return f"resize_part length/start 非法：{v.get('length')!r}/{v.get('start')!r}"
+        if not math.isfinite(new_length) or (new_start is not None and not math.isfinite(new_start)):
+            return "resize_part length/start 必须有限"
         if new_length < 0 or (new_start is not None and new_start < 0):
             return "resize_part length/start 不能为负"
         mode = str(v.get("mode") or ("loop" if new_length > part.length else "crop"))
+        if mode == "stretch":
+            _, err = _linked_part_targets(score, c.track, part)
+            if err:
+                return err
+            length = round(new_length, 6)
+            start = part.start if new_start is None else round(new_start, 6)
+            if (not math.isfinite(part.length) or part.length <= 0 or length <= 0
+                    or not math.isfinite(start + length) or start + length <= start):
+                return "resize_part stretch 需要有效的起点和正时长"
+            # 段内坐标始终以新左缘为原点，左拉时不再额外平移音符。
+            scaled = []
+            for note in part.notes:
+                left = round(note.start / part.length * length, 6)
+                right = round(note.end / part.length * length, 6)
+                if not (0 <= left < right <= length and start + left < start + right):
+                    return "resize_part stretch 音符越界或时长过短"
+                scaled.append(replace(note, start=left, end=right))
+            part.start, part.length, part.notes = start, length, scaled
+            _sync_parts(track)
+            return _sync_linked_part_notes(score, c.track, part)
         if mode not in ("loop", "crop"):
-            return f"resize_part mode 非法：{mode!r}（loop/crop）"
+            return f"resize_part mode 非法：{mode!r}（loop/crop/stretch）"
         notes = list(part.notes)
         # P86i：**先平移、后按长度裁**。以前先 `_crop_notes(new_length)` 再平移——
         # 左缘往右拖（trim-in）时 new_length 比旧长度短了 delta，右端 delta 内的音符

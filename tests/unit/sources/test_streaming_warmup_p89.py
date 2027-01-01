@@ -105,3 +105,27 @@ def test_streaming_warmup_eliminates_first_pass_attenuation_and_is_deterministic
     sv = VST3Source(str(vital))
     sv.render(notes, 44100, 4410)
     assert len(render_durations) == 1
+
+
+def test_inproc_plugin_keeps_owner_when_request_threads_change(monkeypatch):
+    import sys
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from tsov.host import instrument
+
+    owners = []
+    monkeypatch.setattr(instrument, "get_worker", lambda: None)
+    monkeypatch.setitem(sys.modules, "dawdreamer", SimpleNamespace())
+
+    def load(self, sr):
+        owners.append(threading.current_thread())
+        self._engine = self._proc = object()
+
+    monkeypatch.setattr(instrument.VST3Source, "_load", load)
+    for _ in range(2):
+        with ThreadPoolExecutor(1) as requests:
+            source = requests.submit(instrument.VST3Source, "fixture.vst3").result()
+            requests.submit(source.close).result()
+    assert owners[0] is owners[1]
+    assert owners[0].is_alive()

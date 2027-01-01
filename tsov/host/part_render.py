@@ -16,6 +16,9 @@ class Segment:
     start: int
     stop: int
     key: str
+    context_hash: str
+    preroll_hash: str
+    body_hash: str
 
 
 @dataclass(frozen=True)
@@ -113,11 +116,17 @@ def plan_segments(
     bounds.append((end + sr, 0))  # one second of instrument release, before FX
     context = ("fast-dry-v1", source_revision, sr, block_size, score.tempo,
                score.time_signature, inst.program, inst.source_id, inst.params, inst.preset)
+    def digest(value):
+        data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(data.encode()).hexdigest()
+
+    context_hash = digest(context)
     segments = []
     for (start, pre), (stop, _) in zip(bounds, bounds[1:]):
         # Both ends are in rests. No note can start earlier and carry into pre.
         inputs = events[bisect_left(events, (pre,)):bisect_left(events, (stop,))]
         payload = (context, pre, start, stop, inputs)
-        data = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        segments.append(Segment(pre, start, stop, hashlib.sha256(data.encode()).hexdigest()))
+        split = bisect_left(inputs, (start,))
+        segments.append(Segment(pre, start, stop, digest(payload), context_hash,
+                                digest(inputs[:split]), digest(inputs[split:])))
     return SegmentPlan(tuple(segments))

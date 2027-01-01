@@ -15,7 +15,7 @@ import { api } from '../api.js';
 import { xOf, tOf } from '../geom.js';   /* v0.2 批C 前段（R2 地基件）：时间↔x 几何共享 */
 import { createScheduler, bumpBaseDraw } from '../render/scheduler.js';
 import { clipHitBand, beginAudioDrag, updateAudioDrag, finishAudioDrag, isDragging, dragPreviewOf, setAudioDragTarget, clearSel, drawClipBlocks } from './audio_edit.js';
-import { partsOf, partPreviewFor, partHitBand, beginPartDrag, updatePartDrag, isPartDragging, partSelOf, clearPartSel, drawPartBands, partStripH } from './parts_edit.js';   /* S3.3：Part 顶条手势（与单轨共用） */
+import { partsOf, partPreviewFor, stretchNotes, partHitBand, beginPartDrag, updatePartDrag, isPartDragging, partSelOf, clearPartSel, drawPartBands, partStripH } from './parts_edit.js';   /* S3.3：Part 顶条手势（与单轨共用） */
 
 const KEYS = 56;   // 左侧时间零点锚槽宽（与卷帘 KEYS_W 对齐）
 const CLIP_L = 6;  // 左侧轨道色条右缘（音符/Part/音频块统一裁剪与消失线）
@@ -239,7 +239,8 @@ export function draw() {
       });
       continue;
     }
-    const notes = trk.notes;
+    const stretched = stretchNotes(ti);
+    const notes = stretched || trk.notes;
     /* S3.3：Part 顶条（默认 Part 也显示；拖顶条=移动，拖左右缘=裁剪/延伸，Alt=复制） */
     const partPrev = partPreviewFor(ti);
     const partList = partPrev || partsOf(trk);
@@ -268,7 +269,7 @@ export function draw() {
     const baseAlpha = selected ? 0.52 : 0.40;
     const visT0 = Math.max(0, tOf(CLIP_L));
     const visT1 = tOf(W);
-    const byStart = dt ? dt.byStart : null;
+    const byStart = dt && !stretched ? dt.byStart : null;
     const startIdx = byStart ? lowerBoundStart(byStart, visT0 - dt.maxDur) : 0;
     const endLen = byStart ? byStart.length : notes.length;
 

@@ -34,7 +34,9 @@ def bench(tmp_path, monkeypatch):
 
     def fake(*args, **kwargs):
         return SimpleNamespace(audio=np.full((88200, 2), .25, dtype="float32"),
-                               workers=1, rendered=(1,), segments=(0, 1, 2))
+                               workers=1, rendered=(1,), segments=[SimpleNamespace(start=i * 44100, stop=(i + 1) * 44100,
+                                                                    render_from=0) for i in range(3)],
+                               reasons=("hit", "body", "hit"))
 
     monkeypatch.setattr(fast_render, "bounce_parts", fake)
 
@@ -53,6 +55,7 @@ def test_freeze_asset_pin_guards_history_and_preview(bench):
     assert response.status_code == 200, response.text
     result = response.json()
     assert result["tracks"][0]["reused"] == 2
+    assert result["tracks"][0]["spans"][1] == dict(start=1, stop=2, preroll=0, reason="body")
     meta = result["freeze"]
     assert meta["render_mode"] == "fast" and meta["asset_id"] != ordinary
     assert p.score.tracks[0].freeze == meta

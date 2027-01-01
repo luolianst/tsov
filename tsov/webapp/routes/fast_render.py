@@ -61,7 +61,9 @@ def _render(state, proj, body, cancel, commit_lock):
                              max_workers=body.workers, cancel_event=cancel, is_current=current)
         details.append(dict(track=i, mode="fast", segments=len(audio.segments),
                             reused=len(audio.segments)-len(audio.rendered),
-                            rendered=list(audio.rendered), workers=audio.workers))
+                            rendered=list(audio.rendered), workers=audio.workers,
+                            spans=[dict(start=s.start / sr, stop=s.stop / sr, preroll=s.render_from / sr,
+                                        reason=why) for s, why in zip(audio.segments, audio.reasons)]))
         return audio.audio
 
     if body.action == "freeze":

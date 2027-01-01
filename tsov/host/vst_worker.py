@@ -219,10 +219,18 @@ class VstWorker:
         self._editor_state_paths: dict[str, str] = {}  # G1：关窗 state 路径（插件路径→文件）
         self._editor_saved_state_paths: dict[str, str] = {}  # P114：本进程活实例刚保存出的 state
         self._editor_last_plugin: str | None = None
+        self._editor_error: str | None = None
         self._noise: list[str] = []            # 子进程 stdout 非协议行 / 事件（诊断）
         self._log_path = _SCRATCH / "worker.log"
 
     # ---------------- 生命周期 ----------------
+
+    def _reset_editor_session(self) -> None:
+        # A new process owns no windows or processor state. Preserve epochs
+        # used by the stem cache across process restarts.
+        self._editor_open = self._editor_last_plugin = self._editor_error = None
+        self._editor_state_paths.clear()
+        self._editor_saved_state_paths.clear()
 
     def start(self) -> None:
         """启动子进程并等 ready（失败信息带 log 尾部）。已存活则空操作。"""
@@ -236,7 +244,7 @@ class VstWorker:
         self.worker_info = {}
         self._pending.clear()
         self._loaded.clear()
-        self._editor_open = None    # P62b：新进程无编辑器
+        self._reset_editor_session()
         env = dict(os.environ)
         env["PYTHONPATH"] = str(_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
         env["PYTHONIOENCODING"] = "utf-8"
@@ -400,11 +408,17 @@ class VstWorker:
                                         "dawdreamer": msg.get("dawdreamer")}
                     self._ready.set()
                     continue
+                if msg.get("event") in ("editor_closed", "editor_error") and self._proc is not proc:
+                    continue
                 if msg.get("event") == "editor_closed":
                     self._on_editor_closed(str(msg.get("plugin") or ""),
                                            str(msg.get("state_path") or "") or None)
                     continue
                 if msg.get("event") == "editor_error":
+                    plugin = str(msg.get("plugin") or "")
+                    self._editor_error = str(msg.get("error") or "插件窗口异常")[:1000]
+                    self._editor_last_plugin = plugin
+                    self._editor_state_paths.pop(plugin, None)
                     self._noise = (self._noise + [f"[editor_error] {msg.get('plugin')}: {msg.get('error')}"])[-50:]
                     continue
                 self._noise = (self._noise + [f"{msg}"])[-50:]  # 进度行等 → 诊断缓冲
@@ -413,6 +427,11 @@ class VstWorker:
         finally:
             if self._proc is proc:     # 只有仍属当前进程的 reader 才改全局状态
                 self._dead_reason = f"worker 进程已退出（code={proc.poll()}）"
+                if self._editor_open:
+                    self._editor_last_plugin = self._editor_open
+                    self._editor_error = self._editor_error or self._dead_reason
+                    self._editor_state_paths.pop(self._editor_open, None)
+                    self._editor_open = None
                 self._crash_pending()
 
     def _on_editor_closed(self, plugin: str, state_path: str | None = None) -> None:
@@ -620,13 +639,21 @@ class VstWorker:
         # 读线程处理（彼时 _editor_open 尚为 None，清点路径不匹配）；若期间代际已 +1，不得置位
         # （否则状态永久「打开中」、后续开窗被单窗锁拒，需 worker/服务重启自愈）。
         epoch_before = self._editor_epochs.get(apath, 0)
-        res = self._request("open_editor", timeout=LOAD_TIMEOUT, path=apath, sr=int(sr),
-                            state_path=str(state), **settings)
-        if self._editor_epochs.get(apath, 0) != epoch_before:
-            raise VstWorkerError("编辑器已关闭（打开瞬败/秒关）——请重试")
+        self._editor_error = None
+        # MCP binds a pending save to this window at open time. Reserve the
+        # path before the RPC so a fast error/close can revoke it permanently.
+        self._editor_state_paths[apath] = str(state)
+        try:
+            res = self._request("open_editor", timeout=LOAD_TIMEOUT, path=apath, sr=int(sr),
+                                state_path=str(state), **settings)
+        except Exception:
+            self._editor_state_paths.pop(apath, None)
+            raise
         self._editor_open = apath
         self._editor_last_plugin = apath
-        self._editor_state_paths[apath] = str(state)
+        if self._editor_epochs.get(apath, 0) != epoch_before:
+            self._editor_open = None
+            raise VstWorkerError(self._editor_error or "编辑器已关闭（打开瞬败/秒关）——请重试")
         return res
 
     @property
@@ -702,10 +729,12 @@ def editor_status() -> dict:
     out = {"open": w._editor_open is not None, "path": w._editor_open,
            "worker_pid": w.worker_pid}
     plugin = w._editor_open or getattr(w, "_editor_last_plugin", None)
+    if getattr(w, "_editor_error", None):
+        out["editor_error"] = w._editor_error
     if plugin:
         out["plugin"] = plugin
         state = getattr(w, "_editor_state_paths", {}).get(plugin)
-        if state:
+        if state and not out.get("editor_error"):
             out["state_path"] = state
     return out
 
