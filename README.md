@@ -164,3 +164,4 @@ For bugs and feature requests, visit [GitHub Issues](https://github.com/luolians
 <!-- [x] v0.3.5 source verified with 1,415 Python tests, two native tests and 38 browser modules. -->
 <!-- [x] v0.3.6 source. Fast freeze, preview WAVs and continuous final exports tested on two isolated projects. 1,458 Python tests passed. -->
 <!-- [x] Local development. Shift-drag MIDI edges to stretch notes. Fast renders explain cache misses. Export wakes deferred instruments in batches. 1,463 tests passed on local main. -->
+<!-- [x] Heavy-project playback. Warmup waits for host acknowledgements. Overload alerts target the correct track and offer PianoPhysics fast freeze. 1,470 tests passed. A 60-minute device run completed with 276 xruns. -->
