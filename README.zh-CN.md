@@ -10,7 +10,7 @@
 
 [`v0.3.1`](https://github.com/luolianst/tsov/releases/tag/v0.3.1)　`Windows x64`　`430 MiB`　[`AGPL-3.0`](LICENSE)
 
-**[v0.3.6 源码](https://github.com/luolianst/tsov/tree/v0.3.6)** 新增 PianoPhysics 快速冻结和 WAV 试听导出。局部改谱后可复用未受影响的片段。正式导出时，快速冻结轨会从头连续渲染，保留延音和效果尾音。Windows 便携包仍为 v0.3.1，计划在 v0.4 更新。
+**[v0.3.7 源码](https://github.com/luolianst/tsov/tree/v0.3.7)** 支持按住 Shift 拖动 MIDI 片段边缘，按比例拉伸音符。快速冻结会显示哪些片段需要重算及原因。音频导出前会分批加载尚未就绪的音源。Windows 便携包仍为 v0.3.1，计划在 v0.4 更新。
 
 试听示例、编辑音符和导出 MIDI 无需 API 密钥。想一起编曲？[配置内置对话](#和-agent-一起编曲) 或 [接入外部 Agent](#接入外部-agent)。
 

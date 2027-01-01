@@ -10,7 +10,7 @@ Describe what you want to hear. Your agent writes notes directly into your proje
 
 [`v0.3.1`](https://github.com/luolianst/tsov/releases/tag/v0.3.1) · `Windows x64` · `430 MiB` · [`AGPL-3.0`](LICENSE)
 
-**[Source v0.3.6](https://github.com/luolianst/tsov/tree/v0.3.6)** adds fast freezing for PianoPhysics tracks and downloadable WAV previews. After an edit, the renderer can reuse unchanged segments. Final audio exports render fast-frozen instruments continuously to preserve sustained notes and effect tails. The Windows ZIP remains at v0.3.1 until the next planned portable build at v0.4.
+**[Source v0.3.7](https://github.com/luolianst/tsov/tree/v0.3.7)** lets you hold Shift and drag the edge of a MIDI part to stretch its notes. Fast freeze now shows which sections need rendering again and why. Audio export loads deferred instruments in batches. The Windows ZIP remains at v0.3.1 until the planned v0.4 build.
 
 Play the demo, edit notes and export MIDI without an API key. To start collaborating, [set up chat](#arrange-with-an-agent) or [connect your own agent](#bring-your-own-agent).
 
@@ -163,4 +163,4 @@ For bugs and feature requests, visit [GitHub Issues](https://github.com/luolians
 
 <!-- [x] v0.3.5 source verified with 1,415 Python tests, two native tests and 38 browser modules. -->
 <!-- [x] v0.3.6 source. Fast freeze, preview WAVs and continuous final exports tested on two isolated projects. 1,458 Python tests passed. -->
-<!-- [x] Local development. Shift-drag MIDI edges to stretch notes. Fast renders explain cache misses. Export wakes deferred instruments in batches. 1,463 tests passed on local main. -->
+<!-- [x] v0.3.7 source. Shift-drag MIDI edges to stretch notes. Fast renders explain cache misses. Export wakes deferred instruments in batches. 1,463 tests passed on local main. -->
