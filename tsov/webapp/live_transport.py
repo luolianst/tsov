@@ -481,6 +481,8 @@ class LiveTransport:
         self._progressive_total_active: int = 0
         self._warmup_current_track: str = ""
         self._warmup_gen: int = 0
+        self._warmup_inflight: tuple[int, ...] = ()
+        self._warmup_retry = False
         self._preview_end: float | None = None
         self._play_gen = 0        # stop() 只释放「本代」设备：新起播后到的 stop 不杀设备
         self._invalidate_seq = 0
@@ -899,7 +901,7 @@ class LiveTransport:
 
     def _warmup_snapshot(self) -> dict[str, Any]:
         with self._session_lock:
-            pending = list(self._progressive_pending_tracks)
+            pending = list(dict.fromkeys((*self._warmup_inflight, *self._progressive_pending_tracks)))
             total = max(int(self._progressive_total_active), len(pending))
             ready = max(0, total - len(pending))
             current = str(self._warmup_current_track or "")
@@ -3432,6 +3434,43 @@ class LiveTransport:
             self._start_progressive_warmup(project, client)
             return client
 
+    def _sync_progressive_batch(
+        self, project: Any, indices: list[int], revision: int,
+    ) -> None:
+        """Promote sources under the lifecycle lock, expose readiness only after sync."""
+        with self._session_lock:
+            generation = self._warmup_gen
+            previous = (self._identity_by_project.get(project.name) or {}).get("tracks") or []
+            aligned = self._align_track_identities(list(previous), list(project.score.tracks))
+            batch = tuple(i for i in indices if i in self._progressive_pending_tracks)
+            if not batch:
+                return
+            uids = {str((aligned[i] or {}).get("uid") or "") for i in batch if 0 <= i < len(aligned)}
+            added = uids - self._woken_track_uids - {""}
+            self._warmup_inflight = batch
+            self._woken_track_uids.update(added)
+            for i in batch:
+                self._progressive_pending_tracks.remove(i)
+                self._dormant_score_tracks.discard(i)
+            self._project_structure_signature = None
+        try:
+            self._sync_project_now(project, revision)
+        except Exception:
+            with self._session_lock:
+                if generation == self._warmup_gen:
+                    self._woken_track_uids.difference_update(added)
+                    self._progressive_pending_tracks = list(dict.fromkeys(
+                        (*batch, *self._progressive_pending_tracks)
+                    ))
+                    self._dormant_score_tracks.update(batch)
+                    self._project_structure_signature = None
+                    self._warmup_retry = True
+            raise
+        finally:
+            with self._session_lock:
+                if generation == self._warmup_gen:
+                    self._warmup_inflight = ()
+
     def _start_progressive_warmup(self, project: Any, client: HostClient) -> None:
         """Warm deferred unmuted heavy tracks in the background via graph_patch."""
 
@@ -3440,106 +3479,63 @@ class LiveTransport:
                 return
             self._warmup_gen += 1
             gen = self._warmup_gen
+            self._warmup_retry = False
         project_name = str(getattr(project, "name", "") or "")
+
+        def current() -> bool:
+            return (self._warmup_gen == gen and self._client is client
+                    and self._project is project)
 
         def _worker() -> None:
             while True:
-                with self._session_lock:
-                    if (
-                        self._warmup_gen != gen
-                        or self._client is not client
-                        or self._project is not project
-                    ):
-                        return
-                    batch_indices = list(
-                        self._progressive_pending_tracks[: self._progressive_batch_size()]
-                    )
-                    if not batch_indices:
+                # Choose the batch after taking ownership. A play, editor or
+                # export may already have promoted it while we were waiting.
+                with self._lifecycle_lock:
+                    with self._session_lock:
+                        if not current():
+                            return
+                        batch = self._progressive_pending_tracks[:self._progressive_batch_size()]
+                        revision = int(getattr(project, "_rev", 0) or 0)
+                        synced = self._synced_rev
                         self._warmup_current_track = ""
-                        done_rev = max(self._synced_rev, int(getattr(project, "_rev", 0) or 0))
-                        break
-                    first_idx = batch_indices[0]
-                    raw_tracks = list(getattr(getattr(project, "score", None), "tracks", None) or [])
-                    track_name = (
-                        str(getattr(raw_tracks[first_idx], "name", "") or f"track {first_idx + 1}")
-                        if 0 <= first_idx < len(raw_tracks)
-                        else f"track {first_idx + 1}"
-                    )
-                    self._warmup_current_track = track_name
-                    cur_rev = max(self._synced_rev, int(getattr(project, "_rev", 0) or 0))
-                if project_name:
-                    self._publish_live_sync(
-                        project_name,
-                        {
-                            "state": "syncing",
-                            "pending_rev": cur_rev,
-                            "synced_rev": cur_rev,
-                            "error": None,
-                        },
-                    )
-                try:
-                    with self._lifecycle_lock:
-                        with self._session_lock:
-                            if (
-                                self._warmup_gen != gen
-                                or self._client is not client
-                                or self._project is not project
-                            ):
-                                return
-                            prev_tracks = list(
-                                (self._identity_by_project.get(project.name) or {}).get("tracks") or []
-                            )
-                            aligned = self._align_track_identities(
-                                prev_tracks,
-                                list(getattr(project.score, "tracks", None) or []),
-                            )
-                            for b_idx in batch_indices:
-                                if 0 <= b_idx < len(aligned):
-                                    uid = str((aligned[b_idx] or {}).get("uid") or "")
-                                    if uid:
-                                        self._woken_track_uids.add(uid)
-                                if b_idx in self._progressive_pending_tracks:
-                                    self._progressive_pending_tracks.remove(b_idx)
-                                self._dormant_score_tracks.discard(b_idx)
-                            self._project_structure_signature = None
-                        self._sync_project_now(
-                            project, int(getattr(project, "_rev", 0) or 0)
-                        )
+                        if batch:
+                            idx = batch[0]
+                            tracks = project.score.tracks
+                            name = getattr(tracks[idx], "name", "") if 0 <= idx < len(tracks) else ""
+                            self._warmup_current_track = str(name or f"track {idx + 1}")
+                    if batch:
+                        if project_name:
+                            self._publish_live_sync(project_name, {
+                                "state": "syncing", "pending_rev": max(synced, revision),
+                                "synced_rev": synced, "error": None,
+                            })
+                        try:
+                            self._sync_progressive_batch(project, batch, revision)
+                        except Exception as exc:  # noqa: BLE001 -- preserve retry queue
+                            with self._session_lock:
+                                if not current():
+                                    return
+                                self._warmup_current_track = ""
+                            if project_name:
+                                self._publish_live_sync(project_name, {
+                                    "state": "degraded", "pending_rev": revision,
+                                    "synced_rev": self._synced_rev,
+                                    "error": f"{type(exc).__name__}: {exc}",
+                                })
+                            return
                     with self._session_lock:
-                        has_more = bool(self._progressive_pending_tracks)
-                        if not has_more:
-                            self._warmup_current_track = ""
-                            done_rev = max(self._synced_rev, int(getattr(project, "_rev", 0) or 0))
-                    if not has_more:
-                        break
-                except Exception as exc:  # noqa: BLE001 -- degrade cleanly without crashing thread
-                    if project_name:
-                        self._publish_live_sync(
-                            project_name,
-                            {
-                                "state": "degraded",
-                                "pending_rev": int(getattr(project, "_rev", 0) or 0),
-                                "synced_rev": self._synced_rev,
-                                "error": f"{type(exc).__name__}: {exc}",
-                            },
-                        )
-                    with self._session_lock:
-                        if self._warmup_gen == gen:
-                            self._progressive_pending_tracks.clear()
-                            self._warmup_current_track = ""
-                    return
+                        if not current():
+                            return
+                        done = not self._progressive_pending_tracks
+                        self._warmup_current_track = ""
+                    if done:
+                        if project_name:
+                            self._publish_live_sync(project_name, {
+                                "state": "ready", "pending_rev": 0,
+                                "synced_rev": max(self._synced_rev, revision), "error": None,
+                            })
+                        return
                 time.sleep(0.02)
-
-            if project_name:
-                self._publish_live_sync(
-                    project_name,
-                    {
-                        "state": "ready",
-                        "pending_rev": 0,
-                        "synced_rev": done_rev,
-                        "error": None,
-                    },
-                )
 
         threading.Thread(
             target=_worker,
@@ -3619,6 +3615,8 @@ class LiveTransport:
                 self._dormant_score_tracks.clear()
                 self._progressive_pending_tracks.clear()
                 self._progressive_total_active = 0
+                self._warmup_inflight = ()
+                self._warmup_retry = False
                 self._warmup_current_track = ""
                 self._warmup_gen += 1
                 self._live_sync_status = {
@@ -3842,8 +3840,8 @@ class LiveTransport:
                     self._schedule_idle_shutdown(client, play_gen)
         return {"ok": True, "acquired": True, "had_client": True}
 
-    @staticmethod
     def _live_metrics_from_state(
+        self,
         state: dict[str, Any],
         *,
         block_size: int,
@@ -3867,8 +3865,23 @@ class LiveTransport:
                     index = int(value)
                 except (TypeError, ValueError):
                     continue
-                if index not in overloaded:
+                if index >= 0 and index not in overloaded:
                     overloaded.append(index)
+        if overloaded:
+            # Native slots omit e.g. empty audio tracks. Rank in engine space,
+            # then return project indices for both the status API and SSE.
+            tracks = state.get("tracks")
+            if isinstance(tracks, list):
+                def cost(index: int) -> float:
+                    if index >= len(tracks) or not isinstance(tracks[index], dict):
+                        return 0.0
+                    value = tracks[index].get("lastRenderUs")
+                    return value if isinstance(value, (float, int)) and math.isfinite(value) else 0.0
+
+                overloaded.sort(key=cost, reverse=True)
+            with self._session_lock:
+                if self._selected:
+                    overloaded = [self._selected[i] for i in overloaded if i < len(self._selected)]
         actual_block = _validated_live_block_size(
             state.get("blockSize", state.get("block_size"))
         )
@@ -3924,7 +3937,8 @@ class LiveTransport:
             current_name = self._project_name
             configured_block = int(self._block_size)
             configured_mode = str(self._device_mode)
-            dormant_tracks = sorted(self._dormant_score_tracks)
+            warming = bool(self._warmup_inflight)
+            dormant_tracks = sorted(self._dormant_score_tracks.union(self._warmup_inflight))
             stopped = self._stop.is_set()
         operation = self._live_operation_snapshot(requested_name or current_name)
         state: dict[str, Any] = {}
@@ -3936,7 +3950,7 @@ class LiveTransport:
             )
         )
         requested_client_matches = not requested_name or requested_name == current_name
-        if client is not None and requested_client_matches and not operation_busy:
+        if client is not None and requested_client_matches and not operation_busy and not warming:
             try:
                 snapshot = client.state()
                 if isinstance(snapshot, dict):
@@ -3983,21 +3997,24 @@ class LiveTransport:
         active_device_type = str(
             getattr(client, "device_type", "") or self._device_type or device_types[0]
         )
-        device_name = str(
-            state.get("deviceName")
-            or getattr(getattr(client, "info", None), "get", lambda *_: "")("deviceName")
-            or ""
-        )
+        # An explicit empty device is a release. A busy IPC channel is unknown.
+        info = getattr(client, "info", None) or {}
+        device_name = str(state.get("deviceName", info.get("deviceName")) or "")
+        device_open = bool(device_name) if "deviceName" in state else None
+        counter = state.get("xruns")
+        xruns = counter if device_open and type(counter) is int and counter >= 0 else None
         warmup = self._warmup_snapshot()
         return {
             "running": running,
             "project": current_name or None,
             "playing": playing,
-            "block_size": configured_block,
+            "block_size": metrics["block_size"],
             "sample_rate": sample_rate,
             "device_mode": configured_mode,
             "device_type": active_device_type,
             "device_name": device_name,
+            "device_open": device_open,
+            "xruns": xruns,
             "plugin_load": operation,
             "loading": operation.get("state") == "loading",
             "dormant_tracks": dormant_tracks,
@@ -4574,6 +4591,8 @@ class LiveTransport:
             ensure_started = time.perf_counter()
             client = self._ensure_client(project)
             self._assert_live_request_current()
+            if self._warmup_retry:
+                self._start_progressive_warmup(project, client)
             current_rev = int(getattr(project, "_rev", 0) or 0)
             with self._session_lock:
                 synced_now = int(self._synced_rev)
@@ -5210,13 +5229,7 @@ class LiveTransport:
             if not pending:
                 return
             self._warmup_gen += 1
-            prev_tracks = list(
-                (self._identity_by_project.get(project.name) or {}).get("tracks") or []
-            )
-            aligned = self._align_track_identities(
-                prev_tracks,
-                list(getattr(project.score, "tracks", None) or []),
-            )
+            self._warmup_retry = False
             self._warmup_current_track = ""
             revision = int(getattr(project, "_rev", 0) or 0)
         # Keep each synchronous patch within the same loading budget as
@@ -5227,16 +5240,7 @@ class LiveTransport:
                 if (self._client is None or self._project_name != project.name
                         or int(getattr(project, "_rev", 0) or 0) != revision):
                     raise LiveSyncError("唤醒音源时工程已变化，请重新导出")
-                for idx in pending[offset:offset + size]:
-                    if 0 <= idx < len(aligned):
-                        uid = str((aligned[idx] or {}).get("uid") or "")
-                        if uid:
-                            self._woken_track_uids.add(uid)
-                    if idx in self._progressive_pending_tracks:
-                        self._progressive_pending_tracks.remove(idx)
-                    self._dormant_score_tracks.discard(idx)
-                self._project_structure_signature = None
-            self._sync_project_now(project, revision)
+            self._sync_progressive_batch(project, pending[offset:offset + size], revision)
         with self._session_lock:
             if (self._progressive_pending_tracks or self._client is None
                     or self._project_name != project.name
