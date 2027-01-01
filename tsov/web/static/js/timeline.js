@@ -3,7 +3,7 @@ import { t } from './i18n.js';
 
 import { bus } from './events.js';
 import { api } from './api.js';
-import { fastRender } from './fast-render.js';
+import { canFastFreeze, fastRender } from './fast-render.js';
 import { KEYS_W, store, tempo, beatsPerBar, segments, scoreBounds, setSelection, setSelectedTracks, toggleSelectedTrack, selectTrackRange, setError, partnerOf, setPartner, swapMainPartner, toggleRef, cycleTrackVis, setPartnerLane, setAutoLane, trackLanes, refTag, paramLabel, hasVelocityLane, toggleVelocityLane, bookmarks, folderTracks, setLoop, setLoopOn, setSelBookmark, setSelFolder, toggleFolderCollapse, setSingleTrack } from './state.js';
 import { pal, trackColors, trackColorFor } from './theme.js';
 import { seekTo } from './playback.js';
@@ -787,7 +787,7 @@ function renderTracks(el) {
           label: t('转乐谱…（实验性）'),
           fn: () => bus.dispatch('voice2score', { track: ti }),
         }] : []),
-        ...(/(?:^vst3:|[\\/])PianoPhysics\.vst3$/i.test(tr.instrument?.program || '') && tr.notes?.length ? [
+        ...(canFastFreeze(tr) ? [
           { label: t(tr.freeze ? '快速重新冻结' : '快速冻结'), id: 'fast-freeze',
             fn: () => fastRender('freeze', ti, {force: !!tr.freeze}) },
         ] : []),
